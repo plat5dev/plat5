@@ -1,6 +1,8 @@
 package members
 
 import (
+	"slices"
+
 	"github.com/gofiber/fiber/v3"
 
 	"github.com/plat5dev/plat5/identity/internal/auditx"
@@ -67,4 +69,65 @@ func (h *Handler) ListChildren(c fiber.Ctx) error {
 		return mapErr(c, err, "failed to list nodes", "node", "")
 	}
 	return h.store.nodes.RespondList(c, list, hasMore)
+}
+
+// --- security policy ---
+
+type PatchSecurityPolicyRequest struct {
+	AllowPersonalKeys *bool            `json:"allow_personal_keys"`
+	AllowedCIDRs      httpx.PatchField `json:"allowed_cidrs"`
+	RequiredIdPClaims httpx.PatchField `json:"required_idp_claims"`
+}
+
+func (h *Handler) GetSecurityPolicy(c fiber.Ctx) error {
+	pol, err := h.store.GetSecurityPolicy(c.Context(), httpx.PathParam(c, "node_id"))
+	if err != nil {
+		return mapErr(c, err, "failed to get security policy", "node", "")
+	}
+	return c.JSON(securityPolicyResponse(pol))
+}
+
+func (h *Handler) PatchSecurityPolicy(c fiber.Ctx) error {
+	var req PatchSecurityPolicyRequest
+	if err := httpx.Body(c, &req); err != nil {
+		return err
+	}
+	var patch SecurityPolicyPatch
+	patch.AllowPersonalKeys = req.AllowPersonalKeys
+	if req.AllowedCIDRs.Set {
+		patch.AllowedCIDRsSet = true
+		cidrs, err := httpx.DecodePatch[[]string](req.AllowedCIDRs, "allowed_cidrs")
+		if err != nil {
+			return err
+		}
+		if cidrs != nil {
+			patch.AllowedCIDRs = *cidrs
+		}
+	}
+	if req.RequiredIdPClaims.Set {
+		patch.RequiredIdPClaimsSet = true
+		claims, err := httpx.DecodePatch[map[string][]string](req.RequiredIdPClaims, "required_idp_claims")
+		if err != nil {
+			return err
+		}
+		if claims != nil {
+			patch.RequiredIdPClaims = *claims
+		}
+	}
+	before, after, err := h.store.PatchSecurityPolicy(c.Context(), h.src.Current(), httpx.PathParam(c, "node_id"), patch)
+	if err != nil {
+		return mapErr(c, err, "failed to update security policy", "node", "")
+	}
+	d := auditx.Details{}
+	if before.AllowPersonalKeys != after.AllowPersonalKeys {
+		d["allow_personal_keys"] = auditx.Change{From: before.AllowPersonalKeys, To: after.AllowPersonalKeys}
+	}
+	if !slices.Equal(before.AllowedCIDRs, after.AllowedCIDRs) {
+		d["allowed_cidrs"] = auditx.Change{From: before.AllowedCIDRs, To: after.AllowedCIDRs}
+	}
+	if !claimMapsEqual(before.RequiredIdPClaims, after.RequiredIdPClaims) {
+		d["required_idp_claims"] = auditx.Change{From: before.RequiredIdPClaims, To: after.RequiredIdPClaims}
+	}
+	auditx.Set(c, d)
+	return c.JSON(securityPolicyResponse(after))
 }

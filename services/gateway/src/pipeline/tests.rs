@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use super::*;
 use crate::auth::admit::tests::{
-    admitted, invalid, not_in_tree, scoped_personal_user, service_account_user, user, FakeAdmit,
+    admitted, invalid, not_in_tree, user, user_route_forbidden, FakeAdmit,
     KEY_ID, MEMBER, USER,
 };
 use crate::auth::admit::AdmitAnswer;
@@ -358,20 +358,19 @@ async fn every_catalog_route_matches_admits_limits_and_fills_its_upstream() {
                     }
                     assert_eq!(header(&fwd, MEMBER_ID_HEADER), Some(MEMBER));
                     assert_eq!(header(&fwd, USER_ID_HEADER), None);
-                    assert_eq!(fwd.headers.len(), route.chain.len() + 2, "{template}");
+                    assert_eq!(fwd.headers.len(), route.chain.len() + 1, "{template}");
                 }
                 Scope::User => {
                     assert!(req.chain.is_empty());
                     assert_eq!(header(&fwd, USER_ID_HEADER), Some(USER));
                     assert_eq!(header(&fwd, MEMBER_ID_HEADER), None);
-                    assert_eq!(fwd.headers.len(), 2, "{template}");
+                    assert_eq!(fwd.headers.len(), 1, "{template}");
                 }
                 Scope::Public => panic!("the catalog has no public routes"),
             }
-            assert_eq!(header(&fwd, PRINCIPAL_HEADER), Some("person"));
         }
     }
-    assert_eq!(seen, 84, "identity's 80 routes and audit's 4");
+    assert_eq!(seen, 78, "identity's 74 routes and audit's 4");
     assert_eq!(snapshot.routes.route_count(), seen);
     assert_eq!(restore_routes, 3, "a restore route per kind");
 }
@@ -509,7 +508,6 @@ async fn admit_table() {
         RequestCredential {
             auth_type: Some(AuthType::ApiKey),
             key_id: Some(KEY_ID.into()),
-            principal: Some("person".into()),
             root_id: Some(node_id("organization")),
             node_id: Some(node_id("project")),
             member_id: Some(MEMBER.into()),
@@ -748,10 +746,7 @@ async fn user_routes_send_the_user_and_no_nodes() {
     assert_eq!(fwd.path, format!("/users/{USER}"));
     assert_eq!(
         fwd.headers,
-        vec![
-            (USER_ID_HEADER.to_string(), USER.to_string()),
-            (PRINCIPAL_HEADER.to_string(), "person".to_string()),
-        ]
+        vec![(USER_ID_HEADER.to_string(), USER.to_string())]
     );
     let Admitted::Caller(c) = admitted else {
         panic!()
@@ -776,22 +771,19 @@ async fn user_routes_send_the_user_and_no_nodes() {
 async fn a_service_account_on_a_user_route_is_403() {
     let snapshot = catalog();
     let me = find(&snapshot, "GET", "/user");
-    let h = harness(Ok(service_account_user()));
+    let h = harness(Ok(user_route_forbidden()));
     let (r, cred) = h.run(&me, Ok(key())).await;
     let rejection = r.err().unwrap();
-    assert_eq!(rejection, Rejection::ServiceAccount);
+    assert_eq!(rejection, Rejection::UserRouteForbidden);
     assert_eq!(rejection.status(), 403);
     let body = rejection.body(&me.route);
     assert_eq!(
         (body.code.as_str(), body.message.as_str(), body.details),
-        ("FORBIDDEN", "Service accounts can't use this route.", None)
+        ("FORBIDDEN", "This credential can't use user routes.", None)
     );
     // The credential is good: neither failed-auth nor user-route buckets are spent.
     assert!(h.counter.buckets().is_empty());
-    assert_eq!(
-        (cred.key_id.as_deref(), cred.principal.as_deref()),
-        (Some(KEY_ID), Some("service_account"))
-    );
+    assert_eq!(cred.key_id.as_deref(), Some(KEY_ID));
     // Cached as an answer, not a refusal.
     h.run(&me, Ok(key())).await.0.unwrap_err();
     assert_eq!(h.calls(), 1);
@@ -1024,11 +1016,6 @@ fn project(permissions: &[&str]) -> AdmitAnswer {
     )
 }
 
-fn service_account(mut answer: AdmitAnswer) -> AdmitAnswer {
-    answer.principal = Some("service_account".into());
-    answer
-}
-
 async fn run_checks(
     pipeline: &Pipeline<Arc<ByChain>, Arc<MemCounter>>,
     snapshot: &Snapshot,
@@ -1153,10 +1140,7 @@ async fn a_restore_check_admits_the_deleted_node_as_the_route_does() {
 async fn a_service_account_is_false_on_user_checks() {
     let snapshot = catalog();
     // Identity answers a service account on a user route valid, with no user.
-    let identity = ByChain::with(&[
-        ("acme", service_account(org(&["*"]))),
-        ("", service_account_user()),
-    ]);
+    let identity = ByChain::with(&[("acme", org(&["*"])), ("", user_route_forbidden())]);
     let (p, counter) = checks_pipeline(identity, AUTH_FAILURE);
     let got = run_checks(
         &p,
@@ -1291,12 +1275,7 @@ async fn route_check_batches_admit_as_their_requests_would() {
     let mixed = [("GET", "/health"), ("GET", "/user"), ("GET", "/orgs/acme")];
     let person = || ByChain::with(&[("", user()), ("acme", org(&["*"]))]);
     let revoked = || ByChain::with(&[("", invalid()), ("acme", invalid())]);
-    let bot = || {
-        ByChain::with(&[
-            ("", service_account_user()),
-            ("acme", service_account(org(&["*"]))),
-        ])
-    };
+    let bot = || ByChain::with(&[("", user_route_forbidden()), ("acme", org(&["*"]))]);
     let refused = || Err(Rejection::Unauthorized(AuthError::InvalidCredential));
     // (identity, credential, batch, answer, admits, failed auths counted)
     type Case<'a> = (
@@ -1608,24 +1587,23 @@ async fn rate_limiting_fails_open_when_valkey_is_unavailable() {
 async fn a_scoped_personal_key_on_a_user_route_is_403_and_false_in_route_checks() {
     let snapshot = catalog();
     let me = find(&snapshot, "GET", "/user");
-    let h = harness(Ok(scoped_personal_user()));
-    let (r, cred) = h.run(&me, Ok(key())).await;
+    let h = harness(Ok(user_route_forbidden()));
+    let (r, _cred) = h.run(&me, Ok(key())).await;
     let rejection = r.err().unwrap();
-    assert_eq!(rejection, Rejection::ScopedCredential);
+    assert_eq!(rejection, Rejection::UserRouteForbidden);
     assert_eq!(rejection.status(), 403);
     let body = rejection.body(&me.route);
     assert_eq!(
         (body.code.as_str(), body.message.as_str(), body.details),
         (
             "FORBIDDEN",
-            "Scoped credentials can't use this route.",
+            "This credential can't use user routes.",
             None
         )
     );
     assert!(h.counter.buckets().is_empty());
-    assert_eq!(cred.principal.as_deref(), Some("person"));
 
-    let identity = ByChain::with(&[("", scoped_personal_user()), ("acme", org(&["*"]))]);
+    let identity = ByChain::with(&[("", user_route_forbidden()), ("acme", org(&["*"]))]);
     let (p, counter) = checks_pipeline(identity, AUTH_FAILURE);
     let got = run_checks(
         &p,
@@ -1645,7 +1623,7 @@ async fn a_scoped_jwt_on_a_user_route_is_403_and_false_in_route_checks() {
     let me = find(&snapshot, "GET", "/user");
     let scoped_jwt_answer = AdmitAnswer {
         key_id: None,
-        ..scoped_personal_user()
+        ..user_route_forbidden()
     };
     let scoped_jwt = Presented::Jwt {
         issuer: "https://auth".into(),
@@ -1656,21 +1634,20 @@ async fn a_scoped_jwt_on_a_user_route_is_403_and_false_in_route_checks() {
         kid: Some("kid-1".into()),
     };
     let h = harness(Ok(scoped_jwt_answer.clone()));
-    let (r, cred) = h.run(&me, Ok(scoped_jwt)).await;
+    let (r, _cred) = h.run(&me, Ok(scoped_jwt)).await;
     let rejection = r.err().unwrap();
-    assert_eq!(rejection, Rejection::ScopedCredential);
+    assert_eq!(rejection, Rejection::UserRouteForbidden);
     assert_eq!(rejection.status(), 403);
     let body = rejection.body(&me.route);
     assert_eq!(
         (body.code.as_str(), body.message.as_str(), body.details),
         (
             "FORBIDDEN",
-            "Scoped credentials can't use this route.",
+            "This credential can't use user routes.",
             None
         )
     );
     assert!(h.counter.buckets().is_empty());
-    assert_eq!(cred.principal.as_deref(), Some("person"));
 
     let identity = ByChain::with(&[("", scoped_jwt_answer), ("acme", org(&["project:read"]))]);
     let (p, counter) = checks_pipeline(identity, AUTH_FAILURE);
@@ -1720,11 +1697,11 @@ async fn jwt_scopes_are_forwarded_to_admit() {
 }
 
 #[tokio::test]
-async fn org_ip_allowlist_blocks_with_403_and_counts_refusal() {
+async fn root_ip_allowlist_blocks_with_403_and_counts_refusal() {
     let snapshot = catalog();
     let read = project_read(&snapshot);
     let mut ans = answer_for(&read.route, &["project:read"]);
-    ans.org_allowed_cidrs = vec!["10.0.0.0/8".into()];
+    ans.root_allowed_cidrs = vec!["10.0.0.0/8".into()];
     let h = harness(Ok(ans));
     let (res, _) = h.run(&read, Ok(jwt())).await;
     assert_eq!(res.unwrap_err(), Rejection::NotFound);
@@ -1732,7 +1709,7 @@ async fn org_ip_allowlist_blocks_with_403_and_counts_refusal() {
 
     // Matching CIDR passes.
     let mut ans_ok = answer_for(&read.route, &["project:read"]);
-    ans_ok.org_allowed_cidrs = vec!["203.0.113.0/24".into()];
+    ans_ok.root_allowed_cidrs = vec!["203.0.113.0/24".into()];
     let h_ok = harness(Ok(ans_ok));
     assert!(h_ok.decide(&read, Ok(jwt())).await.is_ok());
 }
@@ -1995,7 +1972,7 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
     let sent = pdp.seen.lock().unwrap()[0].clone();
     assert_eq!(sent.subject.r#type, "member");
     assert_eq!(sent.subject.id, MEMBER);
-    assert_eq!(sent.subject.properties["principal"], json!("person"));
+    assert!(!sent.subject.properties.contains_key("principal"));
     assert_eq!(sent.subject.properties["root_id"], json!("01norg"));
     assert_eq!(sent.action.name, "docs:read");
     assert_eq!(sent.resource.r#type, "document");

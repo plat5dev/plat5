@@ -18,7 +18,7 @@ Concepts hold the rules, reference holds the wire and config shapes, guides walk
 
 | Doc | What it decides |
 |-----|-----------------|
-| [model](concepts/model.md) | Kinds, nodes, principals, users, members, bindings; ids and slugs; the principles |
+| [model](concepts/model.md) | Kinds, nodes, users, service accounts, members, bindings; ids and slugs; the principles |
 | [access](concepts/access.md) | The ancestor rule, who can be in a tree, roles and bindings, credentials, request decision order, outside-request checks, lists, UI route checks |
 | [lifecycle](concepts/lifecycle.md) | Creating, deleting, restoring and purging; members; the lifecycle log |
 | [config](concepts/config.md) | Control-plane config, validation, plan and apply, revisions, readers |
@@ -28,7 +28,7 @@ Concepts hold the rules, reference holds the wire and config shapes, guides walk
 
 | Doc | Contents |
 |-----|----------|
-| [config/settings](reference/config/settings.md), [kinds](reference/config/kinds.md), [roles](reference/config/roles.md), [authorizer](reference/config/authorizer.md), [rate limits](reference/config/rate-limits.md), [services](reference/config/services.md) | Control-plane config shapes (field tables generated from `schema/`) |
+| [config/settings](reference/config/settings.md), [kinds](reference/config/kinds.md), [roles](reference/config/roles.md), [authorizer](reference/config/authorizer.md), [rate limits](reference/config/rate-limits.md), [services](reference/config/services.md), [control-plane auth](reference/config/control-plane-auth.md) | Control-plane config shapes (field tables generated from `schema/`) |
 | [config/generated-routes](reference/config/generated-routes.md) | Reference routes for exposing `identity` and `audit` through the gateway |
 | [api/identity](reference/api/identity.md) | Identity service API |
 | [api/control-plane](reference/api/control-plane.md) | Control plane admin API |
@@ -37,7 +37,7 @@ Concepts hold the rules, reference holds the wire and config shapes, guides walk
 | [gateway](reference/gateway.md) | Gateway behavior: admit, cache, rate limits, `/access/routes`, CORS, client IP, boot |
 | [headers](reference/headers.md) | `X-Plat5-*` headers |
 | [env](reference/env.md) | Environment variables for every runtime service |
-| [idp](reference/idp.md) | JWT access token contract and person names |
+| [idp](reference/idp.md) | JWT access token contract and user names |
 
 ## Guides
 
@@ -56,7 +56,7 @@ End-to-end recipes combining Plat5 features for common SaaS architectures:
 | [Enterprise B2B SaaS](playbooks/enterprise-b2b.md) | Custom roles, per-org SSO/MFA & IP policies, scoped keys, reversible suspension, JIT bindings, tiered rate limits |
 | [SOC 2, ISO 27001 & GDPR](playbooks/compliance-soc2-gdpr.md) | Shared responsibility matrix, compliance-ready baseline, SOC 2 / ISO 27001 control mapping, GDPR erasure, DSAR, and audit retention |
 | [Record-level auth with Topaz](playbooks/record-level-auth-topaz.md) | Top-level AuthZEN 1.0 authorizer, Topaz ReBAC manifest, record-level `resource` templates, list filtering |
-| [Public portals & subdomain routing](playbooks/public-and-subdomain-saas.md) | `kind.host` subdomains, `scope: public` routes, guest invites |
+| [Public portals & subdomain routing](playbooks/public-and-subdomain-saas.md) | `kind.host` subdomains, `scope: public` routes, scoped project invites |
 
 ## Runtime standards & internals
 

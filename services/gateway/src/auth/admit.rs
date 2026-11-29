@@ -78,11 +78,9 @@ pub struct NodeRef {
 pub struct AdmitAnswer {
     pub valid: bool,
     #[serde(deserialize_with = "Option::deserialize")]
-    pub principal: Option<String>,
-    #[serde(deserialize_with = "Option::deserialize")]
     pub key_id: Option<String>,
     pub allowed_cidrs: Vec<String>,
-    pub org_allowed_cidrs: Vec<String>,
+    pub root_allowed_cidrs: Vec<String>,
     pub nodes: Vec<NodeRef>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub member_id: Option<String>,
@@ -105,7 +103,7 @@ pub struct AdmitAnswer {
 pub struct CachedAdmit {
     pub answer: AdmitAnswer,
     allowed_cidrs: Vec<Cidr>,
-    org_allowed_cidrs: Vec<Cidr>,
+    root_allowed_cidrs: Vec<Cidr>,
 }
 
 impl std::ops::Deref for CachedAdmit {
@@ -118,10 +116,10 @@ impl std::ops::Deref for CachedAdmit {
 
 impl CachedAdmit {
     fn from_answer(answer: AdmitAnswer) -> Result<Self, &'static str> {
-        let (allowed_cidrs, org_allowed_cidrs) = if answer.valid {
+        let (allowed_cidrs, root_allowed_cidrs) = if answer.valid {
             (
                 parse_cidrs(&answer.allowed_cidrs)?,
-                parse_cidrs(&answer.org_allowed_cidrs)?,
+                parse_cidrs(&answer.root_allowed_cidrs)?,
             )
         } else {
             (Vec::new(), Vec::new())
@@ -129,7 +127,7 @@ impl CachedAdmit {
         Ok(Self {
             answer,
             allowed_cidrs,
-            org_allowed_cidrs,
+            root_allowed_cidrs,
         })
     }
 
@@ -139,10 +137,10 @@ impl CachedAdmit {
         cidrs_allow(&self.allowed_cidrs, ip)
     }
 
-    /// Whether the client IP is permitted by the root org's security policy IP
+    /// Whether the client IP is permitted by the root security policy IP
     /// allowlist. An empty allowlist permits any IP.
-    pub fn allows_org_ip(&self, ip: &str) -> bool {
-        cidrs_allow(&self.org_allowed_cidrs, ip)
+    pub fn allows_root_ip(&self, ip: &str) -> bool {
+        cidrs_allow(&self.root_allowed_cidrs, ip)
     }
 }
 
@@ -369,33 +367,15 @@ impl<A: Admit> AdmitCache<A> {
     }
 }
 
-/// An admitted answer names the principal, and on a tree route a member and one
-/// node per chain ref, by kind; on a user route, a person's user. A service
-/// account has no user, and the gateway refuses it there.
+/// On a tree route, an admitted answer carries a member and one node per chain
+/// ref, by kind; on a user route, `user_id` is either non-empty or `None`
+/// (when a service account or narrowed credential cannot call user routes).
 fn check_admitted(answer: &AdmitAnswer, req: &AdmitRequest) -> Result<(), &'static str> {
-    let principal = answer
-        .principal
-        .as_deref()
-        .filter(|p| *p == "person" || *p == "service_account")
-        .ok_or("principal")?;
     if req.chain.is_empty() {
         return match answer.user_id.as_deref() {
-            _ if principal == "service_account" => Ok(()),
-            // A narrowed personal API key or scoped JWT on a user route returns
-            // user_id: null; the pipeline refuses it with 403 rather than treating it as 503.
-            None if answer.key_id.is_some()
-                || matches!(
-                    &req.credential,
-                    AdmitCredential::Idp {
-                        scopes: Some(_),
-                        ..
-                    }
-                ) =>
-            {
-                Ok(())
-            }
+            None => Ok(()),
             Some(id) if !id.is_empty() => Ok(()),
-            _ => Err("user_id"),
+            Some(_) => Err("user_id"),
         };
     }
     if answer.member_id.as_deref().is_none_or(str::is_empty) {
@@ -551,10 +531,9 @@ pub mod tests {
     pub fn admitted(nodes: &[(&str, &str)], permissions: &[&str]) -> AdmitAnswer {
         AdmitAnswer {
             valid: true,
-            principal: Some("person".into()),
             key_id: Some(KEY_ID.into()),
             allowed_cidrs: vec![],
-            org_allowed_cidrs: vec![],
+            root_allowed_cidrs: vec![],
             nodes: nodes
                 .iter()
                 .map(|(kind, id)| NodeRef {
@@ -573,14 +552,13 @@ pub mod tests {
         }
     }
 
-    /// A person on a user route.
+    /// A user on a user route.
     pub fn user() -> AdmitAnswer {
         AdmitAnswer {
             valid: true,
-            principal: Some("person".into()),
             key_id: None,
             allowed_cidrs: vec![],
-            org_allowed_cidrs: vec![],
+            root_allowed_cidrs: vec![],
             nodes: vec![],
             member_id: None,
             user_id: Some(USER.into()),
@@ -593,34 +571,13 @@ pub mod tests {
         }
     }
 
-    /// A service account's key on a user route: valid, with no user.
-    pub fn service_account_user() -> AdmitAnswer {
+    /// A credential that cannot call user routes (service account, narrowed personal key, or scoped JWT).
+    pub fn user_route_forbidden() -> AdmitAnswer {
         AdmitAnswer {
             valid: true,
-            principal: Some("service_account".into()),
             key_id: Some(KEY_ID.into()),
             allowed_cidrs: vec![],
-            org_allowed_cidrs: vec![],
-            nodes: vec![],
-            member_id: None,
-            user_id: None,
-            permissions: vec![],
-            credential_scopes: None,
-            rate_limit_tier: None,
-            expires_at: None,
-            invalidation_seq: 0,
-            config_revision: 0,
-        }
-    }
-
-    /// A narrowed (scoped or root-restricted) personal API key on a user route.
-    pub fn scoped_personal_user() -> AdmitAnswer {
-        AdmitAnswer {
-            valid: true,
-            principal: Some("person".into()),
-            key_id: Some(KEY_ID.into()),
-            allowed_cidrs: vec![],
-            org_allowed_cidrs: vec![],
+            root_allowed_cidrs: vec![],
             nodes: vec![],
             member_id: None,
             user_id: None,
@@ -637,10 +594,9 @@ pub mod tests {
     pub fn not_in_tree() -> AdmitAnswer {
         AdmitAnswer {
             valid: true,
-            principal: Some("person".into()),
             key_id: Some(KEY_ID.into()),
             allowed_cidrs: vec![],
-            org_allowed_cidrs: vec![],
+            root_allowed_cidrs: vec![],
             nodes: vec![],
             member_id: None,
             user_id: None,
@@ -656,10 +612,9 @@ pub mod tests {
     pub fn invalid() -> AdmitAnswer {
         AdmitAnswer {
             valid: false,
-            principal: None,
             key_id: None,
             allowed_cidrs: vec![],
-            org_allowed_cidrs: vec![],
+            root_allowed_cidrs: vec![],
             nodes: vec![],
             member_id: None,
             user_id: None,
@@ -733,8 +688,8 @@ pub mod tests {
     #[test]
     fn every_answer_field_is_required() {
         let full = serde_json::json!({
-            "valid": true, "principal": "person", "key_id": null, "allowed_cidrs": [],
-            "org_allowed_cidrs": [], "nodes": [],
+            "valid": true, "key_id": null, "allowed_cidrs": [],
+            "root_allowed_cidrs": [], "nodes": [],
             "member_id": null, "user_id": "01u", "permissions": [],
             "credential_scopes": null,
             "rate_limit_tier": null, "expires_at": null,
@@ -743,10 +698,9 @@ pub mod tests {
         assert!(serde_json::from_value::<AdmitAnswer>(full.clone()).is_ok());
         for field in [
             "valid",
-            "principal",
             "key_id",
             "allowed_cidrs",
-            "org_allowed_cidrs",
+            "root_allowed_cidrs",
             "nodes",
             "member_id",
             "user_id",
@@ -982,7 +936,7 @@ pub mod tests {
             admitted(&[("organization", "01o")], &[]),
             admitted(&[("organization", "01o"), ("folder", "01f")], &[]),
             AdmitAnswer {
-                principal: None,
+                member_id: Some("".into()),
                 ..admitted(&[("organization", "01o"), ("project", "01p")], &[])
             },
         ] {
@@ -991,14 +945,14 @@ pub mod tests {
         }
         let user_req = request(key("k"), &[], false);
         let (c, _) = cache(Ok(AdmitAnswer {
-            user_id: None,
+            user_id: Some("".into()),
             ..user()
         }));
         assert!(c.get(&user_req).await.is_err());
-        // A service account has no user: its answer is whole.
-        let (c, _) = cache(Ok(service_account_user()));
+        // A credential without user_id (service account, narrowed key, scoped JWT) is valid
+        // at admit and refused with 403 on user routes, not 503.
+        let (c, _) = cache(Ok(user_route_forbidden()));
         assert!(c.get(&user_req).await.is_ok());
-        // A scoped JWT on a user route returns user_id: null and is refused with 403, not 503.
         let scoped_jwt_req = request(
             AdmitCredential::Idp {
                 issuer: "https://auth".into(),
@@ -1015,9 +969,6 @@ pub mod tests {
             ..user()
         }));
         assert!(c.get(&scoped_jwt_req).await.is_ok());
-        // An unscoped JWT returning user_id: null is still a contract violation (503).
-        let unscoped_jwt_req = request(idp("s", None), &[], false);
-        assert!(c.get(&unscoped_jwt_req).await.is_err());
 
         // A valid answer with an unparseable CIDR is rejected (503) and not cached.
         let (c, fake) = cache(Ok(AdmitAnswer {

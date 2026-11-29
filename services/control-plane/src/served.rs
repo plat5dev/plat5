@@ -74,13 +74,20 @@ pub fn gateway_body_with(c: &Config, services: &BTreeMap<String, ExpandedService
     Value::Object(out)
 }
 
-/// One entry in the identity feed's derived permission catalog.
+/// One entry in the identity feed's permission metadata / derived catalog.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 struct ServedPermission {
     #[serde(skip_serializing_if = "String::is_empty")]
     description: String,
     bindable_at: Vec<String>,
-    custom_role_assignable: bool,
+    assignable: bool,
+}
+
+/// Declared `custom_roles` configuration served in the identity feed and diffed by `plan`.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+struct ServedCustomRoles {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    permissions: BTreeMap<String, ServedPermission>,
 }
 
 /// Slim authorizer projection for identity (excludes gateway-only cache TTLs).
@@ -92,14 +99,31 @@ struct IdentityAuthorizer<'a> {
     token_env: Option<&'a str>,
 }
 
+fn declared_custom_permissions(c: &Config) -> BTreeMap<String, ServedPermission> {
+    let mut out = BTreeMap::new();
+    for (perm, meta) in &c.custom_roles.permissions {
+        let mut bindable = meta.bindable_at.clone();
+        bindable.sort();
+        out.insert(
+            perm.clone(),
+            ServedPermission {
+                description: meta.description.clone(),
+                bindable_at: bindable,
+                assignable: meta.assignable,
+            },
+        );
+    }
+    out
+}
+
 /// Derives the deployment's permission catalog from kinds (`list_permission`),
 /// service routes (`permissions`), predefined roles (excluding `*`),
-/// and explicit `permissions:` metadata.
+/// and declared `custom_roles.permissions` metadata.
 fn permission_catalog(
     c: &Config,
     route_permissions: &BTreeSet<String>,
 ) -> BTreeMap<String, ServedPermission> {
-    let mut all_keys: BTreeSet<String> = c.permissions.keys().cloned().collect();
+    let mut all_keys: BTreeSet<String> = c.custom_roles.permissions.keys().cloned().collect();
     for kind in c.kinds.values() {
         all_keys.insert(kind.list_permission.clone());
     }
@@ -114,15 +138,11 @@ fn permission_catalog(
 
     let mut out = BTreeMap::new();
     for perm in all_keys {
-        let (description, bindable_at, custom_role_assignable) = match c.permissions.get(&perm) {
+        let (description, bindable_at, assignable) = match c.custom_roles.permissions.get(&perm) {
             Some(meta) => {
                 let mut bindable = meta.bindable_at.clone();
                 bindable.sort();
-                (
-                    meta.description.clone(),
-                    bindable,
-                    meta.custom_role_assignable,
-                )
+                (meta.description.clone(), bindable, meta.assignable)
             }
             None => (String::new(), Vec::new(), true),
         };
@@ -131,7 +151,7 @@ fn permission_catalog(
             ServedPermission {
                 description,
                 bindable_at,
-                custom_role_assignable,
+                assignable,
             },
         );
     }
@@ -140,7 +160,7 @@ fn permission_catalog(
 
 /// The body of `GET /internal/identity`: settings, kinds, optional `policy_claims`,
 /// and either built-in RBAC (`roles`, `creator_role`, optional `custom_roles` and
-/// `permissions` catalog) or the deployment-wide `authorizer`.
+/// `permission_catalog`) or the deployment-wide `authorizer`.
 pub fn identity_body_with(c: &Config, route_permissions: &BTreeSet<String>) -> Value {
     let mut out = Map::new();
     out.insert("deletion_grace".into(), json!(c.deletion_grace));
@@ -165,12 +185,15 @@ pub fn identity_body_with(c: &Config, route_permissions: &BTreeSet<String>) -> V
         if let Some(creator_role) = &c.creator_role {
             out.insert("creator_role".into(), json!(creator_role));
         }
-        if c.custom_roles {
-            out.insert("custom_roles".into(), json!(true));
-        }
-        if c.custom_roles || !c.permissions.is_empty() {
+        if c.custom_roles.enabled {
             out.insert(
-                "permissions".into(),
+                "custom_roles".into(),
+                json!(ServedCustomRoles {
+                    permissions: declared_custom_permissions(c),
+                }),
+            );
+            out.insert(
+                "permission_catalog".into(),
                 json!(permission_catalog(c, route_permissions)),
             );
         }
@@ -227,30 +250,39 @@ mod tests {
         assert_eq!(identity["reserved_slugs"], json!([]));
         assert!(identity.get("services").is_none());
         assert!(identity.get("custom_roles").is_none());
-        assert!(identity.get("permissions").is_none());
+        assert!(identity.get("permission_catalog").is_none());
 
         let mut custom = base();
-        custom["custom_roles"] = json!(true);
-        custom["policy_claims"] = json!(["amr", "acr"]);
-        custom["permissions"] = json!({
-            "project:read": { "description": "Read projects" },
-            "internal:secret": { "custom_role_assignable": false }
+        custom["custom_roles"] = json!({
+            "permissions": {
+                "project:read": { "description": "Read projects" },
+                "internal:secret": { "assignable": false }
+            }
         });
+        custom["policy_claims"] = json!(["amr", "acr"]);
         let gw = gateway_feed(5, &custom);
         assert_eq!(gw["policy_claims"], json!(["acr", "amr"]));
         let identity = identity_feed(5, &custom);
         assert_eq!(identity["policy_claims"], json!(["acr", "amr"]));
-        assert_eq!(identity["custom_roles"], json!(true));
         assert_eq!(
-            identity["permissions"]["project:read"],
-            json!({ "description": "Read projects", "bindable_at": [], "custom_role_assignable": true })
+            identity["custom_roles"],
+            json!({
+                "permissions": {
+                    "project:read": { "description": "Read projects", "bindable_at": [], "assignable": true },
+                    "internal:secret": { "bindable_at": [], "assignable": false }
+                }
+            })
         );
         assert_eq!(
-            identity["permissions"]["internal:secret"],
-            json!({ "bindable_at": [], "custom_role_assignable": false })
+            identity["permission_catalog"]["project:read"],
+            json!({ "description": "Read projects", "bindable_at": [], "assignable": true })
         );
-        assert!(identity["permissions"].get("organization:read").is_some());
-        assert!(identity["permissions"].get("*").is_none());
+        assert_eq!(
+            identity["permission_catalog"]["internal:secret"],
+            json!({ "bindable_at": [], "assignable": false })
+        );
+        assert!(identity["permission_catalog"].get("organization:read").is_some());
+        assert!(identity["permission_catalog"].get("*").is_none());
 
         // External authorizer mode replaces roles/creator_role and sends
         // authorizer to both feeds (slimmed for identity) plus route resource.

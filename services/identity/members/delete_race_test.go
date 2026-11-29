@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/plat5dev/plat5/identity/nodes"
+	"github.com/plat5dev/plat5/identity/rbac"
 )
 
 // noGhosts fails if any active member has no principal, or any removed member
@@ -115,11 +116,11 @@ func TestDeleteAccountRemovesALateMember(t *testing.T) {
 	if err := nodes.LockTrees(e.ctx, w.tx, []string{other.ID}); err != nil {
 		t.Fatal(err)
 	}
-	late, err := e.store.insertMember(e.ctx, w, principalID, PrincipalPerson, other.ID)
+	late, err := e.store.insertMember(e.ctx, w, principalID, MemberTypeUser, other.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.store.insertBinding(e.ctx, w, late, other.ID, "member", nil); err != nil {
+	if _, err := rbac.InsertMemberBindingTx(e.ctx, w.tx, late, other.ID, "member", nil, e.clock.now()); err != nil {
 		t.Fatal(err)
 	}
 

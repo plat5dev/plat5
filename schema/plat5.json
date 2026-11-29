@@ -15,7 +15,6 @@
     "roles": { "$ref": "roles.json#/properties/roles" },
     "creator_role": { "$ref": "roles.json#/properties/creator_role" },
     "custom_roles": { "$ref": "roles.json#/properties/custom_roles" },
-    "permissions": { "$ref": "roles.json#/properties/permissions" },
     "authorizer": { "$ref": "authorizer.json#/properties/authorizer" },
     "rate_limits": { "$ref": "rate_limits.json#/properties/rate_limits" },
     "services": {

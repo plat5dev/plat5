@@ -8,8 +8,8 @@
       "parent": "project",
       "path": "/envs/{environment}"
     },
-    "organization": { "path": "/orgs/{organization}" },
-    "project": { "bind_creator": false, "parent": "organization", "path": "/projects/{project}" }
+    "organization": { "list_permission": "organization:read", "path": "/orgs/{organization}" },
+    "project": { "bind_creator": false, "list_permission": "project:read", "parent": "organization", "path": "/projects/{project}" }
   },
   "roles": {
     "admin": { "bindable_at": ["organization", "project", "environment"], "permissions": ["*"] },
@@ -117,11 +117,17 @@
             },
             {
               "methods": {
-                "DELETE": { "permissions": "any_member" },
                 "GET": { "permissions": "any_member" }
               },
               "path": "/membership",
               "upstream": "/nodes/{organization.id}/memberships/{member.id}"
+            },
+            {
+              "methods": {
+                "DELETE": { "permissions": "any_member" }
+              },
+              "path": "/membership",
+              "upstream": "/nodes/{organization.id}/members/{member.id}"
             },
             {
               "methods": {
@@ -233,17 +239,6 @@
                 "PATCH": { "permissions": ["project:bindings:write"] }
               },
               "path": "/bindings/{binding_id}"
-            },
-            {
-              "methods": {
-                "GET": { "permissions": ["guests:write"] },
-                "POST": { "permissions": ["guests:write"] }
-              },
-              "path": "/invites"
-            },
-            {
-              "methods": { "DELETE": {"permissions": ["guests:write"]} },
-              "path": "/invites/{invite_id}"
             },
             { "methods": {"GET": {"permissions": "any_member"}}, "path": "/roles" }
           ],

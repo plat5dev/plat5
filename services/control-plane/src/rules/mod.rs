@@ -258,15 +258,9 @@ fn check_authz_mode(config: &Config, errs: &mut Vec<FieldError>) {
                 "cannot be set when authorizer is configured",
             ));
         }
-        if config.custom_roles {
+        if config.custom_roles.enabled {
             errs.push(FieldError::new(
                 "custom_roles",
-                "cannot be set when authorizer is configured",
-            ));
-        }
-        if !config.permissions.is_empty() {
-            errs.push(FieldError::new(
-                "permissions",
                 "cannot be set when authorizer is configured",
             ));
         }
@@ -337,15 +331,15 @@ fn check_authz_mode(config: &Config, errs: &mut Vec<FieldError>) {
             format!("includes form a cycle: {}", cycle.join(" → ")),
         ));
     }
-    check_permissions(config, errs);
+    check_custom_roles(config, errs);
 }
 
-fn check_permissions(config: &Config, errs: &mut Vec<FieldError>) {
-    for (perm, meta) in &config.permissions {
+fn check_custom_roles(config: &Config, errs: &mut Vec<FieldError>) {
+    for (perm, meta) in &config.custom_roles.permissions {
         for (i, kind) in meta.bindable_at.iter().enumerate() {
             if !config.kinds.contains_key(kind) {
                 errs.push(FieldError::new(
-                    format!("permissions.{perm}.bindable_at[{i}]"),
+                    format!("custom_roles.permissions.{perm}.bindable_at[{i}]"),
                     format!("{kind:?} is not a kind"),
                 ));
             }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/plat5dev/plat5/identity/errors"
+	"github.com/plat5dev/plat5/identity/feed"
 	"github.com/plat5dev/plat5/identity/internal/auditx"
 	"github.com/plat5dev/plat5/identity/internal/httpx"
 	"github.com/plat5dev/plat5/identity/internal/id"
@@ -103,33 +104,33 @@ func TestNormalizeScopesAndAllowedRootsAndExpiry(t *testing.T) {
 	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
 	pf := func(raw string) httpx.PatchField { return httpx.PatchField{Set: true, Raw: json.RawMessage(raw)} }
 	var unset httpx.PatchField
-	set, val, err := parseExpiry(unset, unset, now)
+	set, val, err := httpx.ParseExpiry(unset, unset, now, feed.ParseDuration)
 	if err != nil || set || val != nil {
 		t.Fatalf("none: set=%v val=%v err=%v", set, val, err)
 	}
-	set, val, err = parseExpiry(pf(`"2026-11-25T12:00:00Z"`), unset, now)
+	set, val, err = httpx.ParseExpiry(pf(`"2026-11-25T12:00:00Z"`), unset, now, feed.ParseDuration)
 	if err != nil || !set || val == nil || !val.Equal(now.Add(24*time.Hour)) {
 		t.Fatalf("expires_at: set=%v val=%v err=%v", set, val, err)
 	}
-	set, val, err = parseExpiry(unset, pf(`"2h"`), now)
+	set, val, err = httpx.ParseExpiry(unset, pf(`"2h"`), now, feed.ParseDuration)
 	if err != nil || !set || val == nil || !val.Equal(now.Add(2*time.Hour)) {
 		t.Fatalf("expires_in: set=%v val=%v err=%v", set, val, err)
 	}
-	set, val, err = parseExpiry(pf(`null`), unset, now)
+	set, val, err = httpx.ParseExpiry(pf(`null`), unset, now, feed.ParseDuration)
 	if err != nil || !set || val != nil {
 		t.Fatalf("clear: set=%v val=%v err=%v", set, val, err)
 	}
 	// Mutually exclusive, past timestamp, and invalid duration fail.
-	if _, _, err := parseExpiry(pf(`"2026-11-25T12:00:00Z"`), pf(`"1h"`), now); err == nil {
+	if _, _, err := httpx.ParseExpiry(pf(`"2026-11-25T12:00:00Z"`), pf(`"1h"`), now, feed.ParseDuration); err == nil {
 		t.Fatal("both expires_at and expires_in must fail")
 	}
-	if _, _, err := parseExpiry(pf(`"2026-11-24T11:00:00Z"`), unset, now); err == nil {
+	if _, _, err := httpx.ParseExpiry(pf(`"2026-11-24T11:00:00Z"`), unset, now, feed.ParseDuration); err == nil {
 		t.Fatal("past expires_at must fail")
 	}
-	if _, _, err := parseExpiry(unset, pf(`"bad"`), now); err == nil {
+	if _, _, err := httpx.ParseExpiry(unset, pf(`"bad"`), now, feed.ParseDuration); err == nil {
 		t.Fatal("invalid expires_in must fail")
 	}
-	if _, _, err := parseExpiry(unset, pf(`null`), now); err == nil {
+	if _, _, err := httpx.ParseExpiry(unset, pf(`null`), now, feed.ParseDuration); err == nil {
 		t.Fatal("null expires_in must fail")
 	}
 }

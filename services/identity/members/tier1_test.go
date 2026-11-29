@@ -101,13 +101,18 @@ func TestTier1MemberSuspensionBindingsKeysAndTiers(t *testing.T) {
 		t.Fatalf("expired key should be valid: false, got %v", a.body)
 	}
 
-	// 4. Root rate_limit_tier.
-	r = e.call("PATCH", "/nodes/"+p.ID+"/rate-limit-tier", "", `{"rate_limit_tier":"pro"}`)
-	e.expect(r, 422, "tier on non-root rejected")
+	// 4. Root rate_limit_tier sub-resource (root-only; 404 on non-root).
+	e.expect(e.call("GET", "/nodes/"+p.ID+"/rate-limit-tier", "", ""), 404, "get tier on non-root rejected")
+	e.expect(e.call("PATCH", "/nodes/"+p.ID+"/rate-limit-tier", "", `{"rate_limit_tier":"pro"}`), 404, "patch tier on non-root rejected")
+	r = e.call("GET", "/nodes/"+org.ID+"/rate-limit-tier", "", "")
+	e.expect(r, 200, "get default root tier")
+	if r.body["rate_limit_tier"] != nil {
+		t.Fatalf("default tier = %v", r.body)
+	}
 	r = e.call("PATCH", "/nodes/"+org.ID+"/rate-limit-tier", "", `{"rate_limit_tier":"enterprise"}`)
 	e.expect(r, 200, "set root tier")
 	if r.str("rate_limit_tier") != "enterprise" {
-		t.Fatalf("node rate_limit_tier = %v", r.body["rate_limit_tier"])
+		t.Fatalf("rate_limit_tier = %v", r.body["rate_limit_tier"])
 	}
 	a = e.admit(admitBody(bobWho, false, "organization", org.ID, "folder", f.ID, "project", p.ID))
 	if a.body["rate_limit_tier"] != "enterprise" {

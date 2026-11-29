@@ -158,7 +158,7 @@ func TestListShape(t *testing.T) {
 			OccurredAt: time.Date(2026, 10, 8, 18, 30, 0, 120_000_000, time.UTC),
 			RootID:     strPtr("01o"),
 			Nodes:      []Node{{Kind: "organization", ID: "01o"}},
-			Actor: Actor{MemberID: strPtr("01m"), Principal: strPtr(PrincipalServiceAccount), AuthType: strPtr(AuthAPIKey),
+			Actor: Actor{MemberID: strPtr("01m"), AuthType: strPtr(AuthAPIKey),
 				KeyID: strPtr("01k")},
 			Service: "identity",
 			Method:  strPtr("DELETE"),
@@ -199,9 +199,12 @@ func TestListShape(t *testing.T) {
 		t.Fatalf("root and chain: %s", body)
 	}
 	actor := e["actor"].(map[string]any)
-	if actor["member_id"] != "01m" || actor["user_id"] != nil || actor["principal"] != "service_account" ||
+	if actor["member_id"] != "01m" || actor["user_id"] != nil ||
 		actor["auth_type"] != "apikey" || actor["key_id"] != "01k" {
 		t.Fatalf("actor: %s", body)
+	}
+	if _, ok := actor["principal"]; ok {
+		t.Fatalf("principal is not part of actor: %s", body)
 	}
 	if _, ok := actor["key_prefix"]; ok {
 		t.Fatalf("the key is its id: %s", body)
@@ -213,7 +216,7 @@ func TestListShape(t *testing.T) {
 	// A person's own log: a user route's event has no root and empty nodes.
 	s.list = []*Event{{ID: "01ja2z6q3y8d5v2k9n4r7t1w0x", Intent: Intent{
 		RequestID: "req-2", OccurredAt: testNow, Nodes: []Node{},
-		Actor:   Actor{UserID: strPtr("01u"), Principal: strPtr(PrincipalPerson), AuthType: strPtr(AuthJWT)},
+		Actor:   Actor{UserID: strPtr("01u"), AuthType: strPtr(AuthJWT)},
 		Service: "identity", Method: strPtr("POST"), Route: strPtr("/orgs"), IP: strPtr("203.0.113.7"),
 	}, Outcome: Outcome{Outcome: OutcomeResponded, Status: intPtr(201), NamedNodeIDs: []string{"01o"}, NamedMemberID: strPtr("01m")}}}
 	code, body = do(t, app, http.MethodGet, "/users/01u/audit-events", "")
@@ -342,7 +345,7 @@ func TestExport(t *testing.T) {
 				OccurredAt: time.Date(2026, 10, 8, 18, 30, 0, 120_000_000, time.UTC),
 				RootID:     strPtr("01o"),
 				Nodes:      []Node{{Kind: "organization", ID: "01o"}},
-				Actor:      Actor{MemberID: strPtr("01m"), Principal: strPtr(PrincipalPerson), AuthType: strPtr(AuthJWT)},
+				Actor:      Actor{MemberID: strPtr("01m"), AuthType: strPtr(AuthJWT)},
 				Service:    "identity",
 				Method:     strPtr("POST"),
 				Route:      strPtr("/orgs/{organization}/projects"),

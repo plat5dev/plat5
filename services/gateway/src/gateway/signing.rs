@@ -185,7 +185,6 @@ mod tests {
                 ("X-Plat5-Signature", "should-be-ignored"),
                 ("X-Plat5-Organization-Id", "01jbw"),
                 ("X-Plat5-Member-Id", "01jby"),
-                ("X-Plat5-Principal", "person"),
                 ("X-Other", "ignored"),
             ],
         );
@@ -199,7 +198,6 @@ mod tests {
              550e8400-e29b-41d4-a716-446655440000\n\
              x-plat5-member-id:01jby\n\
              x-plat5-organization-id:01jbw\n\
-             x-plat5-principal:person\n\
              x-plat5-project-id:01jbx\n"
         );
     }

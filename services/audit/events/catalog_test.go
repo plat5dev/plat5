@@ -88,14 +88,14 @@ func TestFeedEveryAuditUpstreamIsServed(t *testing.T) {
 	treeIntent := func(chain []Node, extra string) string {
 		nodes, _ := json.Marshal(chain)
 		return fmt.Sprintf(`{"occurred_at": %q, "nodes": %s,
-			"actor": {"member_id": %q, "user_id": null, "principal": "person", "auth_type": "jwt", "key_id": null},
+			"actor": {"member_id": %q, "user_id": null, "auth_type": "jwt", "key_id": null},
 			"service": "e10s", "method": "POST", "route": "/x", "params": {}, "ip": "203.0.113.7", "user_agent": null%s}`,
 			at, nodes, member, extra)
 	}
 
 	// The person creates the org on a user route; the service names it.
 	put("create-org", fmt.Sprintf(`{"occurred_at": %q, "nodes": [],
-		"actor": {"member_id": null, "user_id": %q, "principal": "person", "auth_type": "jwt", "key_id": null},
+		"actor": {"member_id": null, "user_id": %q, "auth_type": "jwt", "key_id": null},
 		"service": "identity", "method": "POST", "route": "/orgs", "params": {}, "ip": "203.0.113.7", "user_agent": null}`,
 		at, ids["user"]))
 	patch("create-org", fmt.Sprintf(`{"outcome": "responded", "status": 201, "details": null, "created_id": %q,

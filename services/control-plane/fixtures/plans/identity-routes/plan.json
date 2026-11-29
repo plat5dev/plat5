@@ -94,12 +94,12 @@
         {
           "op": "remove",
           "method": "GET",
-          "path": "/orgs/{organization}/projects/{project}/invites",
+          "path": "/orgs/{organization}/projects/{project}/bindings",
           "before": {
             "scope": "project",
-            "upstream": "/nodes/{project.id}/invites",
+            "upstream": "/nodes/{project.id}/bindings",
             "permissions": [
-              "guests:write"
+              "project:bindings:read"
             ],
             "rate_limit": [
               "standard"
@@ -111,12 +111,12 @@
         {
           "op": "remove",
           "method": "POST",
-          "path": "/orgs/{organization}/projects/{project}/invites",
+          "path": "/orgs/{organization}/projects/{project}/bindings",
           "before": {
             "scope": "project",
-            "upstream": "/nodes/{project.id}/invites",
+            "upstream": "/nodes/{project.id}/bindings",
             "permissions": [
-              "guests:write"
+              "project:bindings:write"
             ],
             "rate_limit": [
               "standard"

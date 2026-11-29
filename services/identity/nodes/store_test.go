@@ -14,7 +14,6 @@ import (
 	"github.com/plat5dev/plat5/identity/feed"
 	"github.com/plat5dev/plat5/identity/internal/id"
 	"github.com/plat5dev/plat5/identity/internal/testdb"
-	"github.com/plat5dev/plat5/identity/lifecycle"
 )
 
 // The invariants of docs/internals/identity-schema.md for nodes, against
@@ -121,21 +120,18 @@ func (e *env) lastEventID() int64 {
 	return n
 }
 
-// events after mark, as "<type> [<kind>] <node or member id> [<principal>]".
+// events after mark, as "<type> [<kind>] <node or member id>".
 func (e *env) events(after int64) []string {
 	e.t.Helper()
 	rows, err := e.pool.Query(e.ctx, `
-		SELECT type || COALESCE(' ' || kind, ''), COALESCE(node_id, member_id), COALESCE(principal, '')
+		SELECT type || COALESCE(' ' || kind, ''), COALESCE(node_id, member_id)
 		FROM events WHERE id > $1 ORDER BY id`, after)
 	if err != nil {
 		e.t.Fatal(err)
 	}
 	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (string, error) {
-		var typ, ref, principal string
-		err := r.Scan(&typ, &ref, &principal)
-		if principal != "" {
-			return typ + " " + ref + " " + principal, err
-		}
+		var typ, ref string
+		err := r.Scan(&typ, &ref)
 		return typ + " " + ref, err
 	})
 	if err != nil {
@@ -174,7 +170,7 @@ func (e *env) principal(kind string, node, root *Node, nodes ...*Node) (principa
 	}
 	e.exec(`INSERT INTO principals (id, kind, user_id, node_id) VALUES ($1, $2, $3, $4)`, principalID, kind, userID, nodeID)
 	memberID = id.New()
-	e.exec(`INSERT INTO members (id, principal_id, principal, root_id) VALUES ($1, $2, $3, $4)`, memberID, principalID, kind, root.ID)
+	e.exec(`INSERT INTO members (id, principal_id, member_type, root_id) VALUES ($1, $2, $3, $4)`, memberID, principalID, kind, root.ID)
 	for _, n := range nodes {
 		e.exec(`INSERT INTO bindings (id, member_id, node_id, role) VALUES ($1, $2, $3, 'admin')`, id.New(), memberID, n.ID)
 	}
@@ -437,7 +433,7 @@ func TestDeleteRevokesNothing(t *testing.T) {
 	folder := e.create(org, "folder", "Web")
 	sa, _ := e.principal("service_account", folder, org, folder)
 	saKey := e.key(sa)
-	person, _ := e.principal("person", nil, org, folder)
+	person, _ := e.principal("user", nil, org, folder)
 	personKey := e.key(person)
 	inviteID := id.New()
 	e.exec(`INSERT INTO invites (id, node_id, role, token_hash, token_prefix, status, max_uses, expires_at)
@@ -553,30 +549,14 @@ func TestPurgeAfterTheGrace(t *testing.T) {
 	e := setup(t)
 	org := e.create(nil, "organization", "Gruow")
 	folder := e.create(org, "folder", "Web")
+	_, userMember := e.principal("user", nil, org, folder)
+	_, saMember := e.principal("service_account", folder, org, folder)
 	e.delete(folder)
-
-	var hookCalls int
-	var gotRoot string
-	var gotIDs []string
-	var gotRootPurged bool
-	var gotNow time.Time
-	extraMember := id.New()
-	e.store.WithPurgeHook(func(_ context.Context, _ pgx.Tx, rootID string, purgedIDs []string, rootPurged bool, now time.Time) ([]lifecycle.Event, error) {
-		hookCalls++
-		gotRoot = rootID
-		gotIDs = append([]string(nil), purgedIDs...)
-		gotRootPurged = rootPurged
-		gotNow = now
-		return []lifecycle.Event{lifecycle.MemberEvent(lifecycle.TypeMemberRemoved, extraMember, rootID, "person")}, nil
-	})
 
 	// Not yet: the grace hasn't passed.
 	e.clock.advance(30*24*time.Hour - time.Second)
 	if n, err := e.store.PurgeDue(e.ctx); err != nil || n != 0 {
 		t.Fatalf("early purge: %d %v", n, err)
-	}
-	if hookCalls != 0 {
-		t.Fatalf("purge hook called before grace: %d", hookCalls)
 	}
 
 	e.clock.advance(time.Second)
@@ -587,13 +567,17 @@ func TestPurgeAfterTheGrace(t *testing.T) {
 	if p := e.get(folder); p.Status != StatusPurged || p.Slug != nil {
 		t.Fatalf("purged: %+v", p)
 	}
-	if hookCalls != 1 || gotRoot != org.ID || gotRootPurged || !gotNow.Equal(e.clock.t) {
-		t.Fatalf("purge hook args: calls=%d root=%s rootPurged=%v now=%v", hookCalls, gotRoot, gotRootPurged, gotNow)
+	// User member stays active in the root even after its only binding on the purged child is gone;
+	// service account owned by the purged child is removed.
+	if e.count(`SELECT count(*) FROM members WHERE id = $1 AND removed_at IS NULL`, userMember) != 1 {
+		t.Fatal("user member should remain active after child node purge")
 	}
-	equal(t, "purged ids", gotIDs, []string{folder.ID})
+	if e.count(`SELECT count(*) FROM members WHERE id = $1 AND removed_at IS NOT NULL`, saMember) != 1 {
+		t.Fatal("service account member should be removed when its node is purged")
+	}
 	equal(t, "events", e.events(mark), []string{
 		"node.purged folder " + folder.ID,
-		"member.removed " + extraMember + " person",
+		"member.removed " + saMember,
 	})
 
 	// Purged is final: nothing more on the next sweep.
@@ -601,28 +585,16 @@ func TestPurgeAfterTheGrace(t *testing.T) {
 	if n, err := e.store.PurgeDue(e.ctx); err != nil || n != 0 {
 		t.Fatalf("second sweep: %d %v", n, err)
 	}
-	if hookCalls != 1 {
-		t.Fatalf("purge hook called on second sweep: %d", hookCalls)
-	}
 	equal(t, "events", e.events(mark), nil)
 }
 
-func TestPurgingARootKeepsItsSlugAndNotifiesHook(t *testing.T) {
+func TestPurgingARootKeepsItsSlugAndRemovesMembers(t *testing.T) {
 	e := setup(t)
 	org := e.create(nil, "organization", "Gruow")
 	folder := e.create(org, "folder", "Web")
+	_, userMember := e.principal("user", nil, org, org)
 	e.delete(org)
 	e.clock.advance(31 * 24 * time.Hour)
-
-	var gotRoot string
-	var gotIDs []string
-	var gotRootPurged bool
-	e.store.WithPurgeHook(func(_ context.Context, _ pgx.Tx, rootID string, purgedIDs []string, rootPurged bool, _ time.Time) ([]lifecycle.Event, error) {
-		gotRoot = rootID
-		gotIDs = append([]string(nil), purgedIDs...)
-		gotRootPurged = rootPurged
-		return nil, nil
-	})
 
 	mark := e.lastEventID()
 	if n, err := e.store.PurgeDue(e.ctx); err != nil || n != 2 {
@@ -631,13 +603,13 @@ func TestPurgingARootKeepsItsSlugAndNotifiesHook(t *testing.T) {
 	if *e.get(org).Slug != "gruow" {
 		t.Fatal("a purged root keeps its slug")
 	}
-	if gotRoot != org.ID || !gotRootPurged {
-		t.Fatalf("purge hook args: root=%s rootPurged=%v", gotRoot, gotRootPurged)
+	if e.count(`SELECT count(*) FROM members WHERE id = $1 AND removed_at IS NOT NULL`, userMember) != 1 {
+		t.Fatal("root purge should remove members")
 	}
-	equal(t, "purged ids", gotIDs, []string{org.ID, folder.ID})
 	equal(t, "events", e.events(mark), []string{
 		"node.purged organization " + org.ID,
 		"node.purged folder " + folder.ID,
+		"member.removed " + userMember,
 	})
 }
 

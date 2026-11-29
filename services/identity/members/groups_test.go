@@ -77,8 +77,17 @@ func TestGroupsAndGroupBindings(t *testing.T) {
 	r = e.call("POST", "/nodes/"+f.ID+"/bindings", "", fmt.Sprintf(`{"group_id": %q, "role": "developer"}`, g1))
 	e.expect(r, 201, "bind g1 on folder")
 	gb1 := r.str("id")
-	if r.body["member_id"] != nil || r.str("group_id") != g1 || r.str("principal") != "group" || r.str("name") != "Platform" || r.body["guest"] != false {
+	if r.body["member_id"] != nil || r.str("group_id") != g1 {
 		t.Fatalf("group binding %v", r.body)
+	}
+	if _, hasPrincipal := r.body["principal"]; hasPrincipal {
+		t.Fatalf("binding must not include principal: %v", r.body)
+	}
+	if _, hasGuest := r.body["guest"]; hasGuest {
+		t.Fatalf("binding must not include guest: %v", r.body)
+	}
+	if _, hasName := r.body["name"]; hasName {
+		t.Fatalf("binding must not include denormalized name: %v", r.body)
 	}
 	e.expect(e.call("POST", "/nodes/"+f.ID+"/bindings", "", fmt.Sprintf(`{"group_id": %q, "role": "developer"}`, g1)), 409, "duplicate group role binding")
 
@@ -91,10 +100,10 @@ func TestGroupsAndGroupBindings(t *testing.T) {
 	e.expect(r, 200, "list bindings at p1")
 	foundG1, foundG2 := false, false
 	for _, b := range r.list("bindings") {
-		if b["id"] == gb1 && b["group_id"] == g1 && b["member_id"] == nil && b["inherited"] == true && b["principal"] == "group" {
+		if b["id"] == gb1 && b["group_id"] == g1 && b["member_id"] == nil && b["inherited"] == true {
 			foundG1 = true
 		}
-		if b["id"] == gb2 && b["group_id"] == g2 && b["member_id"] == nil && b["inherited"] == false && b["principal"] == "group" {
+		if b["id"] == gb2 && b["group_id"] == g2 && b["member_id"] == nil && b["inherited"] == false {
 			foundG2 = true
 		}
 	}
@@ -161,73 +170,56 @@ func TestGroupsAndGroupBindings(t *testing.T) {
 	}
 }
 
-func TestGroupsGuestAndAutoRemovalAndPurge(t *testing.T) {
+func TestGroupsDecoupledFromMemberExistenceAndPurge(t *testing.T) {
 	e := setup(t)
 	org, _ := e.org(e.person("alice"), "Gruow")
 	f := e.child(org, "folder", "Apps")
 	p := e.child(f, "project", "Web")
 
-	// Carol joins as a guest via project invite.
+	// Carol joins via a root invite with a project grant and no root role.
 	carolUser := e.person("carol")
-	if _, err := e.store.Redeem(e.ctx, carolUser, e.invite(p, "viewer").Token); err != nil {
+	if _, err := e.store.Redeem(e.ctx, e.snap(), carolUser, e.invite(org, "", Grant{NodeID: p.ID, Role: "viewer"}).Token); err != nil {
 		t.Fatal(err)
 	}
 	carol := e.memberOf(org, "carol")
 
-	// Initially carol is a guest.
+	// Member shape has type, no guest, no principal.
 	r := e.call("GET", "/nodes/"+org.ID+"/members/"+carol, "", "")
-	if r.body["guest"] != true {
-		t.Fatalf("expected guest=true, got %v", r.body)
+	if r.str("type") != MemberTypeUser {
+		t.Fatalf("expected type=user, got %v", r.body)
+	}
+	if _, hasGuest := r.body["guest"]; hasGuest {
+		t.Fatalf("member must not have guest field: %v", r.body)
 	}
 
-	// Add carol to a group bound at the root: guest flips to false.
 	g := e.call("POST", "/nodes/"+org.ID+"/groups", "", `{"name": "AllStaff"}`).str("id")
 	e.expect(e.call("POST", "/nodes/"+org.ID+"/groups/"+g+"/members", "", fmt.Sprintf(`{"member_id": %q}`, carol)), 201, "add carol")
 	rootBinding := e.call("POST", "/nodes/"+org.ID+"/bindings", "", fmt.Sprintf(`{"group_id": %q, "role": "member"}`, g)).str("id")
-	r = e.call("GET", "/nodes/"+org.ID+"/members/"+carol, "", "")
-	if r.body["guest"] != false {
-		t.Fatalf("expected guest=false with root group binding, got %v", r.body)
-	}
 
-	// Deleting carol's direct project binding keeps carol active because she is in group g.
+	// Deleting direct binding, group binding, and group leaves carol active (0 bindings = 0 permissions).
 	e.expect(e.call("DELETE", "/nodes/"+p.ID+"/bindings/"+e.bindingOf(carol, p.ID), "", ""), 204, "delete direct binding")
-	if e.removed(carol) {
-		t.Fatal("carol should stay active while in a group")
-	}
-
-	// Deleting the group's root binding makes carol a guest again, still active because she's in g.
 	e.expect(e.call("DELETE", "/nodes/"+org.ID+"/bindings/"+rootBinding, "", ""), 204, "delete root group binding")
-	if e.removed(carol) {
-		t.Fatal("deleting a group binding should not remove group members")
-	}
-	r = e.call("GET", "/nodes/"+org.ID+"/members/"+carol, "", "")
-	if r.body["guest"] != true {
-		t.Fatalf("expected guest=true after root group binding removed, got %v", r.body)
-	}
-
-	// Deleting group g leaves carol with no direct bindings and no groups: carol is removed.
 	before := e.lastEvent()
 	e.expect(e.call("DELETE", "/nodes/"+org.ID+"/groups/"+g, "", ""), 204, "delete group")
 	e.expect(e.call("DELETE", "/nodes/"+org.ID+"/groups/"+g, "", ""), 204, "delete group again")
-	if !e.removed(carol) {
-		t.Fatal("carol left with no bindings and no groups should be removed")
+	if e.removed(carol) {
+		t.Fatal("deleting a group must not auto-remove members")
 	}
-	if got := e.eventsAfter(before); !slices.Equal(got, []string{"member.removed " + carol + " " + org.ID + " person"}) {
-		t.Fatalf("events %v", got)
+	if got := e.eventsAfter(before); len(got) != 0 {
+		t.Fatalf("expected no member.removed events, got %v", got)
 	}
 
-	// Removing a member from their last group also removes them when they have no direct bindings.
+	// Removing a member from their last group also keeps them active; suspended members cannot be added to groups.
 	dana := e.join(org, "dana", "member")
 	g2 := e.call("POST", "/nodes/"+org.ID+"/groups", "", `{"name": "Team"}`).str("id")
 	e.expect(e.call("POST", "/nodes/"+org.ID+"/groups/"+g2+"/members", "", fmt.Sprintf(`{"member_id": %q}`, dana)), 201, "add dana")
 	e.expect(e.call("DELETE", "/nodes/"+org.ID+"/bindings/"+e.bindingOf(dana, org.ID), "", ""), 204, "drop dana direct binding")
-	if e.removed(dana) {
-		t.Fatal("dana is still in g2")
-	}
 	e.expect(e.call("DELETE", "/nodes/"+org.ID+"/groups/"+g2+"/members/"+dana, "", ""), 204, "remove dana from g2")
-	if !e.removed(dana) {
-		t.Fatal("dana left with no bindings and no groups should be removed")
+	if e.removed(dana) {
+		t.Fatal("removing from last group must not auto-remove member")
 	}
+	e.expect(e.call("PATCH", "/nodes/"+org.ID+"/members/"+dana+"/status", "", `{"status":"suspended"}`), 200, "suspend dana")
+	e.expect(e.call("POST", "/nodes/"+org.ID+"/groups/"+g2+"/members", "", fmt.Sprintf(`{"member_id": %q}`, dana)), 422, "suspended member rejected from group")
 
 	// Purging a child node with a group binding deletes the group binding cleanly and keeps the group.
 	e.expect(e.call("POST", "/nodes/"+p.ID+"/bindings", "", fmt.Sprintf(`{"group_id": %q, "role": "viewer"}`, g2)), 201, "bind g2 on p")

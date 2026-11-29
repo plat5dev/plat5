@@ -72,8 +72,8 @@ func TestResolve(t *testing.T) {
 		t.Fatalf("ResolveWithCustom (disabled) = %+v", disabled)
 	}
 
-	// ResolveWithCustom unions custom permissions and ignores "*" when custom_roles is true.
-	snapWithCustom := parseUnitConfig(t, strings.Replace(unitTestConfig, `"creator_role": "admin"`, `"creator_role": "admin", "custom_roles": true`, 1))
+	// ResolveWithCustom unions custom permissions and ignores "*" when custom_roles is enabled.
+	snapWithCustom := parseUnitConfig(t, strings.Replace(unitTestConfig, `"creator_role": "admin"`, `"creator_role": "admin", "custom_roles": {}`, 1))
 	custom := ResolveWithCustom(snapWithCustom, []string{"viewer"}, []string{"billing:read", "*", "project:read"})
 	if custom.All || !custom.Has("billing:read") || !custom.Has("project:read") || custom.Has("other:perm") {
 		t.Fatalf("ResolveWithCustom (enabled) = %+v", custom)
@@ -222,7 +222,7 @@ func TestReadResourceSearchValidation(t *testing.T) {
 func TestAdmitResponseAlwaysIncludesEveryField(t *testing.T) {
 	// The gateway requires every AdmitResponse field to be present on the wire,
 	// even when nil (it treats a missing key as identity failing with 503).
-	raw, err := json.Marshal(admitResponse(&Admitted{Valid: true, Principal: "person", UserID: "01u"}))
+	raw, err := json.Marshal(admitResponse(&Admitted{Valid: true, UserID: "01u"}))
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
@@ -232,10 +232,9 @@ func TestAdmitResponseAlwaysIncludesEveryField(t *testing.T) {
 	}
 	for _, key := range []string{
 		"valid",
-		"principal",
 		"key_id",
 		"allowed_cidrs",
-		"org_allowed_cidrs",
+		"root_allowed_cidrs",
 		"nodes",
 		"member_id",
 		"user_id",

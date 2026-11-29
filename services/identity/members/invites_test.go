@@ -71,8 +71,19 @@ func TestCreateInvite(t *testing.T) {
 		e.expect(e.call("POST", "/nodes/"+org.ID+"/invites", "", `{"role": "member", "expires_in": "`+d+`"}`), 201, "expires_in "+d)
 	}
 
+	// Grants-only invite without a root role succeeds.
+	r = e.call("POST", "/nodes/"+org.ID+"/invites", "", `{"grants": [{"node_id": "`+p.ID+`", "role": "viewer"}]}`)
+	e.expect(r, 201, "grants-only invite")
+	if r.body["role"] != nil || r.str("root_id") != org.ID {
+		t.Fatalf("grants-only invite: %v", r.body)
+	}
+
+	// Invites are root-only.
+	e.expect(e.call("POST", "/nodes/"+p.ID+"/invites", "", `{"role": "viewer"}`), 404, "invite below root")
+	e.expect(e.call("GET", "/nodes/"+p.ID+"/invites", "", ""), 404, "list invites below root")
+
 	for _, c := range []struct{ node, body, msg string }{
-		{org.ID, `{}`, "Choose a role."},
+		{org.ID, `{}`, "Choose a role or at least one grant."},
 		{org.ID, `{"role": "member", "expires_in": "59s"}`, "Expiry must be between 60 seconds and 30 days."},
 		{org.ID, `{"role": "member", "expires_in": "31d"}`, "Expiry must be between 60 seconds and 30 days."},
 		{org.ID, `{"role": "member", "expires_in": "soon"}`, "Expiry must be between 60 seconds and 30 days."},
@@ -82,8 +93,6 @@ func TestCreateInvite(t *testing.T) {
 		{org.ID, `{"role": "member", "max_uses": "lots"}`, "Max uses must be a number of at least 1, or null for unlimited."},
 		{org.ID, `{"role": "member", "max_uses": "unlimited"}`, "Max uses must be a number of at least 1, or null for unlimited."},
 		{org.ID, `{"role": "member", "max_uses": 1.5}`, "Max uses must be a number of at least 1, or null for unlimited."},
-		{p.ID, `{}`, "Choose a role."},
-		{p.ID, `{"role": "viewer", "grants": [{"node_id": "` + p.ID + `", "role": "viewer"}]}`, "Only an invite to the organization can grant more."},
 		{org.ID, `{"role": "member", "grants": [{"node_id": "` + otherFolder.ID + `", "role": "browser"}]}`, "That doesn't look right."},
 		{org.ID, `{"role": "member", "grants": [{"node_id": "` + org.ID + `", "role": "admin"}]}`, "That doesn't look right."},
 		{org.ID, `{"role": "member", "grants": [{"node_id": "` + p.ID + `", "role": "viewer"}, {"node_id": "` + p.ID + `", "role": "admin"}]}`, "That doesn't look right."},
@@ -131,7 +140,7 @@ func TestRedeemAtARoot(t *testing.T) {
 	if node["id"] != org.ID || node["kind"] != "organization" || len(node["ancestors"].([]any)) != 0 {
 		t.Fatalf("redeem %v", r.body)
 	}
-	if got := e.eventsAfter(before); !slices.Equal(got, []string{"member.created " + member + " " + org.ID + " person"}) {
+	if got := e.eventsAfter(before); !slices.Equal(got, []string{"member.created " + member + " " + org.ID}) {
 		t.Fatalf("events %v", got)
 	}
 	if r.headers[auditx.NodesHeader] != org.ID || r.headers[auditx.MemberHeader] != member {
@@ -163,40 +172,40 @@ func TestRedeemAtARoot(t *testing.T) {
 	e.expect(e.redeem(frank, "plat5-i-1-"+strings.Repeat("A", 43)), 404, "a well-formed unknown token")
 	// A token of another brand is unknown, even with a stored hash.
 	acme := NewStore(e.pool, e.nodes, "acme").WithClock(e.clock.now)
-	if _, err := acme.Redeem(e.ctx, frank, token); err == nil || err.Error() != "NOT_FOUND: Resource not found." {
+	if _, err := acme.Redeem(e.ctx, e.snap(), frank, token); err == nil || err.Error() != "NOT_FOUND: Resource not found." {
 		t.Fatalf("another brand's redeem: %v", err)
 	}
 	e.expect(e.redeem(member, token), 404, "redeem as a member id")
 }
 
-func TestRedeemBelowARootMakesAGuest(t *testing.T) {
+func TestRedeemGrantsOnlyInvite(t *testing.T) {
 	e := setup(t)
 	dana := e.person("dana")
 	org, admin := e.org(dana, "Gruow")
 	f := e.child(org, "folder", "One")
 	p := e.child(f, "project", "One")
-	_, token := e.inviteToken(p.ID, `{"role": "viewer", "max_uses": null}`)
+	_, token := e.inviteToken(org.ID, `{"grants": [{"node_id": "`+p.ID+`", "role": "viewer"}], "max_uses": null}`)
 
 	outsider := e.person("outside")
 	r := e.redeem(outsider, token)
 	e.expect(r, 200, "redeem")
-	guest := r.str("member_id")
+	memberID := r.str("member_id")
 	node, _ := r.body["node"].(map[string]any)
-	if node["id"] != p.ID || len(node["ancestors"].([]any)) != 2 {
+	if node["id"] != org.ID {
 		t.Fatalf("redeem %v", r.body)
 	}
-	if r.headers[auditx.NodesHeader] != org.ID+","+f.ID+","+p.ID || r.headers[auditx.MemberHeader] != guest {
-		t.Fatalf("named chain %v", r.headers)
+	if e.count(`SELECT count(*) FROM bindings WHERE member_id = $1 AND node_id = $2`, memberID, org.ID) != 0 {
+		t.Fatal("grants-only invite should not bind at root")
 	}
-	if m := e.call("GET", "/nodes/"+org.ID+"/members/"+guest, "", ""); m.body["guest"] != true {
-		t.Fatalf("not a guest: %v", m.body)
+	if e.count(`SELECT count(*) FROM bindings WHERE member_id = $1 AND node_id = $2 AND role = 'viewer'`, memberID, p.ID) != 1 {
+		t.Fatal("grants-only invite should bind on child node")
 	}
-	// Someone already in the tree just gets the binding.
+	// Someone already in the tree gets the child grant.
 	r = e.redeem(dana, token)
 	if r.status != 200 || r.str("member_id") != admin {
 		t.Fatalf("member redeem %d %v", r.status, r.body)
 	}
-	if e.count(`SELECT count(*) FROM bindings WHERE member_id = $1 AND node_id = $2`, admin, p.ID) != 1 {
+	if e.count(`SELECT count(*) FROM bindings WHERE member_id = $1 AND node_id = $2 AND role = 'viewer'`, admin, p.ID) != 1 {
 		t.Fatal("member not bound")
 	}
 }
@@ -217,7 +226,7 @@ func TestInviteEndings(t *testing.T) {
 	if r := e.redeem(frank, token); r.status != 409 || r.code() != "INVITE_NOT_REDEEMABLE" || r.details()["reason"] != "revoked" || r.message() != "This invite is no longer valid." {
 		t.Fatalf("revoked: %d %s", r.status, r.message())
 	}
-	e.expect(e.call("DELETE", "/nodes/"+f.ID+"/invites/"+inviteID, "", ""), 404, "revoke on another node")
+	e.expect(e.call("DELETE", "/nodes/"+f.ID+"/invites/"+inviteID, "", ""), 404, "revoke on non-root")
 
 	// Expired: read as expired at once; the sweeper writes it.
 	inviteID, token = e.inviteToken(org.ID, `{"role": "member", "expires_in": "2m"}`)
@@ -238,30 +247,21 @@ func TestInviteEndings(t *testing.T) {
 	// A delete revokes nothing: while deleted the invite is refused, and
 	// restored it works again.
 	_, rootToken := e.inviteToken(org.ID, `{"role": "member"}`)
-	_, folderToken := e.inviteToken(f.ID, `{"role": "browser"}`)
 	if _, err := e.nodes.Delete(e.ctx, e.snap(), org.ID); err != nil {
 		t.Fatal(err)
 	}
-	for _, tok := range []string{rootToken, folderToken} {
-		r := e.redeem(frank, tok)
-		if r.status != 409 || r.code() != "INVITE_NOT_REDEEMABLE" || r.details()["reason"] != "node_deleted" {
-			t.Fatalf("on a deleted node: %d %v", r.status, r.body)
-		}
-	}
-	if r := e.redeem(frank, folderToken); r.message() != "This invite's folder was deleted." {
-		t.Fatalf("message %q", r.message())
+	r = e.redeem(frank, rootToken)
+	if r.status != 409 || r.code() != "INVITE_NOT_REDEEMABLE" || r.details()["reason"] != "node_deleted" || r.message() != "This invite's organization was deleted." {
+		t.Fatalf("on a deleted node: %d %v", r.status, r.body)
 	}
 	if _, _, err := e.nodes.Restore(e.ctx, org.ID); err != nil {
 		t.Fatal(err)
 	}
-	for _, tok := range []string{rootToken, folderToken} {
-		e.expect(e.redeem(frank, tok), 200, "after restore")
-	}
+	e.expect(e.redeem(frank, rootToken), 200, "after restore")
 }
 
-// An existing member redeeming a root invite gets what they don't hold yet:
-// the grants, on live nodes; a binding they hold stays as it is. It's a use
-// when it binds anything.
+// An existing member redeeming a root invite gets any (node, role) bindings
+// they don't already hold; bindings for the exact same (node, role) are skipped.
 func TestRedeemAtARootByAMember(t *testing.T) {
 	e := setup(t)
 	org, _ := e.org(e.person("dana"), "Gruow")
@@ -273,7 +273,7 @@ func TestRedeemAtARootByAMember(t *testing.T) {
 	member := e.join(org, "erin", "member")
 	e.bind(q, member, "viewer")
 	inviteID, token := e.inviteToken(org.ID, `{"max_uses": 3, "role": "developer", "grants": [
-		{"node_id": "`+p.ID+`", "role": "viewer"}, {"node_id": "`+q.ID+`", "role": "admin"},
+		{"node_id": "`+p.ID+`", "role": "viewer"}, {"node_id": "`+q.ID+`", "role": "viewer"},
 		{"node_id": "`+gone.ID+`", "role": "admin"}]}`)
 	if _, err := e.nodes.Delete(e.ctx, e.snap(), gone.ID); err != nil {
 		t.Fatal(err)
@@ -286,16 +286,17 @@ func TestRedeemAtARootByAMember(t *testing.T) {
 	if r.str("member_id") != member || len(e.eventsAfter(before)) != 0 {
 		t.Fatalf("redeem %v, events %v", r.body, e.eventsAfter(before))
 	}
+	// erin keeps member on org, gains developer on org and viewer on p; already held viewer on q; gone skipped.
 	for _, c := range []struct {
 		node *nodes.Node
 		role string
-	}{{org, "member"}, {p, "viewer"}, {q, "viewer"}} {
+	}{{org, "member"}, {org, "developer"}, {p, "viewer"}, {q, "viewer"}} {
 		if e.count(`SELECT count(*) FROM bindings WHERE member_id = $1 AND node_id = $2 AND role = $3`, member, c.node.ID, c.role) != 1 {
 			t.Fatalf("binding on %s: want %s", c.node.Kind+" "+c.node.DisplayName, c.role)
 		}
 	}
-	if e.count(`SELECT count(*) FROM bindings WHERE member_id = $1`, member) != 3 {
-		t.Fatal("a grant on a deleted node, or a second binding on a node")
+	if e.count(`SELECT count(*) FROM bindings WHERE member_id = $1`, member) != 4 {
+		t.Fatal("unexpected binding count")
 	}
 	if uses() != 1 {
 		t.Fatalf("uses %d, want 1", uses())
@@ -303,14 +304,7 @@ func TestRedeemAtARootByAMember(t *testing.T) {
 
 	// Nothing left to bind: not a use.
 	e.expect(e.redeem(erin, token), 200, "redeem again")
-	if uses() != 1 || e.count(`SELECT count(*) FROM bindings WHERE member_id = $1`, member) != 3 {
+	if uses() != 1 || e.count(`SELECT count(*) FROM bindings WHERE member_id = $1`, member) != 4 {
 		t.Fatal("a redeem that binds nothing changed something")
-	}
-
-	// Below a root, the same: someone already bound there binds nothing.
-	_, below := e.inviteToken(q.ID, `{"role": "admin"}`)
-	e.expect(e.redeem(erin, below), 200, "redeem below")
-	if e.count(`SELECT count(*) FROM bindings WHERE member_id = $1 AND node_id = $2 AND role = 'viewer'`, member, q.ID) != 1 {
-		t.Fatal("a held binding changed")
 	}
 }

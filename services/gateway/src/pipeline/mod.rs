@@ -31,10 +31,6 @@ pub use permissions::permitted;
 
 pub const MEMBER_ID_HEADER: &str = "X-Plat5-Member-Id";
 pub const USER_ID_HEADER: &str = "X-Plat5-User-Id";
-pub const PRINCIPAL_HEADER: &str = "X-Plat5-Principal";
-
-/// Admit's `principal` for a service account.
-const SERVICE_ACCOUNT: &str = "service_account";
 
 /// The failed-auth limiter's bucket. `@` is in no policy name, so no policy shares it.
 const AUTH_FAILURE_BUCKET: &str = "@auth-failure";
@@ -58,29 +54,6 @@ impl Counter for RateLimiter {
 pub struct Limit {
     pub requests: u64,
     pub window_seconds: u64,
-}
-
-/// Whether the admitted principal is a person or a service account.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PrincipalKind {
-    Person,
-    ServiceAccount,
-}
-
-impl PrincipalKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PrincipalKind::Person => "person",
-            PrincipalKind::ServiceAccount => "service_account",
-        }
-    }
-
-    fn from_wire(raw: Option<&str>) -> Self {
-        match raw {
-            Some(SERVICE_ACCOUNT) => PrincipalKind::ServiceAccount,
-            _ => PrincipalKind::Person,
-        }
-    }
 }
 
 /// Scope-specific identity carried by an admitted [`Caller`].
@@ -110,7 +83,6 @@ pub struct Caller {
     pub key_id: Option<String>,
     /// A JWT's key id, for the request span.
     pub kid: Option<String>,
-    pub principal: PrincipalKind,
     pub identity: CallerIdentity,
 }
 
@@ -208,7 +180,6 @@ pub struct RequestCredential {
     pub auth_type: Option<AuthType>,
     /// The key's id, once admit recognized the key.
     pub key_id: Option<String>,
-    pub principal: Option<String>,
     pub root_id: Option<String>,
     pub node_id: Option<String>,
     pub member_id: Option<String>,
@@ -224,10 +195,9 @@ pub enum Rejection {
     NotFound,
     /// **403** at the permission check: no route permission held.
     Denied,
-    /// **403** before the rate limit: a service account on a user route.
-    ServiceAccount,
-    /// **403** before the rate limit: a scoped or root-restricted personal API key on a user route.
-    ScopedCredential,
+    /// **403** before the rate limit: a credential that cannot call user routes
+    /// (service account, narrowed personal key, or scoped JWT).
+    UserRouteForbidden,
     /// **429**. `info` is set on an admitted route, None on the failed-auth limiter.
     RateLimited {
         retry_after: u64,
@@ -243,10 +213,7 @@ impl Rejection {
     pub fn status(&self) -> u16 {
         match self {
             Rejection::Unauthorized(_) => 401,
-            Rejection::NotFound
-            | Rejection::Denied
-            | Rejection::ServiceAccount
-            | Rejection::ScopedCredential => 403,
+            Rejection::NotFound | Rejection::Denied | Rejection::UserRouteForbidden => 403,
             Rejection::RateLimited { .. } => 429,
             Rejection::BadPathParam => 400,
             Rejection::Unavailable => 503,
@@ -258,8 +225,7 @@ impl Rejection {
         match self {
             Rejection::Unauthorized(err) => ApiError::unauthorized_for(&route.scope, err.details()),
             Rejection::NotFound | Rejection::Denied => ApiError::forbidden(&route.required),
-            Rejection::ServiceAccount => ApiError::service_account_forbidden(),
-            Rejection::ScopedCredential => ApiError::scoped_credential_forbidden(),
+            Rejection::UserRouteForbidden => ApiError::user_route_forbidden(),
             Rejection::RateLimited { retry_after, .. } => ApiError::rate_limited(*retry_after),
             Rejection::BadPathParam => ApiError::invalid_request(),
             Rejection::Unavailable => ApiError::service_unavailable(),
@@ -283,17 +249,11 @@ pub(super) enum AdmitOutcome {
         key_id: Option<String>,
         ip_rejected: bool,
     },
-    /// Valid service account on a user route (**403**, not counted by auth-failure limiter).
-    ServiceAccount {
-        principal: Option<String>,
-    },
-    /// Valid narrowed personal key on a user route (**403**, not counted by auth-failure limiter).
-    ScopedCredential {
-        principal: Option<String>,
-    },
-    /// Org IP allowlist, missing node, or caller not admitted to this tree (**403**).
+    /// Valid credential that cannot call user routes (**403**, not counted by auth-failure limiter).
+    UserRouteForbidden,
+    /// Root IP allowlist, missing node, or caller not admitted to this tree (**403**).
     NotAdmitted {
-        org_ip_rejected: bool,
+        root_ip_rejected: bool,
     },
     /// Identity didn't answer (**503**).
     Unavailable,
@@ -462,27 +422,14 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
                 },
             );
         }
-        if service_account_on_user_route(&req, &answer) {
-            return (
-                key_id,
-                AdmitOutcome::ServiceAccount {
-                    principal: answer.principal.clone(),
-                },
-            );
+        if req.chain.is_empty() && answer.user_id.is_none() {
+            return (key_id, AdmitOutcome::UserRouteForbidden);
         }
-        if scoped_key_on_user_route(&req, &answer) {
-            return (
-                key_id,
-                AdmitOutcome::ScopedCredential {
-                    principal: answer.principal.clone(),
-                },
-            );
-        }
-        if !answer.allows_org_ip(ip) {
+        if !answer.allows_root_ip(ip) {
             return (
                 key_id,
                 AdmitOutcome::NotAdmitted {
-                    org_ip_rejected: true,
+                    root_ip_rejected: true,
                 },
             );
         }
@@ -490,7 +437,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
             return (
                 key_id,
                 AdmitOutcome::NotAdmitted {
-                    org_ip_rejected: false,
+                    root_ip_rejected: false,
                 },
             );
         }
@@ -527,7 +474,6 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         match outcome {
             AdmitOutcome::Admitted(caller) => {
                 let caller = *caller;
-                cred.principal = Some(caller.principal.as_str().to_string());
                 cred.member_id = caller.member_id().map(str::to_string);
                 cred.user_id = caller.user_id().map(str::to_string);
                 cred.root_id = caller.root_id().map(str::to_string);
@@ -553,16 +499,9 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
                 );
                 Err(self.count_refusal(ip).await.unwrap_or(rejection))
             }
-            AdmitOutcome::ServiceAccount { principal } => {
-                cred.principal = principal;
-                Err(Rejection::ServiceAccount)
-            }
-            AdmitOutcome::ScopedCredential { principal } => {
-                cred.principal = principal;
-                Err(Rejection::ScopedCredential)
-            }
-            AdmitOutcome::NotAdmitted { org_ip_rejected } => {
-                if org_ip_rejected {
+            AdmitOutcome::UserRouteForbidden => Err(Rejection::UserRouteForbidden),
+            AdmitOutcome::NotAdmitted { root_ip_rejected } => {
+                if root_ip_rejected {
                     info!(
                         client_ip = ip,
                         "caller rejected by root security policy ip allowlist"
@@ -653,7 +592,6 @@ fn caller_from_answer(
         auth_type,
         key_id: answer.key_id.clone(),
         kid,
-        principal: PrincipalKind::from_wire(answer.principal.as_deref()),
         identity,
     }
 }
@@ -686,22 +624,6 @@ pub(super) fn prepare_authorization(
     }
     let requests = build_authzen_requests(matched, caller, &actions, ip, request_id)?;
     Ok(AuthzDecision::External { requests })
-}
-
-/// A valid service account's answer on a user route (an empty chain): user
-/// routes are a person's own, so the gateway refuses it with a **403**.
-fn service_account_on_user_route(req: &AdmitRequest, answer: &AdmitAnswer) -> bool {
-    answer.valid && req.chain.is_empty() && answer.principal.as_deref() == Some(SERVICE_ACCOUNT)
-}
-
-/// A narrowed (scoped or root-restricted) personal API key or scoped JWT on a
-/// user route: identity returns `user_id: null` so it cannot manage user-level
-/// resources.
-fn scoped_key_on_user_route(req: &AdmitRequest, answer: &AdmitAnswer) -> bool {
-    answer.valid
-        && req.chain.is_empty()
-        && answer.user_id.is_none()
-        && answer.principal.as_deref() != Some(SERVICE_ACCOUNT)
 }
 
 /// Admit's request for a matched route: the credential, the chain refs as
@@ -841,10 +763,6 @@ pub fn forward(matched: &Matched, admitted: &Admitted) -> Result<Forward, Reject
         if let Some(user) = c.user_id() {
             headers.push((USER_ID_HEADER.to_string(), user.to_string()));
         }
-        headers.push((
-            PRINCIPAL_HEADER.to_string(),
-            c.principal.as_str().to_string(),
-        ));
     }
     Ok(Forward { path, headers })
 }
@@ -897,7 +815,6 @@ fn build_authzen_requests(
     };
 
     let mut subj_props = BTreeMap::new();
-    subj_props.insert("principal".into(), json!(caller.principal.as_str()));
     if let Some(root_id) = caller.root_id() {
         subj_props.insert("root_id".into(), json!(root_id));
     }

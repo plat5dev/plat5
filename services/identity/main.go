@@ -25,6 +25,7 @@ import (
 	"github.com/plat5dev/plat5/identity/metrics"
 	"github.com/plat5dev/plat5/identity/middleware"
 	"github.com/plat5dev/plat5/identity/nodes"
+	"github.com/plat5dev/plat5/identity/rbac"
 	"github.com/plat5dev/plat5/identity/telemetry"
 )
 
@@ -68,12 +69,14 @@ func main() {
 	}
 	pdp := access.NewHTTPPDP()
 	nodeStore := nodes.NewStore(pool)
-	memberStore := members.NewStore(pool, nodeStore, cfg.SecretBrand).WithPDP(pdp).WithFeed(src)
+	memberStore := members.NewStore(pool, nodeStore, cfg.SecretBrand).WithPDP(pdp)
+	rbacStore := rbac.NewStore(pool, nodeStore)
 	accessStore := access.NewStore(pool, cfg.SecretBrand, memberStore).WithPDP(pdp)
 	invalidationStore := lifecycle.NewInvalidationStore(pool)
 	invalidationHandler := lifecycle.NewInvalidationHandler(invalidationStore, src, lifecycle.LongPollWait)
 	nodeStore.WithInvalidationNotifier(invalidationHandler.Notify)
 	memberStore.WithInvalidationNotifier(invalidationHandler.Notify)
+	rbacStore.WithInvalidationNotifier(invalidationHandler.Notify)
 	sweeper := nodes.NewSweeper(nodeStore, baseLogger)
 	sweeper.Also("expire invites", memberStore.ExpireInvites)
 	sweeper.Also("prune admit invalidations", invalidationStore.Prune)
@@ -91,6 +94,7 @@ func main() {
 
 	nodeHandler := nodes.NewHandler(nodeStore, src)
 	memberHandler := members.NewHandler(memberStore, src)
+	rbacHandler := rbac.NewHandler(rbacStore, src)
 	accessHandler := access.NewHandler(accessStore, src)
 	lifecycleHandler := lifecycle.NewHandler(lifecycle.NewStore(pool), lifecycle.LongPollWait)
 	wg.Add(1)
@@ -104,7 +108,7 @@ func main() {
 		invalidationHandler.Follow(runCtx, lifecycle.PollInterval, baseLogger)
 	}()
 
-	app := newPublicApp(telem, nodeHandler, memberHandler)
+	app := newPublicApp(telem, nodeHandler, memberHandler, rbacHandler)
 	internalApp := newInternalApp(telem, pool, src, lifecycleHandler, invalidationHandler, nodeHandler, accessHandler)
 
 	baseLogger.Info().
@@ -157,7 +161,7 @@ func main() {
 	}
 }
 
-func newPublicApp(telem *telemetry.Telemetry, nodeHandler *nodes.Handler, memberHandler *members.Handler) *fiber.App {
+func newPublicApp(telem *telemetry.Telemetry, nodeHandler *nodes.Handler, memberHandler *members.Handler, rbacHandler *rbac.Handler) *fiber.App {
 	app := fiber.New(fiber.Config{
 		AppName:      "identity",
 		ErrorHandler: apierrors.FiberErrorHandler,
@@ -173,6 +177,7 @@ func newPublicApp(telem *telemetry.Telemetry, nodeHandler *nodes.Handler, member
 
 	nodeHandler.Mount(app)
 	memberHandler.Mount(app)
+	rbacHandler.Mount(app)
 	return app
 }
 

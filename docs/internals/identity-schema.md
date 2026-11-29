@@ -32,16 +32,16 @@ CREATE TABLE node_ancestors (                         -- closure table, depth 0 
 );
 
 CREATE TABLE principals (
-    id            TEXT PRIMARY KEY,                    -- never sent outside identity
-    kind          TEXT NOT NULL CHECK (kind IN ('person', 'service_account')),
-    user_id       TEXT UNIQUE,                         -- persons only: the id user routes carry
+    id            TEXT PRIMARY KEY,                    -- internal credential owner id; never sent outside identity
+    kind          TEXT NOT NULL CHECK (kind IN ('user', 'service_account')),
+    user_id       TEXT UNIQUE,                         -- users only: the id user routes carry
     status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
-    name          TEXT,                                -- a service account's name; a person's, null until known
+    name          TEXT,                                -- a service account's name; a user's, null until known
     node_id       TEXT REFERENCES nodes (id),          -- service accounts only
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     CHECK ((kind = 'service_account') = (node_id IS NOT NULL)),
-    CHECK ((kind = 'person') = (user_id IS NOT NULL))
+    CHECK ((kind = 'user') = (user_id IS NOT NULL))
 );
 
 CREATE TABLE idp_links (
@@ -51,10 +51,10 @@ CREATE TABLE idp_links (
     PRIMARY KEY (issuer, subject)
 );
 
-CREATE TABLE members (                                -- one per principal per tree: the id services see
+CREATE TABLE members (                                -- one per user or service account per tree: the id services see
     id            TEXT PRIMARY KEY,
     principal_id  TEXT REFERENCES principals (id) ON DELETE SET NULL,
-    principal     TEXT NOT NULL CHECK (principal IN ('person', 'service_account')),  -- outlives the principal
+    member_type   TEXT NOT NULL CHECK (member_type IN ('user', 'service_account')),  -- outlives the principal
     root_id       TEXT NOT NULL REFERENCES nodes (id),
     suspended_at  TIMESTAMPTZ,                         -- reversible per-tree suspension
     removed_at    TIMESTAMPTZ,                         -- set once; never cleared
@@ -63,7 +63,7 @@ CREATE TABLE members (                                -- one per principal per t
 );
 CREATE UNIQUE INDEX members_active_uidx ON members (principal_id, root_id) WHERE removed_at IS NULL;
 
-CREATE TABLE groups (                                  -- flat collections of active members in one tree
+CREATE TABLE groups (                                  -- flat collections of active members in one tree (built-in RBAC)
     id          TEXT PRIMARY KEY,
     root_id     TEXT NOT NULL REFERENCES nodes (id),
     name        TEXT NOT NULL,
@@ -86,8 +86,8 @@ CREATE TABLE root_security_policies (
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE TABLE org_roles (
-    id           TEXT PRIMARY KEY,                     -- ULID; never collides with letter-prefixed predefined slugs
+CREATE TABLE custom_roles (
+    id           TEXT PRIMARY KEY,                     -- ULID; never collides with letter-prefixed predefined names
     root_id      TEXT NOT NULL REFERENCES nodes (id),
     display_name TEXT NOT NULL,
     description  TEXT NOT NULL DEFAULT '',
@@ -96,15 +96,15 @@ CREATE TABLE org_roles (
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX org_roles_root_idx ON org_roles (root_id);
-CREATE UNIQUE INDEX org_roles_root_name_uidx ON org_roles (root_id, LOWER(display_name));
+CREATE INDEX custom_roles_root_idx ON custom_roles (root_id);
+CREATE UNIQUE INDEX custom_roles_root_name_uidx ON custom_roles (root_id, LOWER(display_name));
 
 CREATE TABLE bindings (
     id         TEXT PRIMARY KEY,
     member_id  TEXT REFERENCES members (id),
     group_id   TEXT REFERENCES groups (id) ON DELETE CASCADE,
     node_id    TEXT NOT NULL REFERENCES nodes (id),   -- under the member's or group's root
-    role       TEXT NOT NULL,                         -- predefined slug or root org_role id; grants nothing if gone
+    role       TEXT NOT NULL,                         -- predefined name or root custom_role id; grants nothing if gone
     expires_at TIMESTAMPTZ,                           -- optional JIT expiry
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -129,9 +129,9 @@ CREATE TABLE api_keys (
 
 CREATE TABLE invites (
     id           TEXT PRIMARY KEY,
-    node_id      TEXT NOT NULL REFERENCES nodes (id),  -- below a root: can admit a guest
-    role         TEXT NOT NULL,
-    grants       JSONB NOT NULL DEFAULT '[]',         -- [{node_id, role}] under the same root
+    root_id      TEXT NOT NULL REFERENCES nodes (id),  -- root nodes only
+    role         TEXT,                                 -- optional root role (NULL for grants-only or external authorizer)
+    grants       JSONB NOT NULL DEFAULT '[]',          -- [{node_id, role}] under the same root
     token_hash   TEXT NOT NULL UNIQUE,                 -- the token is shown once, at create
     token_prefix TEXT NOT NULL,
     status       TEXT NOT NULL CHECK (status IN ('active', 'redeemed', 'revoked', 'expired')),
@@ -150,16 +150,15 @@ CREATE TABLE events (                                 -- append-only; outlives w
     node_id     TEXT,                                  -- node events
     member_id   TEXT,                                  -- member events
     root_id     TEXT,                                  -- node and member events
-    principal   TEXT CHECK (principal IN ('person', 'service_account')),  -- member events
     user_id     TEXT,                                  -- user events
     occurred_at TIMESTAMPTZ NOT NULL DEFAULT now(),    -- the transaction's time
     -- Each type carries its own fields and no others.
     CHECK ((type LIKE 'node.%') = (kind IS NOT NULL AND node_id IS NOT NULL)),
-    CHECK ((type LIKE 'member.%') = (member_id IS NOT NULL AND principal IS NOT NULL)),
+    CHECK ((type LIKE 'member.%') = (member_id IS NOT NULL)),
     CHECK ((type LIKE 'user.%') = (user_id IS NOT NULL)),
     CHECK ((type LIKE 'user.%') = (root_id IS NULL)),
     CHECK (type LIKE 'node.%' OR (kind IS NULL AND node_id IS NULL)),
-    CHECK (type LIKE 'member.%' OR (member_id IS NULL AND principal IS NULL))
+    CHECK (type LIKE 'member.%' OR member_id IS NULL)
 );
 
 CREATE TABLE admit_invalidations (                    -- commit-ordered cache invalidations; pruned on sweep
@@ -178,18 +177,17 @@ CREATE TABLE admit_invalidation_watermark (           -- highest pruned id; keep
 
 Additional indexes include `nodes_root_id_idx` on `nodes (root_id, id)` for root-scoped listings and custom-role cleanup.
 
-Ids are lowercase ULIDs with no prefix ([ids](../concepts/model.md#ids-and-slugs)). Principal ids never leave identity; a person's `user_id` is a separate id, sent only on user routes and in `user.*` events.
+Ids are lowercase ULIDs with no prefix ([ids](../concepts/model.md#ids-and-slugs)). Internal `principals.id` values never leave identity; a user's `user_id` is a separate id, sent only on user routes and in `user.*` events.
 
 ### Invariants the code enforces
 
 The rules themselves are in the concept docs ([access](../concepts/access.md), [lifecycle](../concepts/lifecycle.md)). What the tables hold to:
 
-- **Members.** At most one active member per principal per tree (`members_active_uidx`). `removed_at` is set once and never cleared. An active member always has its principal (the `CHECK`): only a removed member's `principal_id` is ever `NULL`.
-- **Guests.** Not stored; read from the bindings.
+- **Members.** At most one active member per principal per tree (`members_active_uidx`). `removed_at` is set once and never cleared. An active member always has its principal (the `CHECK`): only a removed member's `principal_id` is ever `NULL`. Membership is independent of bindings: removing bindings, groups, custom roles, or purging a child node never auto-removes a user member.
 - **Closed world.** A binding's node is under its member's root. A service account's member is in the tree of its `node_id`.
 - **Roles.** A binding's `role` is kept as written. A role that's missing, or not bindable at the binding's kind, grants nothing.
 - **Deletions.** Each delete stamps one `deletion_id` on every node it soft-deletes; restore matches on it. A node already deleted keeps its own id.
 - **Purge.** Purge sets `status = 'purged'` and keeps the row. Below a root it sets `slug` to `NULL`, freeing it; a purged root keeps its slug until an operator releases it.
-- **Writes that touch members** take the tree's lock, so "one active member" and "removed when left with no bindings" can't race.
+- **Writes that touch members** take the tree's lock so "one active member" cannot race.
 - **Account deletion** removes the members it found with their trees locked, then locks the principal row `FOR UPDATE`, removes any member that a join inserted meanwhile (the join's foreign key held the row, so the lock waited for it), and deletes the principal. A join that inserts after the lock waits on the row and then fails the foreign key.
-- **Events and invalidations.** A change writes its lifecycle events and admit invalidations after every other write, taking the one serialization advisory lock held to commit so sequence ids commit in order, a reader never sees a later id before an earlier one commits, and concurrent writes cannot deadlock. A person's row and its `user.created` are written together, as are the principal's deletion and its `user.deleted`. Old `admit_invalidations` rows are pruned on the background sweep; any gateway cursor older than the oldest remaining row gets `reset: true`.
+- **Events and invalidations.** A change writes its lifecycle events and admit invalidations after every other write, taking the one serialization advisory lock held to commit so sequence ids commit in order, a reader never sees a later id before an earlier one commits, and concurrent writes cannot deadlock. A user's row and its `user.created` are written together, as are the user's deletion and its `user.deleted`. Old `admit_invalidations` rows are pruned on the background sweep; any gateway cursor older than the oldest remaining row gets `reset: true`.

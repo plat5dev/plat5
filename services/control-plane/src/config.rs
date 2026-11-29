@@ -38,9 +38,7 @@ pub struct Config {
     #[serde(default)]
     pub creator_role: Option<String>,
     #[serde(default)]
-    pub custom_roles: bool,
-    #[serde(default)]
-    pub permissions: BTreeMap<String, PermissionMeta>,
+    pub custom_roles: CustomRoles,
     #[serde(default)]
     pub authorizer: Option<Authorizer>,
     #[serde(default)]
@@ -172,6 +170,41 @@ pub struct Role {
     pub bindable_at: Vec<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CustomRoles {
+    pub enabled: bool,
+    pub permissions: BTreeMap<String, PermissionMeta>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CustomRolesObject {
+    #[serde(default)]
+    permissions: BTreeMap<String, PermissionMeta>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CustomRolesRaw {
+    Flag(bool),
+    Object(CustomRolesObject),
+}
+
+impl<'de> serde::Deserialize<'de> for CustomRoles {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match CustomRolesRaw::deserialize(d)? {
+            CustomRolesRaw::Flag(enabled) => Ok(CustomRoles {
+                enabled,
+                permissions: BTreeMap::new(),
+            }),
+            CustomRolesRaw::Object(obj) => Ok(CustomRoles {
+                enabled: true,
+                permissions: obj.permissions,
+            }),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionMeta {
@@ -180,7 +213,7 @@ pub struct PermissionMeta {
     #[serde(default)]
     pub bindable_at: Vec<String>,
     #[serde(default = "yes")]
-    pub custom_role_assignable: bool,
+    pub assignable: bool,
 }
 
 fn default_authorizer_timeout() -> String {

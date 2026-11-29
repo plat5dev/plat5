@@ -54,10 +54,9 @@ type ChainNode struct {
 // Admitted is admit's answer. Empty strings are nulls on the wire.
 type Admitted struct {
 	Valid            bool
-	Principal        string
 	KeyID            string
 	AllowedCIDRs     []string
-	OrgAllowedCIDRs  []string
+	RootAllowedCIDRs []string
 	Nodes            []ChainNode
 	MemberID         string
 	UserID           string
@@ -147,7 +146,6 @@ func (s *Store) Admit(ctx context.Context, snap *feed.Snapshot, in AdmitInput) (
 	}
 	out := &Admitted{
 		Valid:           true,
-		Principal:       p.kind,
 		KeyID:           p.keyID,
 		AllowedCIDRs:    p.allowedCIDRs,
 		ExpiresAt:       p.expiresAt,
@@ -155,7 +153,7 @@ func (s *Store) Admit(ctx context.Context, snap *feed.Snapshot, in AdmitInput) (
 		ConfigRevision:  configRev,
 	}
 	if userRoute {
-		// A person's user id. A service account, a personal key narrowed by
+		// A user's user id. A service account, a personal key narrowed by
 		// scopes or allowed_roots, or a JWT narrowed by the scope claim gets
 		// no user_id and is refused with 403.
 		if len(p.scopes) == 0 && len(p.allowedRoots) == 0 && (in.IdP == nil || !in.IdP.HasScopes) {
@@ -183,14 +181,14 @@ func (s *Store) Admit(ctx context.Context, snap *feed.Snapshot, in AdmitInput) (
 		op.OK("not found")
 		return out, nil
 	}
-	out.OrgAllowedCIDRs = policy.allowedCIDRs
+	out.RootAllowedCIDRs = policy.allowedCIDRs
 
 	if len(p.allowedRoots) > 0 && !slices.Contains(p.allowedRoots, chain[0].ID) {
 		op.OK("root disallowed")
 		return out, nil
 	}
 	// Enforce per-root auth & security policies.
-	if in.Credential != nil && p.kind == principalPerson && !policy.allowPersonalKeys {
+	if in.Credential != nil && p.kind == principalUser && !policy.allowPersonalKeys {
 		op.OK("personal keys disallowed")
 		return out, nil
 	}
@@ -331,7 +329,7 @@ func (s *Store) idpPrincipal(ctx context.Context, c IdPClaims) (*admitPrincipal,
 	if !admissible(status, nil) {
 		return nil, seq, nil
 	}
-	return &admitPrincipal{id: principalID, kind: principalPerson, userID: userID, invalidationSeq: seq}, seq, nil
+	return &admitPrincipal{id: principalID, kind: principalUser, userID: userID, invalidationSeq: seq}, seq, nil
 }
 
 // claimName is a name claim as a person's name: trimmed, and cut to the
@@ -390,7 +388,7 @@ func (s *Store) resolveAdmitChain(
 	var rootTier *string
 	var minExpiresAt *time.Time
 	var allowPersonalKeys *bool
-	var orgAllowedCIDRs []string
+	var rootAllowedCIDRs []string
 	var requiredClaimsRaw []byte
 	var invSeq int64
 	err := s.pool.QueryRow(ctx, `
@@ -464,7 +462,7 @@ func (s *Store) resolveAdmitChain(
 				SELECT b.role, b.expires_at, cr.permissions AS custom_perms
 				FROM resolved bn
 				JOIN bindings b ON b.node_id = bn.id
-				LEFT JOIN org_roles cr
+				LEFT JOIN custom_roles cr
 				  ON $11 AND cr.id = b.role AND cr.root_id = bn.root_id AND bn.kind = ANY(cr.bindable_at)
 				WHERE NOT $12
 				  AND (b.expires_at IS NULL OR b.expires_at > $10)
@@ -490,7 +488,7 @@ func (s *Store) resolveAdmitChain(
 			`+lifecycle.InvalidationHeadSQL+`
 	`, pos, kinds, refVals, isIDs, n, allowDeleted, principalID, bindKinds, bindRoles, now, customRolesOn, externalAuthz).Scan(
 		&nodeIDs, &memberID, &roles, &customPerms, &rootTier, &minExpiresAt,
-		&allowPersonalKeys, &orgAllowedCIDRs, &requiredClaimsRaw, &invSeq,
+		&allowPersonalKeys, &rootAllowedCIDRs, &requiredClaimsRaw, &invSeq,
 	)
 	if err != nil {
 		return nil, "", nil, nil, nil, nil, defaultPolicy, 0, false, err
@@ -506,8 +504,8 @@ func (s *Store) resolveAdmitChain(
 	if allowPersonalKeys != nil {
 		policy.allowPersonalKeys = *allowPersonalKeys
 	}
-	if len(orgAllowedCIDRs) > 0 {
-		policy.allowedCIDRs = orgAllowedCIDRs
+	if len(rootAllowedCIDRs) > 0 {
+		policy.allowedCIDRs = rootAllowedCIDRs
 	}
 	if len(requiredClaimsRaw) > 0 {
 		var req map[string][]string

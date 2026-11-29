@@ -13,19 +13,17 @@ import (
 	"github.com/plat5dev/plat5/identity/internal/id"
 	"github.com/plat5dev/plat5/identity/lifecycle"
 	"github.com/plat5dev/plat5/identity/nodes"
+	"github.com/plat5dev/plat5/identity/rbac"
 )
 
-// Member is one principal's presence in one tree.
+// Member is one user's or service account's presence in one root tree.
 type Member struct {
 	ID        string
 	RootID    string
-	Principal string
+	Type      string // "user" or "service_account"
 	Name      *string
 	Suspended bool
 	Removed   bool
-	// Guest is a person's non-removed member with no unexpired binding at its
-	// root (docs/concepts/model.md). Derived, not stored.
-	Guest     bool
 	CreatedAt time.Time
 }
 
@@ -40,67 +38,37 @@ func (m *Member) Status() string {
 	return StatusActive
 }
 
-// guestSQL is whether member m is a guest: a person's non-removed member with no
-// unexpired effective binding at its root (directly or through a group).
-func guestSQL(nowParam string) string {
-	return `(m.principal = 'person' AND m.removed_at IS NULL AND NOT EXISTS (
-	SELECT 1 FROM bindings gb
-	WHERE gb.node_id = m.root_id
-	  AND (gb.expires_at IS NULL OR gb.expires_at > ` + nowParam + `)
-	  AND (
-		gb.member_id = m.id
-		OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = gb.group_id AND gm.member_id = m.id)
-	)))`
-}
-
-// memberSelect reads Members; nowParam names the timestamp placeholder and where uses $1 on.
-func memberSelect(nowParam, where string) string {
+func memberSelect(where string) string {
 	return `
-		SELECT m.id, m.root_id, m.principal, p.name, m.suspended_at IS NOT NULL, m.removed_at IS NOT NULL, ` + guestSQL(nowParam) + `, m.created_at
-		FROM members m LEFT JOIN principals p ON p.id = m.principal_id
-		WHERE ` + where
-}
-
-// memberSelectNoGuest reads Members in external authorizer mode, where bindings
-// are unused and no member is a guest.
-func memberSelectNoGuest(where string) string {
-	return `
-		SELECT m.id, m.root_id, m.principal, p.name, m.suspended_at IS NOT NULL, m.removed_at IS NOT NULL, false, m.created_at
+		SELECT m.id, m.root_id, m.member_type, p.name, m.suspended_at IS NOT NULL, m.removed_at IS NOT NULL, m.created_at
 		FROM members m LEFT JOIN principals p ON p.id = m.principal_id
 		WHERE ` + where
 }
 
 func scanMember(row dbx.Scannable) (*Member, error) {
 	var m Member
-	err := row.Scan(&m.ID, &m.RootID, &m.Principal, &m.Name, &m.Suspended, &m.Removed, &m.Guest, &m.CreatedAt)
-	if err != nil {
+	if err := row.Scan(&m.ID, &m.RootID, &m.Type, &m.Name, &m.Suspended, &m.Removed, &m.CreatedAt); err != nil {
 		return nil, err
 	}
 	return &m, nil
 }
 
-func (s *Store) getMember(ctx context.Context, q dbx.Querier, memberID string, externalAuthz bool) (*Member, error) {
+func (s *Store) getMember(ctx context.Context, q dbx.Querier, memberID string) (*Member, error) {
 	if !id.Valid(memberID) {
 		return nil, ErrNotFound
 	}
-	var m *Member
-	var err error
-	if externalAuthz {
-		m, err = scanMember(q.QueryRow(ctx, memberSelectNoGuest(`m.id = $1`), memberID))
-	} else {
-		m, err = scanMember(q.QueryRow(ctx, memberSelect("$2", `m.id = $1`), memberID, s.now().UTC()))
-	}
+	m, err := scanMember(q.QueryRow(ctx, memberSelect(`m.id = $1`), memberID))
 	if dbx.IsNoRows(err) {
 		return nil, ErrNotFound
 	}
 	return m, err
 }
 
-// ensurePerson finds the person behind an IdP subject, or creates them with
+// ensureUser finds the user behind an IdP subject, or creates them with
 // a user id and user.created. It holds that subject's lock, so two first
-// sign-ins make one person.
-func (s *Store) ensurePerson(ctx context.Context, w *write, issuer, subject string) (principalID, userID string, err error) {
-	if _, err := w.tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, hashtext($2 || ' ' || $3))`, personLockSpace, issuer, subject); err != nil {
+// sign-ins make one user.
+func (s *Store) ensureUser(ctx context.Context, w *write, issuer, subject string) (principalID, userID string, err error) {
+	if _, err := w.tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, hashtext($2 || ' ' || $3))`, userLockSpace, issuer, subject); err != nil {
 		return "", "", err
 	}
 	err = w.tx.QueryRow(ctx, `
@@ -116,7 +84,7 @@ func (s *Store) ensurePerson(ctx context.Context, w *write, issuer, subject stri
 	now := s.now().UTC()
 	principalID, userID = id.New(), id.New()
 	if _, err := w.tx.Exec(ctx, `
-		INSERT INTO principals (id, kind, user_id, created_at, updated_at) VALUES ($1, 'person', $2, $3, $3)
+		INSERT INTO principals (id, kind, user_id, created_at, updated_at) VALUES ($1, 'user', $2, $3, $3)
 	`, principalID, userID, now); err != nil {
 		return "", "", err
 	}
@@ -129,16 +97,16 @@ func (s *Store) ensurePerson(ctx context.Context, w *write, issuer, subject stri
 	return principalID, userID, nil
 }
 
-// FirstSignIn creates the person behind a new IdP subject, seeding their name
+// FirstSignIn creates the user behind a new IdP subject, seeding their name
 // from the claim if present and not already set. It implements
-// access.PersonRegistrar.
+// access.UserRegistrar.
 func (s *Store) FirstSignIn(ctx context.Context, issuer, subject, name string) (principalID, userID, status string, err error) {
 	w, err := s.begin(ctx)
 	if err != nil {
 		return "", "", "", err
 	}
 	defer w.rollback(ctx)
-	principalID, _, err = s.ensurePerson(ctx, w, issuer, subject)
+	principalID, _, err = s.ensureUser(ctx, w, issuer, subject)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -160,7 +128,7 @@ func (s *Store) FirstSignIn(ctx context.Context, issuer, subject, name string) (
 }
 
 // lockedRoot locks a root's tree and checks it's a root: the only nodes with
-// a members API.
+// a members, invites, or security-policy API.
 func (s *Store) lockedRoot(ctx context.Context, w *write, rootID string) (*nodes.Node, error) {
 	n, err := s.nodes.LockedNode(ctx, w.tx, rootID)
 	if err != nil {
@@ -189,19 +157,20 @@ type AddMemberInput struct {
 	Role            string
 }
 
-// AddMember makes the person behind an IdP subject a member of a root, with
-// role bound at the root. The person is created if the subject is new.
-func (s *Store) AddMember(ctx context.Context, snap *feed.Snapshot, rootID string, in AddMemberInput) (*Member, *Binding, error) {
+// AddMember makes the user behind an IdP subject a member of a root, and in
+// built-in RBAC mode binds role at the root. The user is created if the
+// subject is new.
+func (s *Store) AddMember(ctx context.Context, snap *feed.Snapshot, rootID string, in AddMemberInput) (*Member, *rbac.Binding, error) {
 	m, b, err := s.addMember(ctx, snap, rootID, in)
 	if err == errPrincipalGone {
-		// The person's account was deleted while this add waited on it, and
+		// The user's account was deleted while this add waited on it, and
 		// its IdP link went with it: the subject is new again.
 		m, b, err = s.addMember(ctx, snap, rootID, in)
 	}
 	return m, b, err
 }
 
-func (s *Store) addMember(ctx context.Context, snap *feed.Snapshot, rootID string, in AddMemberInput) (*Member, *Binding, error) {
+func (s *Store) addMember(ctx context.Context, snap *feed.Snapshot, rootID string, in AddMemberInput) (*Member, *rbac.Binding, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "add_member", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
@@ -227,11 +196,11 @@ func (s *Store) addMember(ctx context.Context, snap *feed.Snapshot, rootID strin
 			return nil, nil, op.Expected("invalid", errors.FieldError("role", "Roles are managed by the external authorizer."))
 		}
 	} else {
-		if err := checkRoleTx(ctx, w.tx, snap, root.ID, in.Role, root.Kind, "role"); err != nil {
+		if err := rbac.CheckRoleTx(ctx, w.tx, snap, root.ID, in.Role, root.Kind, "role"); err != nil {
 			return nil, nil, op.Expected("invalid", err)
 		}
 	}
-	principalID, userID, err := s.ensurePerson(ctx, w, issuer, subject)
+	principalID, userID, err := s.ensureUser(ctx, w, issuer, subject)
 	if err != nil {
 		return nil, nil, op.Fail(err)
 	}
@@ -240,24 +209,25 @@ func (s *Store) addMember(ctx context.Context, snap *feed.Snapshot, rootID strin
 		return nil, nil, op.Fail(err)
 	}
 	if existing != "" {
-		return nil, nil, op.Expected("exists", errors.ConflictError("This person is already a member.", "member_id", existing))
+		return nil, nil, op.Expected("exists", errors.ConflictError("This user is already a member.", "member_id", existing))
 	}
-	memberID, err := s.insertMember(ctx, w, principalID, PrincipalPerson, root.ID)
+	memberID, err := s.insertMember(ctx, w, principalID, MemberTypeUser, root.ID)
 	if err == errPrincipalGone {
 		return nil, nil, op.Expected("account deleted", err)
 	}
 	if err != nil {
 		return nil, nil, op.Fail(err)
 	}
-	var b *Binding
+	var b *rbac.Binding
 	if !snap.ExternalAuthz() {
-		b, err = s.insertBinding(ctx, w, memberID, root.ID, in.Role, nil)
+		b, err = rbac.InsertMemberBindingTx(ctx, w.tx, memberID, root.ID, in.Role, nil, s.now().UTC())
 		if err != nil {
 			return nil, nil, op.Reject(err)
 		}
+		w.invalidate(lifecycle.InvalidateMember(memberID))
 	}
 	w.invalidate(lifecycle.InvalidateUser(userID))
-	m, err := s.getMember(ctx, w.tx, memberID, snap.ExternalAuthz())
+	m, err := s.getMember(ctx, w.tx, memberID)
 	if err != nil {
 		return nil, nil, op.Fail(err)
 	}
@@ -268,23 +238,22 @@ func (s *Store) addMember(ctx context.Context, snap *feed.Snapshot, rootID strin
 	return m, b, nil
 }
 
-// ListMembers is a root's active members, guests marked, id ascending.
-func (s *Store) ListMembers(ctx context.Context, rootID string, limit int, startingAfter string) ([]*Member, bool, error) {
+// ListMembers is a root's active members (optionally filtered by memberType),
+// id ascending.
+func (s *Store) ListMembers(ctx context.Context, rootID, memberType string, limit int, startingAfter string) ([]*Member, bool, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "list_members", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
+	switch memberType {
+	case "", MemberTypeUser, MemberTypeServiceAccount:
+	default:
+		return nil, false, op.Expected("invalid", errors.FieldError("type", errors.FallbackValidation))
+	}
 	if err := s.checkRoot(ctx, rootID); err != nil {
 		return nil, false, op.Reject(err, nodes.ErrNotFound)
 	}
-	var rows pgx.Rows
-	var err error
-	if s.externalAuthz() {
-		rows, err = s.pool.Query(ctx, memberSelectNoGuest(`m.root_id = $1 AND m.removed_at IS NULL AND m.id > $2 ORDER BY m.id LIMIT $3`),
-			rootID, startingAfter, limit+1)
-	} else {
-		rows, err = s.pool.Query(ctx, memberSelect("$4", `m.root_id = $1 AND m.removed_at IS NULL AND m.id > $2 ORDER BY m.id LIMIT $3`),
-			rootID, startingAfter, limit+1, s.now().UTC())
-	}
+	rows, err := s.pool.Query(ctx, memberSelect(`m.root_id = $1 AND m.removed_at IS NULL AND ($4 = '' OR m.member_type = $4) AND m.id > $2 ORDER BY m.id LIMIT $3`),
+		rootID, startingAfter, limit+1, memberType)
 	if err != nil {
 		return nil, false, op.Fail(err)
 	}
@@ -305,7 +274,7 @@ func (s *Store) GetMember(ctx context.Context, rootID, memberID string) (*Member
 	if err := s.checkRoot(ctx, rootID); err != nil {
 		return nil, op.Reject(err, nodes.ErrNotFound)
 	}
-	m, err := s.getMember(ctx, s.pool, memberID, s.externalAuthz())
+	m, err := s.getMember(ctx, s.pool, memberID)
 	if err == nil && m.RootID != rootID {
 		err = ErrNotFound
 	}
@@ -316,10 +285,10 @@ func (s *Store) GetMember(ctx context.Context, rootID, memberID string) (*Member
 	return m, nil
 }
 
-// RemoveMember removes a member from a root's tree: bindings deleted,
-// member.removed. Final. A member already removed is left as it is: changed
-// is false. Returns the member's status prior to removal when changed is true.
-// A service account's member goes only with the service account.
+// RemoveMember removes a member (user or service account) from a root's tree:
+// bindings and group memberships deleted, member.removed written. For a
+// service account member, its principal and API keys are deleted as well.
+// Final. A member already removed is left as it is: changed is false.
 func (s *Store) RemoveMember(ctx context.Context, rootID, memberID string) (string, bool, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "remove_member", dbx.DefaultTimeout)
 	defer cancel()
@@ -340,9 +309,6 @@ func (s *Store) RemoveMember(ctx context.Context, rootID, memberID string) (stri
 	}
 	if err != nil {
 		return "", false, op.Reject(err, ErrNotFound)
-	}
-	if m.principal == PrincipalServiceAccount {
-		return "", false, op.Expected("service account", errors.FieldError("member_id", "Delete the service account to remove it."))
 	}
 	if m.removed {
 		op.OK("unchanged")
@@ -409,24 +375,29 @@ func (s *Store) SetMemberStatus(ctx context.Context, rootID, memberID, status st
 			return "", nil, op.Fail(err)
 		}
 		w.invalidate(lifecycle.InvalidateMember(m.id))
-		if m.principal == PrincipalPerson && m.principalID != nil {
+		if m.memberType == MemberTypeUser && m.principalID != nil {
 			var userID string
-			if err := w.tx.QueryRow(ctx, `SELECT user_id FROM principals WHERE id = $1`, *m.principalID).Scan(&userID); err == nil && userID != "" {
+			if err := w.tx.QueryRow(ctx, `SELECT user_id FROM principals WHERE id = $1`, *m.principalID).Scan(&userID); err != nil {
+				return "", nil, op.Fail(err)
+			}
+			if userID != "" {
 				w.invalidate(lifecycle.InvalidateUser(userID))
 			}
-		} else if m.principal == PrincipalServiceAccount && m.principalID != nil {
-			if rows, err := w.tx.Query(ctx, `SELECT id FROM api_keys WHERE principal_id = $1 AND revoked_at IS NULL`, *m.principalID); err == nil {
-				for rows.Next() {
-					var kid string
-					if rows.Scan(&kid) == nil {
-						w.invalidate(lifecycle.InvalidateKey(kid))
-					}
-				}
-				rows.Close()
+		} else if m.memberType == MemberTypeServiceAccount && m.principalID != nil {
+			rows, err := w.tx.Query(ctx, `SELECT id FROM api_keys WHERE principal_id = $1 AND revoked_at IS NULL`, *m.principalID)
+			if err != nil {
+				return "", nil, op.Fail(err)
+			}
+			keyIDs, err := pgx.CollectRows(rows, pgx.RowTo[string])
+			if err != nil {
+				return "", nil, op.Fail(err)
+			}
+			for _, kid := range keyIDs {
+				w.invalidate(lifecycle.InvalidateKey(kid))
 			}
 		}
 	}
-	after, err := s.getMember(ctx, w.tx, m.id, s.externalAuthz())
+	after, err := s.getMember(ctx, w.tx, m.id)
 	if err != nil {
 		return "", nil, op.Fail(err)
 	}

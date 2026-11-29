@@ -21,32 +21,32 @@ import (
 )
 
 const (
-	principalPerson = "person"
+	principalUser   = "user"
 	statusActive    = "active"
 	storeTracerName = "identity.access.store"
 )
 
-// PersonRegistrar creates a person on first sign-in for a new IdP subject,
+// UserRegistrar creates a user on first sign-in for a new IdP subject,
 // seeding their display name when present. *members.Store implements it.
-type PersonRegistrar interface {
+type UserRegistrar interface {
 	FirstSignIn(ctx context.Context, issuer, subject, name string) (principalID, userID, status string, err error)
 }
 
 // Store decides access questions against identity's Postgres tables and the
 // control plane's live snapshot. Its only write path is delegating first sign-in
-// to PersonRegistrar and seeding an empty person's display name from IdP claims.
+// to UserRegistrar and seeding an empty user's display name from IdP claims.
 type Store struct {
 	pool      *pgxpool.Pool
 	brand     string
-	registrar PersonRegistrar
+	registrar UserRegistrar
 	pdp       PDP
 	tracer    trace.Tracer
 	now       func() time.Time
 }
 
 // NewStore needs SECRET_BRAND to validate API key prefixes and registrar to
-// create a person on first IdP sign-in.
-func NewStore(pool *pgxpool.Pool, brand string, registrar PersonRegistrar) *Store {
+// create a user on first IdP sign-in.
+func NewStore(pool *pgxpool.Pool, brand string, registrar UserRegistrar) *Store {
 	return &Store{
 		pool:      pool,
 		brand:     brand,
@@ -71,7 +71,7 @@ func (s *Store) WithClock(now func() time.Time) *Store {
 	return &c
 }
 
-var errNoRegistrar = stderrors.New("access: no PersonRegistrar configured for first sign-in")
+var errNoRegistrar = stderrors.New("access: no UserRegistrar configured for first sign-in")
 
 // MemberTarget is one (member, target node) pair whose effective roles along
 // the node's ancestor chain should be resolved.
@@ -81,7 +81,7 @@ type MemberTarget struct {
 }
 
 // CountsWithCustomSQL is the SQL condition for a binding b on node bn that
-// counts when the caller has already LEFT JOINed org_roles as crAlias:
+// counts when the caller has already LEFT JOINed custom_roles as crAlias:
 // its role is in the document and bindable at bn's kind, or matched crAlias.
 func CountsWithCustomSQL(kinds, roles, crAlias string) string {
 	return `((bn.kind, b.role) IN (SELECT * FROM unnest(` + kinds + `::text[], ` + roles + `::text[])) OR ` + crAlias + `.id IS NOT NULL)`
@@ -124,7 +124,7 @@ func HeldOnTargets(
 			OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = b.group_id AND gm.member_id = c.member_id)
 		)
 		JOIN nodes bn ON bn.id = b.node_id
-		LEFT JOIN org_roles cr
+		LEFT JOIN custom_roles cr
 		  ON $7 AND cr.id = b.role AND cr.root_id = bn.root_id AND bn.kind = ANY(cr.bindable_at)
 		WHERE (bn.status = 'active' OR ($8 AND bn.id = c.node_id))
 		  AND (b.expires_at IS NULL OR b.expires_at > $6)
@@ -162,7 +162,7 @@ func Resolve(snap *feed.Snapshot, roles []string) Permissions {
 }
 
 // ResolveWithCustom unions predefined role permissions from snap with
-// customPerms collected from matching org_roles rows. "*" in customPerms is
+// customPerms collected from matching custom_roles rows. "*" in customPerms is
 // ignored: custom roles never grant wildcard access.
 func ResolveWithCustom(snap *feed.Snapshot, roles []string, customPerms []string) Permissions {
 	out := Permissions{Set: map[string]bool{}}

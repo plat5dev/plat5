@@ -7,7 +7,7 @@
   "properties": {
     "authorizer": {
       "title": "authorizer",
-      "description": "External OpenID AuthZEN 1.0 PDP configuration. Mutually exclusive with `roles`, `creator_role`, `custom_roles`, and `permissions`.",
+      "description": "External OpenID AuthZEN 1.0 PDP configuration. Mutually exclusive with `roles`, `creator_role`, and `custom_roles`.",
       "$ref": "#/$defs/authorizer"
     }
   },

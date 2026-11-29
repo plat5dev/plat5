@@ -7,6 +7,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 
 	"github.com/plat5dev/plat5/identity/errors"
+	"github.com/plat5dev/plat5/identity/feed"
 	"github.com/plat5dev/plat5/identity/internal/auditx"
 	"github.com/plat5dev/plat5/identity/internal/httpx"
 )
@@ -41,7 +42,7 @@ func (h *Handler) GetUser(c fiber.Ctx) error {
 	return c.JSON(userResponse(u))
 }
 
-// SetName is PATCH /users/{user_id} { name }: a string sets the person's
+// SetName is PATCH /users/{user_id} { name }: a string sets the user's
 // name, null clears it. It reads no caller header.
 func (h *Handler) SetName(c fiber.Ctx) error {
 	var req struct {
@@ -202,7 +203,7 @@ func (h *Handler) DeleteServiceAccount(c fiber.Ctx) error {
 	return c.SendStatus(fiber.StatusNoContent)
 }
 
-// --- keys, on a service account or a person ---
+// --- keys, on a service account or a user ---
 
 func keyOwner(c fiber.Ctx) KeyOwner {
 	return KeyOwner{
@@ -240,7 +241,7 @@ func (h *Handler) CreateKey(c fiber.Ctx) error {
 	if err := httpx.OptionalBody(c, &req); err != nil {
 		return err
 	}
-	_, expiresAt, err := parseExpiry(req.ExpiresAt, req.ExpiresIn, h.store.now().UTC())
+	_, expiresAt, err := httpx.ParseExpiry(req.ExpiresAt, req.ExpiresIn, h.store.now().UTC(), feed.ParseDuration)
 	if err != nil {
 		return err
 	}
@@ -315,7 +316,7 @@ func (h *Handler) PatchKey(c fiber.Ctx) error {
 		}
 		patch.AllowedRoots = roots
 	}
-	expSet, expVal, err := parseExpiry(req.ExpiresAt, req.ExpiresIn, h.store.now().UTC())
+	expSet, expVal, err := httpx.ParseExpiry(req.ExpiresAt, req.ExpiresIn, h.store.now().UTC(), feed.ParseDuration)
 	if err != nil {
 		return err
 	}

@@ -56,7 +56,7 @@ fn validate_token_sync(
         return Err(JwtError::from(ErrorKind::InvalidAlgorithm));
     }
     if matches!(jwk.algorithm, AlgorithmParameters::OctetKey(_))
-        || matches!(alg, Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512)
+        || !is_allowed_asymmetric_alg(alg)
     {
         return Err(JwtError::from(ErrorKind::InvalidAlgorithm));
     }
@@ -67,12 +67,19 @@ fn validate_token_sync(
     }
 
     let mut validation = Validation::new(alg);
+    validation.leeway = 0;
+    validation.validate_nbf = true;
     validation.set_issuer(&[issuer]);
     match allowed_audiences {
-        Audiences::OneOf(list) => validation.set_audience(list),
-        Audiences::Any => validation.validate_aud = false,
+        Audiences::OneOf(list) => {
+            validation.set_audience(list);
+            validation.set_required_spec_claims(&["exp", "iss", "aud"]);
+        }
+        Audiences::Any => {
+            validation.validate_aud = false;
+            validation.set_required_spec_claims(&["exp", "iss"]);
+        }
     }
-    validation.set_required_spec_claims(&["exp"]);
 
     let decoding_key = DecodingKey::from_jwk(jwk)?;
 
@@ -92,6 +99,21 @@ fn validate_token_sync(
     }
 
     result.map(|token_data| (token_data, kid))
+}
+
+fn is_allowed_asymmetric_alg(alg: Algorithm) -> bool {
+    matches!(
+        alg,
+        Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::PS256
+            | Algorithm::PS384
+            | Algorithm::PS512
+            | Algorithm::ES256
+            | Algorithm::ES384
+            | Algorithm::EdDSA
+    )
 }
 
 fn key_algorithm_matches(kalg: KeyAlgorithm, alg: Algorithm) -> bool {
@@ -253,5 +275,54 @@ mod tests {
         }));
         let err = validate_token_sync(&token, ISSUER, &set, &Audiences::Any).unwrap_err();
         assert_eq!(*err.kind(), ErrorKind::InvalidAlgorithm);
+    }
+
+    #[test]
+    fn requires_iss_nbf_and_aud_when_configured() {
+        let set = jwks(json!({
+            "keys": [{
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "kid": "k1",
+                "use": "sig",
+                "alg": "EdDSA",
+                "x": ED25519_PUBLIC_X
+            }]
+        }));
+        let sign = |payload: Value| {
+            let mut header = Header::new(Algorithm::EdDSA);
+            header.kid = Some("k1".into());
+            encode(&header, &payload, &EncodingKey::from_ed_der(ED25519_PRIVATE_DER)).unwrap()
+        };
+        let one_of = Audiences::OneOf(vec!["api".into()]);
+
+        // Missing iss must fail.
+        let no_iss = sign(json!({ "sub": "u1", "aud": "api", "exp": future_exp() }));
+        assert!(validate_token_sync(&no_iss, ISSUER, &set, &one_of).is_err());
+        assert!(validate_token_sync(&no_iss, ISSUER, &set, &Audiences::Any).is_err());
+
+        // Missing aud fails when explicit audiences are set, passes with *.
+        let no_aud = sign(json!({ "iss": ISSUER, "sub": "u1", "exp": future_exp() }));
+        assert!(validate_token_sync(&no_aud, ISSUER, &set, &one_of).is_err());
+        assert!(validate_token_sync(&no_aud, ISSUER, &set, &Audiences::Any).is_ok());
+
+        // Future nbf must fail.
+        let future_nbf = sign(json!({
+            "iss": ISSUER,
+            "sub": "u1",
+            "aud": "api",
+            "nbf": future_exp() + 60,
+            "exp": future_exp() + 120
+        }));
+        assert!(validate_token_sync(&future_nbf, ISSUER, &set, &one_of).is_err());
+
+        // Expired by 5s must fail immediately (0s leeway).
+        let expired = sign(json!({
+            "iss": ISSUER,
+            "sub": "u1",
+            "aud": "api",
+            "exp": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - 5
+        }));
+        assert!(validate_token_sync(&expired, ISSUER, &set, &one_of).is_err());
     }
 }

@@ -11,16 +11,15 @@ The same values the upstream placeholders use, so a service can read them either
 | `X-Plat5-<Kind>-Id` (e.g. `X-Plat5-Organization-Id`, `X-Plat5-Project-Id`) | Kind routes | One per node in the chain |
 | `X-Plat5-Member-Id` | Kind routes | The caller's member id in this tree |
 | `X-Plat5-User-Id` | User routes | The caller's user id |
-| `X-Plat5-Principal` | Kind and user routes | `person` or `service_account` (always `person` on a user route) |
 | `X-Request-ID` | Every route | Correlation id, gateway-generated; also on the response |
 | `traceparent` | Every route | W3C trace context |
 | `X-Plat5-Signature` | Every route (when enabled) | Ed25519 request signature; omitted unless `UPSTREAM_SIGNING_KEY` is set ([signing](#upstream-request-signing)) |
 
 `<Kind>` is the kind name in title case, with `_` becoming `-`: `project` → `Project`, `cost_center` → `Cost-Center`.
 
-Never sent: a principal id, the caller's permissions or role, or a user id on a kind route.
+Never sent: the caller's permissions or role, or a user id on a kind route.
 
-**Recommended use:** store the member id as an owner or author when a feature needs one, and key per-person data by the user id on user routes; never decide access by the caller ([`concepts/model.md`](../concepts/model.md#where-a-field-goes)). Access is Plat5's, and the one place Plat5 reads the caller to decide it is identity's child list, filtered to what `X-Plat5-Member-Id` can see: without the header the list is unfiltered, so a front door serving a member sends it ([identity's API](api/identity.md)).
+**Recommended use:** store the member id as an owner or author when a feature needs one, and key per-user data by the user id on user routes; never decide access by the caller ([`concepts/model.md`](../concepts/model.md#where-a-field-goes)). Access is Plat5's, and the one place Plat5 reads the caller to decide it is identity's child list, filtered to what `X-Plat5-Member-Id` can see: without the header the list is unfiltered, so a front door serving a member sends it ([identity's API](api/identity.md)).
 
 ## Stripped
 

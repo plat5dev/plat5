@@ -21,6 +21,7 @@ import (
 	"github.com/plat5dev/plat5/identity/internal/auditx"
 	"github.com/plat5dev/plat5/identity/internal/testdb"
 	"github.com/plat5dev/plat5/identity/nodes"
+	"github.com/plat5dev/plat5/identity/rbac"
 )
 
 // The rules of docs/concepts/access.md and docs/concepts/lifecycle.md#members,
@@ -69,6 +70,7 @@ type env struct {
 	pool  *pgxpool.Pool
 	nodes *nodes.Store
 	store *Store
+	rbac  *rbac.Store
 	src   *feed.Source
 	clock *clock
 	app   *fiber.App
@@ -87,16 +89,19 @@ func setupWith(t *testing.T, config string) *env {
 	c := &clock{t: time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)}
 	nodeStore := nodes.NewStore(pool).WithClock(c.now)
 	src := feed.Static(parseConfig(t, config))
-	memberStore := NewStore(pool, nodeStore, "plat5").WithClock(c.now).WithFeed(src)
+	memberStore := NewStore(pool, nodeStore, "plat5").WithClock(c.now)
+	rbacStore := rbac.NewStore(pool, nodeStore).WithClock(c.now)
 	nodeStore = memberStore.nodes
 	e := &env{
 		t: t, ctx: context.Background(), pool: pool, nodes: nodeStore, clock: c,
 		src:   src,
 		store: memberStore,
+		rbac:  rbacStore,
 	}
 	e.app = fiber.New(fiber.Config{ErrorHandler: apierrors.FiberErrorHandler})
 	nodes.NewHandler(nodeStore, e.src).Mount(e.app)
 	NewHandler(e.store, e.src).Mount(e.app)
+	rbac.NewHandler(e.rbac, e.src).Mount(e.app)
 	e.internal = fiber.New(fiber.Config{ErrorHandler: apierrors.FiberErrorHandler})
 	accessHandler := access.NewHandler(access.NewStore(pool, "plat5", e.store).WithClock(c.now), e.src)
 	accessHandler.MountInternal(e.internal.Group("/internal"))
@@ -117,7 +122,7 @@ func (e *env) person(subject string) string {
 		e.t.Fatal(err)
 	}
 	defer w.rollback(e.ctx)
-	_, userID, err := e.store.ensurePerson(e.ctx, w, "https://idp.test", subject)
+	_, userID, err := e.store.ensureUser(e.ctx, w, "https://idp.test", subject)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -183,9 +188,9 @@ func (e *env) join(root *nodes.Node, subject, role string) string {
 	return m.ID
 }
 
-func (e *env) bind(n *nodes.Node, memberID, role string) *Binding {
+func (e *env) bind(n *nodes.Node, memberID, role string) *rbac.Binding {
 	e.t.Helper()
-	b, err := e.store.CreateBinding(e.ctx, e.snap(), n.ID, memberID, role, nil)
+	b, err := e.rbac.CreateBinding(e.ctx, e.snap(), n.ID, memberID, role, nil)
 	if err != nil {
 		e.t.Fatalf("bind %s on %s: %v", role, n.ID, err)
 	}
@@ -254,11 +259,11 @@ func (e *env) removed(memberID string) bool {
 }
 
 // eventsAfter is the node and member events after id after, as
-// "type [kind] id root [principal]" lines.
+// "type [kind] id root" lines.
 func (e *env) eventsAfter(after int64) []string {
 	e.t.Helper()
 	rows, err := e.pool.Query(e.ctx, `
-		SELECT type, kind, COALESCE(node_id, member_id), root_id, principal FROM events
+		SELECT type, kind, COALESCE(node_id, member_id), root_id FROM events
 		WHERE id > $1 AND type NOT LIKE 'user.%' ORDER BY id
 	`, after)
 	if err != nil {
@@ -266,15 +271,12 @@ func (e *env) eventsAfter(after int64) []string {
 	}
 	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (string, error) {
 		var typ, ref, root string
-		var kind, principal *string
-		if err := r.Scan(&typ, &kind, &ref, &root, &principal); err != nil {
+		var kind *string
+		if err := r.Scan(&typ, &kind, &ref, &root); err != nil {
 			return "", err
 		}
 		if kind != nil {
 			typ += " " + *kind
-		}
-		if principal != nil {
-			return fmt.Sprintf("%s %s %s %s", typ, ref, root, *principal), nil
 		}
 		return fmt.Sprintf("%s %s %s", typ, ref, root), nil
 	})
@@ -448,7 +450,7 @@ func ids(items []map[string]any) []string {
 
 // --- admit helpers for member/group/catalog tests ---
 
-var admitFields = []string{"valid", "principal", "key_id", "nodes", "member_id", "user_id", "permissions"}
+var admitFields = []string{"valid", "key_id", "root_allowed_cidrs", "nodes", "member_id", "user_id", "permissions"}
 
 func gatewayStatus(r response, need any) int {
 	if r.status != 200 {
@@ -463,7 +465,7 @@ func gatewayStatus(r response, need any) int {
 		return 401
 	}
 	if need == nil {
-		if r.body["principal"] == "service_account" {
+		if r.body["user_id"] == nil {
 			return 403
 		}
 		return 200

@@ -434,7 +434,7 @@ mod tests {
         Authenticator::new(
             JwtValidatorState::new(
                 "https://auth".into(),
-                "http://127.0.0.1:1/jwks".into(),
+                Some("http://127.0.0.1:1/jwks".into()),
                 Audiences::Any,
             ),
             parse_subject_claim("sub"),

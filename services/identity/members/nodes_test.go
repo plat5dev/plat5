@@ -29,7 +29,7 @@ func TestCreateRoot(t *testing.T) {
 		t.Fatalf("creator bindings %d", n)
 	}
 	got := e.eventsAfter(before)
-	want := []string{"node.created organization " + orgID + " " + orgID, "member.created " + memberID + " " + orgID + " person"}
+	want := []string{"node.created organization " + orgID + " " + orgID, "member.created " + memberID + " " + orgID}
 	if !slices.Equal(got, want) {
 		t.Fatalf("events %v, want %v", got, want)
 	}
@@ -96,15 +96,18 @@ func TestBindCreatorOff(t *testing.T) {
 		t.Fatalf("project bindings %d", n)
 	}
 
-	// Off on the root kind: no member, no binding.
+	// Off on the root kind: creator still gets a member (Layer A), with no creator_role binding (Layer B).
 	rootOff := strings.Replace(testConfig,
 		`"organization": { "path": "/orgs/{organization}", "list_permission": "organization:read" }`,
 		`"organization": { "path": "/orgs/{organization}", "list_permission": "organization:read", "bind_creator": false }`, 1)
 	e = setupWith(t, rootOff)
 	r = e.callUser("POST", "/roots/organization", e.person("fay"), `{"display_name": "Nobody's"}`)
 	e.expect(r, 201, "create org")
-	if n := e.count(`SELECT count(*) FROM members WHERE root_id = $1`, r.str("id")); n != 0 {
-		t.Fatalf("members %d", n)
+	if n := e.count(`SELECT count(*) FROM members WHERE root_id = $1`, r.str("id")); n != 1 {
+		t.Fatalf("members %d, want 1", n)
+	}
+	if n := e.count(`SELECT count(*) FROM bindings WHERE node_id = $1`, r.str("id")); n != 0 {
+		t.Fatalf("bindings %d, want 0", n)
 	}
 }
 
@@ -323,21 +326,29 @@ func TestRoles(t *testing.T) {
 	r := e.call("GET", "/nodes/"+p.ID+"/roles", "", "")
 	e.expect(r, 200, "project roles")
 	got := map[string][]string{}
-	var slugs []string
+	var roleIDs []string
 	for _, role := range r.list("roles") {
-		slug := role["slug"].(string)
-		slugs = append(slugs, slug)
+		if _, hasSlug := role["slug"]; hasSlug {
+			t.Fatalf("role must not have slug field: %v", role)
+		}
+		rid := role["id"].(string)
+		roleIDs = append(roleIDs, rid)
 		for _, perm := range role["permissions"].([]any) {
-			got[slug] = append(got[slug], perm.(string))
+			got[rid] = append(got[rid], perm.(string))
 		}
 	}
-	if !slices.Equal(slugs, []string{"admin", "developer", "viewer"}) || r.body["creator_role"] != "admin" {
+	if !slices.Equal(roleIDs, []string{"admin", "developer", "viewer"}) || r.body["creator_role"] != "admin" {
 		t.Fatalf("project roles %v", r.body)
 	}
 	// Includes resolved, sorted; * as written.
 	if !slices.Equal(got["developer"], []string{"organization:read", "project:read", "project:write"}) || !slices.Equal(got["admin"], []string{"*"}) {
 		t.Fatalf("permissions %v", got)
 	}
+	// ?all=true on a non-root is 422; GET /roles/{id} is root-only (404 on non-root).
+	e.expect(e.call("GET", "/nodes/"+p.ID+"/roles?all=true", "", ""), 422, "all=true on child")
+	e.expect(e.call("GET", "/nodes/"+p.ID+"/roles/admin", "", ""), 404, "get role on child")
+	e.expect(e.call("GET", "/nodes/"+org.ID+"/roles/admin", "", ""), 200, "get role on root")
+
 	r = e.call("GET", "/nodes/"+org.ID+"/roles", "", "")
 	if len(r.list("roles")) != 6 || r.body["creator_role"] != "admin" {
 		t.Fatalf("org roles %v", r.body)

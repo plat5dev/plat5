@@ -1,13 +1,13 @@
 # Build a console
 
-A console is a client of the gateway's routes, like a CLI or a script. It holds the person's IdP token and calls routes by slug. The paths below follow identity's [reference routes](../reference/config/generated-routes.md).
+A console is a client of the gateway's routes, like a CLI or a script. It holds the user's IdP token and calls routes by slug. The paths below follow identity's [reference routes](../reference/config/generated-routes.md).
 
-## Signing in and the person
+## Signing in and the user
 
-Send the IdP's access token as `Authorization: Bearer`. There are no Plat5 sessions: the same token reaches every tree the person is in ([access](../concepts/access.md#credentials)).
+Send the IdP's access token as `Authorization: Bearer`. There are no Plat5 sessions: the same token reaches every tree the user is in ([access](../concepts/access.md#credentials)).
 
-- `GET /user` returns the person (`name` is `null` until known).
-- `PATCH /user { name }` sets or clears their name ([a person's name](../reference/idp.md#a-persons-name)).
+- `GET /user` returns the user (`name` is `null` until known).
+- `PATCH /user { name }` sets or clears their name ([a user's name](../reference/idp.md#a-persons-name)).
 - `GET /user/nodes?kind=organization` lists every org they can see, for an org switcher. Each node carries its `ancestors`, so the console builds its own URLs from the chain.
 
 ## Navigating the tree
@@ -30,7 +30,7 @@ POST /access/routes
 
 Ask by route rather than permission name so permission renames in config don't break the UI (up to 100 checks per call, [`reference/gateway.md`](../reference/gateway.md#route-checks)).
 
-`GET …/membership` on a node returns the caller's member id, active bindings, and permissions — use it to show "Admin" or "Guest" and mark "you" in member lists.
+`GET …/membership` on a node returns the caller's member id and status, plus (in built-in RBAC mode) active bindings and permissions — use it to show the caller's roles and mark "you" in member lists.
 
 Both answers are advisory: the gateway still enforces every request when it is made.
 
@@ -44,20 +44,19 @@ When a creation form includes product-specific fields owned by one of your servi
 
 ## Who has access
 
-- `GET …/bindings` lists every active binding that counts at the node (member and group), with `inherited`, `guest`, and `expires_at` fields. A member or group can hold multiple distinct roles on the same node.
-- `GET /orgs/{organization}/members` lists the org's non-removed members (active and suspended), guests marked. Use `PATCH /orgs/{organization}/members/{member_id}/status` to reversibly suspend or reactivate a member without rotating their `member_id`.
-- `GET /orgs/{organization}/groups` and `…/groups/{group_id}/members` manage in-tree groups; bind a group on any node just like a member.
-- `GET …/roles` lists system and custom roles bindable at that node, for role pickers (`GET /orgs/{organization}/roles?all=true` returns every role in the org). When `custom_roles: true`, use `GET /orgs/{organization}/permissions` to populate a custom-role editor and `POST`/`PATCH`/`DELETE /orgs/{organization}/roles` to manage custom roles.
+- `GET /orgs/{organization}/members` lists the org's non-removed members (active and suspended), with `type: "user" | "service_account"` (filterable via `?type=`). Use `PATCH /orgs/{organization}/members/{member_id}/status` to reversibly suspend or reactivate a member without rotating their `member_id`, and `DELETE /orgs/{organization}/members/{member_id}` to remove a member (works on both users and service accounts).
 - `GET`/`PATCH /orgs/{organization}/security-policy` configures org-wide `allow_personal_keys`, `allowed_cidrs`, and `required_idp_claims`.
 - `GET`/`POST`/`PATCH`/`DELETE /user/keys` and `…/service-accounts/{id}/keys` manage API keys, including optional `allowed_cidrs`, `scopes`, `allowed_roots` (personal keys), and `expires_at` / `expires_in`.
-- Removing a person's last binding in a tree permanently removes their member ([members](../concepts/lifecycle.md#members)). To move someone's only access, add the new binding before removing the old one.
+- **In built-in RBAC mode** (these routes return **404** when an external `authorizer` is configured):
+  - `GET …/bindings` lists every active binding that counts at the node (member and group) by ID (`member_id` / `group_id`, `role`, `inherited`, `expires_at`). A member or group can hold multiple distinct roles on the same node. Removing bindings does **not** remove the member; they stay active with zero permissions until explicitly removed.
+  - `GET /orgs/{organization}/groups` and `…/groups/{group_id}/members` manage in-tree groups; bind a group on any node just like a member.
+  - `GET …/roles` lists system and custom roles bindable at that node, for role pickers (`GET /orgs/{organization}/roles?all=true` returns every role in the org). When `custom_roles` is enabled, use `GET /orgs/{organization}/permissions` to populate a custom-role editor and `POST`/`PATCH`/`DELETE /orgs/{organization}/roles` to manage custom roles.
 - Adding a member by IdP subject (`POST /orgs/{organization}/members`) is not exposed in the default routes; offer it only when `POST /access/routes` answers `true` for it.
 
 ## Inviting
 
-- To the org: `POST /orgs/{organization}/invites`, with `role` and optional `grants` for child nodes.
-- To one child node (can admit a guest): `POST …/projects/{project}/invites`, when `guests:write` is granted.
-- The invitee redeems with `POST /user/invites/redeem`; the response returns the target node with its ancestors. Plat5 sends no email.
+- Invites live at the root: `POST /orgs/{organization}/invites`. In built-in RBAC mode, pass `role` (bound at the org), `grants` (roles bound on specific child nodes, for project-only access), or both. In external `authorizer` mode, omit both `role` and `grants`.
+- The invitee redeems with `POST /user/invites/redeem`; the response returns the root node. Plat5 sends no email.
 
 ## Deleting, restoring, and leaving
 

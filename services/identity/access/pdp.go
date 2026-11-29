@@ -216,14 +216,11 @@ func (p *HTTPPDP) evalChunk(ctx context.Context, authz feed.Authorizer, reqs []A
 }
 
 // BuildNodeAuthzenRequest builds the OpenID AuthZEN 1.0 request for a member
-// acting on a node, populating subject.properties (principal, root_id) and
+// acting on a node, populating subject.properties (root_id) and
 // resource.properties (root_id, <kind>_id entries, and nodes) to match
 // gateway's wire contract.
-func BuildNodeAuthzenRequest(memberID, principal, rootID, action, kind, nodeID string, chain []ChainNode) AuthzenRequest {
+func BuildNodeAuthzenRequest(memberID, rootID, action, kind, nodeID string, chain []ChainNode) AuthzenRequest {
 	subProps := map[string]any{"root_id": rootID}
-	if principal != "" {
-		subProps["principal"] = principal
-	}
 	resProps := map[string]any{"root_id": rootID}
 	if len(chain) > 0 {
 		chainNodes := make([]map[string]string, 0, len(chain))

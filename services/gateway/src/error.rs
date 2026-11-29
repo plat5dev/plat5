@@ -120,23 +120,13 @@ impl ApiError {
         }
     }
 
-    /// A service account on a user route: the credential is good, and user
-    /// routes are a person's own.
-    pub fn service_account_forbidden() -> Self {
+    /// A valid credential that cannot call user routes (service account,
+    /// narrowed personal API key, or scoped JWT).
+    pub fn user_route_forbidden() -> Self {
         Self {
             error_type: "invalid_request_error".to_string(),
             code: "FORBIDDEN".to_string(),
-            message: "Service accounts can't use this route.".to_string(),
-            details: None,
-        }
-    }
-
-    /// A scoped or root-restricted personal API key or scoped JWT on a user route.
-    pub fn scoped_credential_forbidden() -> Self {
-        Self {
-            error_type: "invalid_request_error".to_string(),
-            code: "FORBIDDEN".to_string(),
-            message: "Scoped credentials can't use this route.".to_string(),
+            message: "This credential can't use user routes.".to_string(),
             details: None,
         }
     }

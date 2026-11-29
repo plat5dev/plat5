@@ -255,10 +255,10 @@ func (e *edgeEnv) listed(subject, target, key string) []string {
 }
 
 // walkNode calls every route on the node at path (bindings, membership,
-// service accounts and keys, invites, delete and restore), as admin. other is
-// a member of the tree to bind; guest redeems the node's invite, with role.
+// service accounts and keys, delete and restore — plus invites on roots), as
+// admin. other is a member of the tree to bind; invited redeems a root invite.
 // deletedList is where the node is listed once deleted.
-func (e *edgeEnv) walkNode(admin, path, other, guest, role, deletedList string) {
+func (e *edgeEnv) walkNode(admin, path, other, invited, role, deletedList string, isRoot bool) {
 	e.t.Helper()
 	id := e.want(200, admin, "GET", path, "").str("id")
 	e.want(200, admin, "PATCH", path, `{"display_name": "Renamed"}`)
@@ -281,14 +281,16 @@ func (e *edgeEnv) walkNode(admin, path, other, guest, role, deletedList string) 
 	e.want(204, admin, "DELETE", path+"/service-accounts/"+sa+"/keys/"+k, "")
 	e.want(204, admin, "DELETE", path+"/service-accounts/"+sa, "")
 
-	invite := fmt.Sprintf(`{"role": %q}`, role)
-	e.want(200, admin, "GET", path+"/invites", "")
-	i := e.want(201, admin, "POST", path+"/invites", invite).str("id")
-	e.want(204, admin, "DELETE", path+"/invites/"+i, "")
-	token := e.want(201, admin, "POST", path+"/invites", invite).str("token")
-	redeemed := e.want(200, guest, "POST", "/user/invites/redeem", fmt.Sprintf(`{"token": %q}`, token))
-	if node, _ := redeemed.body["node"].(map[string]any); node["id"] != id {
-		e.t.Fatalf("redeem at %s: %v", path, redeemed.body)
+	if isRoot {
+		invite := fmt.Sprintf(`{"role": %q}`, role)
+		e.want(200, admin, "GET", path+"/invites", "")
+		i := e.want(201, admin, "POST", path+"/invites", invite).str("id")
+		e.want(204, admin, "DELETE", path+"/invites/"+i, "")
+		token := e.want(201, admin, "POST", path+"/invites", invite).str("token")
+		redeemed := e.want(200, invited, "POST", "/user/invites/redeem", fmt.Sprintf(`{"token": %q}`, token))
+		if node, _ := redeemed.body["node"].(map[string]any); node["id"] != id {
+			e.t.Fatalf("redeem at %s: %v", path, redeemed.body)
+		}
 	}
 
 	e.want(204, admin, "DELETE", path, "")
@@ -309,13 +311,11 @@ func TestCatalogEveryUpstreamIsServed(t *testing.T) {
 		}
 	}
 	bob := e.addBySubject(org, "bob", "member")
+	gus := e.addBySubject(org, "gus", "member")
 
-	// Below the root, gus redeems each invite and becomes a guest; at the
-	// root, the member to bind is gus, and rita redeems to join.
-	e.walkNode("alice", "/orgs/gruow/projects/gatheroom/envs/prod", bob, "gus", "admin", "/orgs/gruow/projects/gatheroom/envs?status=deleted")
-	e.walkNode("alice", "/orgs/gruow/projects/gatheroom", bob, "gus", "developer", "/orgs/gruow/projects?status=deleted")
-	gus := e.want(200, "gus", "GET", "/orgs/gruow/projects/gatheroom/membership", "").str("member_id")
-	e.walkNode("alice", "/orgs/gruow", gus, "rita", "member", "/user/nodes?kind=organization&status=deleted")
+	e.walkNode("alice", "/orgs/gruow/projects/gatheroom/envs/prod", bob, "", "admin", "/orgs/gruow/projects/gatheroom/envs?status=deleted", false)
+	e.walkNode("alice", "/orgs/gruow/projects/gatheroom", bob, "", "developer", "/orgs/gruow/projects?status=deleted", false)
+	e.walkNode("alice", "/orgs/gruow", gus, "rita", "member", "/user/nodes?kind=organization&status=deleted", true)
 
 	members := e.listed("alice", "/orgs/gruow/members", "members")
 	for _, m := range []string{bob, gus} {

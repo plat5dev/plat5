@@ -36,10 +36,11 @@ Required in `.env`:
 - `PLAT5_VERSION` — released `v*` tag (do not use `latest`)
 - `POSTGRES_PASSWORD` — URL-safe (hex recommended; raw base64 `+` / `/` breaks `DATABASE_URL`)
 - `AUDIT_OWNER_PASSWORD`, `AUDIT_WRITER_PASSWORD` — passwords for the separate `audit_owner` (`audit migrate` / `audit prune`) and non-deleting `audit_writer` (`audit serve`) Postgres roles ([audit storage](../internals/audit-storage.md#roles))
-- `ADMIN_TOKEN` — bearer token for the control plane Admin API
-- `AUTH_ISSUER`, `AUTH_JWKS_URI`, `AUTH_ALLOWED_AUDIENCES` — your IdP ([`reference/idp.md`](../reference/idp.md))
+- `AUTH_CONFIG_FILE` (recommended for production: mounted read-only multi-issuer OIDC auth config, [`reference/config/control-plane-auth.md`](../reference/config/control-plane-auth.md)) and/or `ADMIN_TOKEN` (static bearer token for the control plane Admin API; at least one is required)
+- `AUTH_ISSUER`, `AUTH_ALLOWED_AUDIENCES` — your IdP ([`reference/idp.md`](../reference/idp.md)); `AUTH_JWKS_URI` is optional when your IdP serves OIDC / OAuth 2.0 discovery metadata reachable from the gateway container
 
 Optional tuning:
+- `AUTH_JWKS_URI` — explicit JWKS URL when your IdP doesn't expose discovery metadata or when the gateway reaches JWKS over a container-internal hostname
 - `AUTH_SUBJECT_CLAIM` — defaults to `sub` (set `properties.user_id` if using [Plat5 Auth](https://github.com/plat5dev/auth))
 - `AUTH_NAME_CLAIMS` — defaults to `name,preferred_username`
 - `AUTH_SCOPE_CLAIM` — optional JWT claim path for narrowing token permissions
@@ -114,7 +115,7 @@ To allow browser clients, set `CORS_ALLOWED_ORIGINS` (and optionally `CORS_ALLOW
 
 ## Footguns
 
-- **Pick `AUTH_SUBJECT_CLAIM` before the first sign-in.** Changing it later signs existing people in as new users.
+- **Pick `AUTH_SUBJECT_CLAIM` before the first sign-in.** Changing it later signs existing users in as new users.
 - **`docker compose down -v`** wipes Postgres — identity data, audit logs, and applied config revisions.
 
 ## Pins

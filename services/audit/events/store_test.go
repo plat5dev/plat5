@@ -54,7 +54,7 @@ func testIntent(requestID string, at time.Time) *Intent {
 		OccurredAt: at.UTC().Truncate(time.Millisecond),
 		RootID:     strPtr("01o"),
 		Nodes:      []Node{{Kind: "organization", ID: "01o"}, {Kind: "project", ID: "01p"}},
-		Actor: Actor{MemberID: strPtr("01m"), Principal: strPtr(PrincipalServiceAccount), AuthType: strPtr(AuthAPIKey),
+		Actor: Actor{MemberID: strPtr("01m"), AuthType: strPtr(AuthAPIKey),
 			KeyID: strPtr("01k")},
 		Service: "identity",
 		Method:  strPtr("PATCH"),
@@ -70,7 +70,7 @@ func userEvent(requestID string, at time.Time) *Intent {
 		RequestID:  requestID,
 		OccurredAt: at.UTC().Truncate(time.Millisecond),
 		Nodes:      []Node{},
-		Actor:      Actor{UserID: strPtr("01u"), Principal: strPtr(PrincipalPerson), AuthType: strPtr(AuthJWT)},
+		Actor:      Actor{UserID: strPtr("01u"), AuthType: strPtr(AuthJWT)},
 		Service:    "identity",
 		Method:     strPtr("POST"),
 		Route:      strPtr("/orgs"),
@@ -473,7 +473,7 @@ func TestStoresWhatItsSent(t *testing.T) {
 		RequestID:  "odd",
 		OccurredAt: time.Now().UTC().Truncate(time.Millisecond),
 		Nodes:      []Node{{Kind: "organization", ID: "01o"}},
-		Actor:      Actor{MemberID: strPtr("01m"), UserID: strPtr("01u"), Principal: strPtr("robot"), AuthType: strPtr(AuthJWT), KeyID: strPtr("01k")},
+		Actor:      Actor{MemberID: strPtr("01m"), UserID: strPtr("01u"), AuthType: strPtr("mtls"), KeyID: strPtr("01k")},
 		Service:    "e10s",
 		Params:     map[string]string{},
 	}
@@ -489,7 +489,7 @@ func TestStoresWhatItsSent(t *testing.T) {
 		t.Fatalf("created_id's log: %v %+v", err, list)
 	}
 	e := list[0]
-	if *e.Actor.Principal != "robot" || *e.Actor.KeyID != "01k" || e.Method != nil || e.Route != nil || e.IP != nil ||
+	if *e.Actor.AuthType != "mtls" || *e.Actor.KeyID != "01k" || e.Method != nil || e.Route != nil || e.IP != nil ||
 		e.Outcome.Outcome != "timed_out" || e.Status != nil {
 		t.Fatalf("stored as sent: %+v", e)
 	}

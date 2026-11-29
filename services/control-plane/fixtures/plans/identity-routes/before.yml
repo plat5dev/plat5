@@ -42,10 +42,10 @@ services:
           - path: /
             methods:
               GET: { permissions: [project:read] }
-          - path: /invites
+          - path: /bindings
             methods:
-              GET: { permissions: [guests:write] }
-              POST: { permissions: [guests:write] }
+              GET: { permissions: [project:bindings:read] }
+              POST: { permissions: [project:bindings:write] }
   e10s:
     url: http://e10s:3000
     scopes:

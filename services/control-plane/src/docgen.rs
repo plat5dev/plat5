@@ -26,6 +26,7 @@ const PAGES: &[&str] = &[
     "authorizer.md",
     "rate-limits.md",
     "services.md",
+    "control-plane-auth.md",
 ];
 
 fn docs_dir() -> PathBuf {

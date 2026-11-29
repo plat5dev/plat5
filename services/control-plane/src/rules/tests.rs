@@ -129,20 +129,27 @@ fn kinds() {
     });
     run(c).unwrap();
 
-    // custom_roles and permissions catalog.
+    // custom_roles and nested permissions catalog.
     let mut c = base();
     c["custom_roles"] = json!(true);
-    c["permissions"] = json!({
-        "reports:export": { "description": "Export reports", "bindable_at": ["project"] },
-        "internal:admin": { "custom_role_assignable": false }
+    run(c).unwrap();
+
+    let mut c = base();
+    c["custom_roles"] = json!({
+        "permissions": {
+            "reports:export": { "description": "Export reports", "bindable_at": ["project"] },
+            "internal:admin": { "assignable": false }
+        }
     });
     run(c).unwrap();
 
     let mut c = base();
-    c["permissions"] = json!({
-        "reports:export": { "bindable_at": ["ghost"] }
+    c["custom_roles"] = json!({
+        "permissions": {
+            "reports:export": { "bindable_at": ["ghost"] }
+        }
     });
-    errors_at(c, "permissions.reports:export.bindable_at[0]");
+    errors_at(c, "custom_roles.permissions.reports:export.bindable_at[0]");
 }
 
 #[test]
@@ -215,7 +222,7 @@ fn authorizer_all_or_nothing() {
         .unwrap();
     assert_eq!(del_doc.resource.as_ref().unwrap().id, "{doc_id}");
 
-    // Mixing authorizer with roles / creator_role / custom_roles / permissions is refused.
+    // Mixing authorizer with roles / creator_role / custom_roles is refused.
     let mut bad = c.clone();
     bad["roles"] = json!({ "admin": { "permissions": ["*"], "bindable_at": ["organization"] } });
     errors_at(bad, "roles");
@@ -229,8 +236,8 @@ fn authorizer_all_or_nothing() {
     errors_at(bad, "custom_roles");
 
     let mut bad = c.clone();
-    bad["permissions"] = json!({ "docs:read": { "description": "Read" } });
-    errors_at(bad, "permissions");
+    bad["custom_roles"] = json!({ "permissions": { "docs:read": { "description": "Read" } } });
+    errors_at(bad, "custom_roles");
 
     // Neither roles nor authorizer is refused.
     let mut bad = base();

@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
 use jsonwebtoken::jwk::JwkSet;
-use tokio::sync::{broadcast, Mutex};
+use serde::Deserialize;
+use tokio::sync::{broadcast, Mutex, RwLock};
 use tracing::{info, warn};
 
 use super::Audiences;
@@ -36,7 +37,8 @@ impl std::error::Error for JwksUnavailable {}
 #[derive(Clone)]
 pub struct JwtValidatorState {
     issuer: Arc<str>,
-    jwks_uri: Arc<str>,
+    jwks_uri: Option<Arc<str>>,
+    discovered_jwks_uri: Arc<RwLock<Option<String>>>,
     allowed_audiences: Audiences,
     jwks: Arc<ArcSwapOption<JwkSet>>,
     client: reqwest::Client,
@@ -48,7 +50,7 @@ pub struct JwtValidatorState {
 }
 
 impl JwtValidatorState {
-    pub fn new(issuer: String, jwks_uri: String, allowed_audiences: Audiences) -> Self {
+    pub fn new(issuer: String, jwks_uri: Option<String>, allowed_audiences: Audiences) -> Self {
         Self::with_refresh_cooldown(
             issuer,
             jwks_uri,
@@ -59,7 +61,7 @@ impl JwtValidatorState {
 
     pub fn with_refresh_cooldown(
         issuer: String,
-        jwks_uri: String,
+        jwks_uri: Option<String>,
         allowed_audiences: Audiences,
         refresh_cooldown: Duration,
     ) -> Self {
@@ -70,7 +72,8 @@ impl JwtValidatorState {
 
         Self {
             issuer: issuer.into(),
-            jwks_uri: jwks_uri.into(),
+            jwks_uri: jwks_uri.map(Into::into),
+            discovered_jwks_uri: Arc::new(RwLock::new(None)),
             allowed_audiences,
             jwks: Arc::new(ArcSwapOption::empty()),
             client,
@@ -182,7 +185,7 @@ impl JwtValidatorState {
                         let _ = tx.send(Ok(Arc::clone(j)));
                     }
                     Err(err) => {
-                        let _ = tx.send(Err(err.to_string()));
+                        let _ = tx.send(Err(err.clone()));
                     }
                 }
             }
@@ -190,7 +193,7 @@ impl JwtValidatorState {
         match result {
             Ok(jwks) => {
                 info!(
-                    jwks_uri = %self.jwks_uri,
+                    issuer = %self.issuer,
                     kid = %kid,
                     "jwks refreshed after unknown kid"
                 );
@@ -198,7 +201,7 @@ impl JwtValidatorState {
             }
             Err(err) => {
                 warn!(
-                    jwks_uri = %self.jwks_uri,
+                    issuer = %self.issuer,
                     kid = %kid,
                     error_type = crate::error::ErrorKind::Network.as_str(),
                     error_message = %err,
@@ -209,8 +212,41 @@ impl JwtValidatorState {
         }
     }
 
-    async fn fetch_and_store(&self) -> Result<Arc<JwkSet>, reqwest::Error> {
-        let new_jwks = Arc::new(fetch_jwks(&self.client, &self.jwks_uri).await?);
+    async fn resolve_jwks_uri(&self) -> Result<String, String> {
+        if let Some(uri) = &self.jwks_uri {
+            return Ok(uri.to_string());
+        }
+        if let Some(uri) = self.discovered_jwks_uri.read().await.clone() {
+            return Ok(uri);
+        }
+        let base = self.issuer.trim_end_matches('/');
+        let oidc_url = format!("{base}/.well-known/openid-configuration");
+        let oauth_url = format!("{base}/.well-known/oauth-authorization-server");
+        let uri = match discover_jwks_uri(&self.client, &oidc_url).await {
+            Ok(uri) => uri,
+            Err(oidc_err) => discover_jwks_uri(&self.client, &oauth_url)
+                .await
+                .map_err(|oauth_err| {
+                    format!(
+                        "jwks discovery failed: {oidc_url} ({oidc_err}); {oauth_url} ({oauth_err})"
+                    )
+                })?,
+        };
+        *self.discovered_jwks_uri.write().await = Some(uri.clone());
+        Ok(uri)
+    }
+
+    async fn fetch_and_store(&self) -> Result<Arc<JwkSet>, String> {
+        let uri = self.resolve_jwks_uri().await?;
+        let new_jwks = match fetch_jwks(&self.client, &uri).await {
+            Ok(set) => Arc::new(set),
+            Err(err) => {
+                if self.jwks_uri.is_none() {
+                    *self.discovered_jwks_uri.write().await = None;
+                }
+                return Err(format!("jwks fetch {uri}: {err}"));
+            }
+        };
         self.jwks.store(Some(Arc::clone(&new_jwks)));
         Ok(new_jwks)
     }
@@ -231,15 +267,14 @@ impl JwtValidatorState {
     /// Attempt to fetch JWKS immediately. On failure the cache stays empty
     /// and the background task retries every 2s until the first success,
     /// then every 15 minutes.
-    pub async fn initialize(&self) -> Result<(), reqwest::Error> {
-        match fetch_jwks(&self.client, &self.jwks_uri).await {
-            Ok(new_jwks) => {
-                self.jwks.store(Some(Arc::new(new_jwks)));
-                info!(jwks_uri = %self.jwks_uri, "jwks loaded successfully on startup");
+    pub async fn initialize(&self) -> Result<(), String> {
+        match self.fetch_and_store().await {
+            Ok(_) => {
+                info!(issuer = %self.issuer, "jwks loaded successfully on startup");
             }
             Err(err) => {
                 warn!(
-                    jwks_uri = %self.jwks_uri,
+                    issuer = %self.issuer,
                     error_type = crate::error::ErrorKind::Network.as_str(),
                     error_message = %err,
                     "jwks startup fetch failed; will retry in background"
@@ -271,14 +306,14 @@ impl JwtValidatorState {
                     if let Err(err) = state.refresh_jwks().await {
                         if state.is_ready() {
                             warn!(
-                                jwks_uri = %state.jwks_uri,
+                                issuer = %state.issuer,
                                 error_type = crate::error::ErrorKind::Network.as_str(),
                                 error_message = %err,
                                 "jwks background refresh failed"
                             );
                         } else {
                             warn!(
-                                jwks_uri = %state.jwks_uri,
+                                issuer = %state.issuer,
                                 error_type = crate::error::ErrorKind::Network.as_str(),
                                 error_message = %err,
                                 "jwks retry fetch failed"
@@ -290,17 +325,41 @@ impl JwtValidatorState {
         }
     }
 
-    async fn refresh_jwks(&self) -> Result<(), reqwest::Error> {
-        let new_jwks = fetch_jwks(&self.client, &self.jwks_uri).await?;
+    async fn refresh_jwks(&self) -> Result<(), String> {
         let was_empty = self.jwks.load_full().is_none();
-        self.jwks.store(Some(Arc::new(new_jwks)));
+        self.fetch_and_store().await?;
         if was_empty {
-            info!(jwks_uri = %self.jwks_uri, "jwks loaded successfully");
+            info!(issuer = %self.issuer, "jwks loaded successfully");
         } else {
-            info!(jwks_uri = %self.jwks_uri, "jwks refreshed successfully");
+            info!(issuer = %self.issuer, "jwks refreshed successfully");
         }
         Ok(())
     }
+}
+
+#[derive(Deserialize)]
+struct DiscoveryDoc {
+    jwks_uri: Option<String>,
+}
+
+async fn discover_jwks_uri(client: &reqwest::Client, url: &str) -> Result<String, String> {
+    let res = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?;
+    let doc = res
+        .json::<DiscoveryDoc>()
+        .await
+        .map_err(|e| e.to_string())?;
+    let uri = doc
+        .jwks_uri
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .ok_or_else(|| "missing valid jwks_uri".to_string())?;
+    Ok(uri)
 }
 
 async fn fetch_jwks(client: &reqwest::Client, uri: &str) -> reqwest::Result<JwkSet> {
@@ -342,7 +401,7 @@ mod tests {
 
         let state = JwtValidatorState::new(
             "https://auth".into(),
-            format!("http://{addr}/jwks"),
+            Some(format!("http://{addr}/jwks")),
             Audiences::Any,
         );
         let mut tasks = Vec::new();
@@ -417,7 +476,7 @@ mod tests {
 
         let state = JwtValidatorState::with_refresh_cooldown(
             "https://auth".into(),
-            format!("http://{addr}/jwks"),
+            Some(format!("http://{addr}/jwks")),
             Audiences::Any,
             Duration::from_millis(150),
         );

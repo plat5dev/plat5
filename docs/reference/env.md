@@ -11,10 +11,11 @@ Internal ports (`INTERNAL_PORT`) take no token. Keep them inside the deployment'
 | `PORT` / `INTERNAL_PORT` | Public proxy port (default `5001`) and internal `/health/*` + `/metrics` port (default `8000`) |
 | `CONTROL_PLANE_URL` | Required. Control plane's internal base URL, e.g. `http://control-plane:5003` |
 | `IDENTITY_INTERNAL_URL` | Required. Identity's internal base URL, e.g. `http://identity:3001` |
-| `AUTH_ISSUER`, `AUTH_JWKS_URI` | Required. [`reference/idp.md`](idp.md) |
+| `AUTH_ISSUER` | Required. Expected JWT `iss` claim ([`reference/idp.md`](idp.md)) |
+| `AUTH_JWKS_URI` | Optional. Explicit JWKS URL. When omitted, discovered from `{AUTH_ISSUER}/.well-known/openid-configuration`, falling back to `/.well-known/oauth-authorization-server` ([`reference/idp.md`](idp.md)) |
 | `AUTH_ALLOWED_AUDIENCES` | Required. Comma-separated; `*` accepts any audience |
-| `AUTH_SUBJECT_CLAIM` | Dotted claim path for the person's stable IdP subject. Default `sub` |
-| `AUTH_NAME_CLAIMS` | Comma-separated dotted claim paths for seeding a person's display name on first sign-in. Default `name,preferred_username` |
+| `AUTH_SUBJECT_CLAIM` | Dotted claim path for the user's stable IdP subject. Default `sub` |
+| `AUTH_NAME_CLAIMS` | Comma-separated dotted claim paths for seeding a user's display name on first sign-in. Default `name,preferred_username` |
 | `AUTH_SCOPE_CLAIM` | Optional dotted claim path for JWT permission scopes (space-delimited string or JSON string array). When set and present in a token, effective permissions on kind routes are intersected with the claim |
 | `ADMIT_CACHE_TTL` | Duration. Default `5m` ([cache](gateway.md#cache)) |
 | `ADMIT_NEGATIVE_CACHE_TTL` | Duration. Default `10s` |

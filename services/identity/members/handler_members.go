@@ -26,7 +26,7 @@ func (h *Handler) ListMembers(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	list, hasMore, err := h.store.ListMembers(c.Context(), httpx.PathParam(c, "node_id"), limit, after)
+	list, hasMore, err := h.store.ListMembers(c.Context(), httpx.PathParam(c, "node_id"), strings.TrimSpace(c.Query("type")), limit, after)
 	if err != nil {
 		return mapErr(c, err, "failed to list members", "member", "")
 	}
@@ -107,128 +107,6 @@ func (h *Handler) MemberUser(c fiber.Ctx) error {
 		return mapErr(c, err, "failed to get user", "user", "")
 	}
 	return c.JSON(userResponse(u))
-}
-
-// --- groups ---
-
-type GroupNameRequest struct {
-	Name string `json:"name"`
-}
-
-type AddGroupMemberRequest struct {
-	MemberID string `json:"member_id"`
-}
-
-func (h *Handler) ListGroups(c fiber.Ctx) error {
-	limit, after, err := httpx.ParseListParams(c)
-	if err != nil {
-		return err
-	}
-	list, hasMore, err := h.store.ListGroups(c.Context(), httpx.PathParam(c, "node_id"), limit, after)
-	if err != nil {
-		return mapErr(c, err, "failed to list groups", "group", "")
-	}
-	out := make([]GroupResponse, 0, len(list))
-	for _, g := range list {
-		out = append(out, groupResponse(g))
-	}
-	return c.JSON(fiber.Map{"groups": out, "has_more": hasMore})
-}
-
-func (h *Handler) CreateGroup(c fiber.Ctx) error {
-	var req GroupNameRequest
-	if err := httpx.Body(c, &req); err != nil {
-		return err
-	}
-	g, err := h.store.CreateGroup(c.Context(), h.src.Current(), httpx.PathParam(c, "node_id"), req.Name)
-	if err != nil {
-		return mapErr(c, err, "failed to create group", "group", "")
-	}
-	auditx.Set(c, auditx.Details{"group_id": g.ID})
-	auditx.SetCreated(c, g.ID)
-	return c.Status(fiber.StatusCreated).JSON(groupResponse(g))
-}
-
-func (h *Handler) GetGroup(c fiber.Ctx) error {
-	groupID := httpx.PathParam(c, "group_id")
-	g, err := h.store.GetGroup(c.Context(), httpx.PathParam(c, "node_id"), groupID)
-	if err != nil {
-		return mapErr(c, err, "failed to get group", "group", groupID)
-	}
-	return c.JSON(groupResponse(g))
-}
-
-func (h *Handler) RenameGroup(c fiber.Ctx) error {
-	var req GroupNameRequest
-	if err := httpx.Body(c, &req); err != nil {
-		return err
-	}
-	groupID := httpx.PathParam(c, "group_id")
-	before, after, err := h.store.RenameGroup(c.Context(), h.src.Current(), httpx.PathParam(c, "node_id"), groupID, req.Name)
-	if err != nil {
-		return mapErr(c, err, "failed to rename group", "group", groupID)
-	}
-	d := auditx.Details{}
-	d.Changed("name", before, after.Name)
-	auditx.Set(c, d)
-	return c.JSON(groupResponse(after))
-}
-
-func (h *Handler) DeleteGroup(c fiber.Ctx) error {
-	groupID := httpx.PathParam(c, "group_id")
-	g, err := h.store.DeleteGroup(c.Context(), h.src.Current(), httpx.PathParam(c, "node_id"), groupID)
-	if err != nil {
-		return mapErr(c, err, "failed to delete group", "group", groupID)
-	}
-	if g != nil {
-		auditx.Set(c, auditx.Details{"group_id": g.ID, "name": auditx.Change{From: g.Name, To: nil}})
-	}
-	return c.SendStatus(fiber.StatusNoContent)
-}
-
-func (h *Handler) ListGroupMembers(c fiber.Ctx) error {
-	limit, after, err := httpx.ParseListParams(c)
-	if err != nil {
-		return err
-	}
-	groupID := httpx.PathParam(c, "group_id")
-	list, hasMore, err := h.store.ListGroupMembers(c.Context(), httpx.PathParam(c, "node_id"), groupID, limit, after)
-	if err != nil {
-		return mapErr(c, err, "failed to list group members", "group", groupID)
-	}
-	out := make([]MemberResponse, 0, len(list))
-	for _, m := range list {
-		out = append(out, memberResponse(m))
-	}
-	return c.JSON(fiber.Map{"members": out, "has_more": hasMore})
-}
-
-func (h *Handler) AddGroupMember(c fiber.Ctx) error {
-	var req AddGroupMemberRequest
-	if err := httpx.Body(c, &req); err != nil {
-		return err
-	}
-	groupID := httpx.PathParam(c, "group_id")
-	memberID := strings.TrimSpace(req.MemberID)
-	m, err := h.store.AddGroupMember(c.Context(), h.src.Current(), httpx.PathParam(c, "node_id"), groupID, memberID)
-	if err != nil {
-		return mapErr(c, err, "failed to add group member", "group", groupID)
-	}
-	auditx.Set(c, auditx.Details{"group_id": groupID, "member_id": m.ID})
-	return c.Status(fiber.StatusCreated).JSON(memberResponse(m))
-}
-
-func (h *Handler) RemoveGroupMember(c fiber.Ctx) error {
-	groupID := httpx.PathParam(c, "group_id")
-	memberID := httpx.PathParam(c, "member_id")
-	changed, err := h.store.RemoveGroupMember(c.Context(), h.src.Current(), httpx.PathParam(c, "node_id"), groupID, memberID)
-	if err != nil {
-		return mapErr(c, err, "failed to remove group member", "group", groupID)
-	}
-	if changed {
-		auditx.Set(c, auditx.Details{"group_id": groupID, "member_id": memberID})
-	}
-	return c.SendStatus(fiber.StatusNoContent)
 }
 
 // --- invites ---
@@ -322,7 +200,7 @@ func (h *Handler) Redeem(c fiber.Ctx) error {
 		return err
 	}
 	userID := httpx.PathParam(c, "user_id")
-	r, err := h.store.Redeem(c.Context(), userID, strings.TrimSpace(req.Token))
+	r, err := h.store.Redeem(c.Context(), h.src.Current(), userID, strings.TrimSpace(req.Token))
 	if err != nil {
 		return mapErr(c, err, "failed to redeem invite", "user", userID)
 	}

@@ -142,6 +142,46 @@ func FormatTimePtr(t *time.Time) *string {
 	return &s
 }
 
+// ParseExpiry reads optional expires_at (RFC 3339 or null) and expires_in
+// (duration string like 7d), mutually exclusive. Returns set=true when either
+// field was sent.
+func ParseExpiry(expiresAt, expiresIn PatchField, now time.Time, parseDuration func(string) (time.Duration, error)) (set bool, val *time.Time, err error) {
+	if expiresAt.Set && expiresIn.Set {
+		return false, nil, errors.FieldError("expires_in", "Send either expires_at or expires_in, not both.")
+	}
+	if !expiresAt.Set && !expiresIn.Set {
+		return false, nil, nil
+	}
+	if expiresAt.Set {
+		if expiresAt.IsNull() {
+			return true, nil, nil
+		}
+		var raw string
+		if err := json.Unmarshal(expiresAt.Raw, &raw); err != nil {
+			return false, nil, errors.FieldError("expires_at", "Must be an RFC 3339 timestamp in the future.")
+		}
+		t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(raw))
+		if err != nil || !t.After(now) {
+			return false, nil, errors.FieldError("expires_at", "Must be an RFC 3339 timestamp in the future.")
+		}
+		utc := t.UTC()
+		return true, &utc, nil
+	}
+	if expiresIn.IsNull() {
+		return false, nil, errors.FieldError("expires_in", "Must be a positive duration such as 1h or 7d.")
+	}
+	var raw string
+	if err := json.Unmarshal(expiresIn.Raw, &raw); err != nil || strings.TrimSpace(raw) == "" {
+		return false, nil, errors.FieldError("expires_in", "Must be a positive duration such as 1h or 7d.")
+	}
+	d, err := parseDuration(strings.TrimSpace(raw))
+	if err != nil || d < time.Second {
+		return false, nil, errors.FieldError("expires_in", "Must be a positive duration such as 1h or 7d.")
+	}
+	utc := now.UTC().Add(d)
+	return true, &utc, nil
+}
+
 // Logger returns the request-scoped logger from ctx (see middleware.RequestLogger).
 func Logger(ctx context.Context) *zerolog.Logger {
 	return zerolog.Ctx(ctx)

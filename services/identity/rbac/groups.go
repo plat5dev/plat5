@@ -1,4 +1,4 @@
-package members
+package rbac
 
 import (
 	"context"
@@ -64,7 +64,7 @@ func (s *Store) CreateGroup(ctx context.Context, snap *feed.Snapshot, rootID, na
 	defer op.End()
 
 	if snap.ExternalAuthz() {
-		return nil, op.Expected("disabled", errBuiltInRBACDisabled())
+		return nil, op.Expected("disabled", ErrDisabled)
 	}
 	name, err := normalizeName(name)
 	if err != nil {
@@ -97,17 +97,16 @@ func (s *Store) CreateGroup(ctx context.Context, snap *feed.Snapshot, rootID, na
 }
 
 // ListGroups is a root's groups, id ascending.
-func (s *Store) ListGroups(ctx context.Context, rootID string, limit int, startingAfter string) ([]*Group, bool, error) {
+func (s *Store) ListGroups(ctx context.Context, snap *feed.Snapshot, rootID string, limit int, startingAfter string) ([]*Group, bool, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "list_groups", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
 
+	if snap.ExternalAuthz() {
+		return nil, false, op.Expected("disabled", ErrDisabled)
+	}
 	if err := s.checkRoot(ctx, rootID); err != nil {
 		return nil, false, op.Reject(err, nodes.ErrNotFound)
-	}
-	if s.externalAuthz() {
-		op.OK("ok")
-		return []*Group{}, false, nil
 	}
 	rows, err := s.pool.Query(ctx, groupSelect+`root_id = $1 AND id > $2 ORDER BY id LIMIT $3`,
 		rootID, startingAfter, limit+1)
@@ -124,16 +123,16 @@ func (s *Store) ListGroups(ctx context.Context, rootID string, limit int, starti
 }
 
 // GetGroup is a group of rootID.
-func (s *Store) GetGroup(ctx context.Context, rootID, groupID string) (*Group, error) {
+func (s *Store) GetGroup(ctx context.Context, snap *feed.Snapshot, rootID, groupID string) (*Group, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "get_group", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
 
+	if snap.ExternalAuthz() {
+		return nil, op.Expected("disabled", ErrDisabled)
+	}
 	if err := s.checkRoot(ctx, rootID); err != nil {
 		return nil, op.Reject(err, nodes.ErrNotFound)
-	}
-	if s.externalAuthz() {
-		return nil, op.Expected("not found", ErrNotFound)
 	}
 	g, err := s.getGroup(ctx, s.pool, rootID, groupID)
 	if err != nil {
@@ -150,7 +149,7 @@ func (s *Store) RenameGroup(ctx context.Context, snap *feed.Snapshot, rootID, gr
 	defer op.End()
 
 	if snap.ExternalAuthz() {
-		return "", nil, op.Expected("disabled", errBuiltInRBACDisabled())
+		return "", nil, op.Expected("disabled", ErrDisabled)
 	}
 	name, err := normalizeName(name)
 	if err != nil {
@@ -186,16 +185,16 @@ func (s *Store) RenameGroup(ctx context.Context, snap *feed.Snapshot, rootID, gr
 	return before.Name, after, nil
 }
 
-// DeleteGroup deletes a group, its memberships and its bindings. A person's
-// member left with no direct bindings and no group memberships is removed.
-// Deleting a group already gone is nil.
+// DeleteGroup deletes a group, its memberships and its bindings without
+// removing its former members from the tree. Deleting a group already gone
+// returns (nil, nil).
 func (s *Store) DeleteGroup(ctx context.Context, snap *feed.Snapshot, rootID, groupID string) (*Group, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "delete_group", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
 
 	if snap.ExternalAuthz() {
-		return nil, op.Expected("disabled", errBuiltInRBACDisabled())
+		return nil, op.Expected("disabled", ErrDisabled)
 	}
 	w, err := s.begin(ctx)
 	if err != nil {
@@ -214,21 +213,10 @@ func (s *Store) DeleteGroup(ctx context.Context, snap *feed.Snapshot, rootID, gr
 	if err != nil {
 		return nil, op.Fail(err)
 	}
-	rows, err := w.tx.Query(ctx, `SELECT member_id FROM group_members WHERE group_id = $1`, g.ID)
-	if err != nil {
-		return nil, op.Fail(err)
-	}
-	formerMembers, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return nil, op.Fail(err)
-	}
 	if _, err := w.tx.Exec(ctx, `DELETE FROM groups WHERE id = $1`, g.ID); err != nil {
 		return nil, op.Fail(err)
 	}
 	w.invalidate(lifecycle.InvalidateRoot(root.ID))
-	if err := s.removeEmptyPeople(ctx, w, formerMembers); err != nil {
-		return nil, op.Fail(err)
-	}
 	if err := w.commit(ctx); err != nil {
 		return nil, op.Fail(err)
 	}
@@ -237,30 +225,30 @@ func (s *Store) DeleteGroup(ctx context.Context, snap *feed.Snapshot, rootID, gr
 }
 
 // ListGroupMembers lists active members in a group, member id ascending.
-func (s *Store) ListGroupMembers(ctx context.Context, rootID, groupID string, limit int, startingAfter string) ([]*Member, bool, error) {
+func (s *Store) ListGroupMembers(ctx context.Context, snap *feed.Snapshot, rootID, groupID string, limit int, startingAfter string) ([]*MemberView, bool, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "list_group_members", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
 
+	if snap.ExternalAuthz() {
+		return nil, false, op.Expected("disabled", ErrDisabled)
+	}
 	if err := s.checkRoot(ctx, rootID); err != nil {
 		return nil, false, op.Reject(err, nodes.ErrNotFound)
-	}
-	if s.externalAuthz() {
-		return nil, false, op.Expected("not found", ErrNotFound)
 	}
 	if _, err := s.getGroup(ctx, s.pool, rootID, groupID); err != nil {
 		return nil, false, op.Reject(err, ErrNotFound)
 	}
-	rows, err := s.pool.Query(ctx, memberSelect("$4", `
+	rows, err := s.pool.Query(ctx, memberViewSelect+`
 		m.removed_at IS NULL
 		AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = $1 AND gm.member_id = m.id)
 		AND m.id > $2
 		ORDER BY m.id LIMIT $3
-	`), groupID, startingAfter, limit+1, s.now().UTC())
+	`, groupID, startingAfter, limit+1)
 	if err != nil {
 		return nil, false, op.Fail(err)
 	}
-	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (*Member, error) { return scanMember(r) })
+	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (*MemberView, error) { return scanMemberView(r) })
 	if err != nil {
 		return nil, false, op.Fail(err)
 	}
@@ -269,14 +257,14 @@ func (s *Store) ListGroupMembers(ctx context.Context, rootID, groupID string, li
 	return out, hasMore, nil
 }
 
-// AddGroupMember adds an active member of rootID to a group of rootID.
-func (s *Store) AddGroupMember(ctx context.Context, snap *feed.Snapshot, rootID, groupID, memberID string) (*Member, error) {
+// AddGroupMember adds an active, unsuspended member of rootID to a group of rootID.
+func (s *Store) AddGroupMember(ctx context.Context, snap *feed.Snapshot, rootID, groupID, memberID string) (*MemberView, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "add_group_member", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
 
 	if snap.ExternalAuthz() {
-		return nil, op.Expected("disabled", errBuiltInRBACDisabled())
+		return nil, op.Expected("disabled", ErrDisabled)
 	}
 	w, err := s.begin(ctx)
 	if err != nil {
@@ -294,7 +282,7 @@ func (s *Store) AddGroupMember(ctx context.Context, snap *feed.Snapshot, rootID,
 	if err != nil {
 		return nil, op.Reject(err, ErrNotFound)
 	}
-	if err := s.checkInTree(ctx, w, root, memberID); err != nil {
+	if err := checkActiveMember(ctx, w.tx, root, memberID); err != nil {
 		return nil, op.Reject(err)
 	}
 	if _, err := w.tx.Exec(ctx, `
@@ -305,7 +293,7 @@ func (s *Store) AddGroupMember(ctx context.Context, snap *feed.Snapshot, rootID,
 		}
 		return nil, op.Fail(err)
 	}
-	m, err := s.getMember(ctx, w.tx, memberID, false)
+	m, err := getMemberView(ctx, w.tx, memberID)
 	if err != nil {
 		return nil, op.Fail(err)
 	}
@@ -317,16 +305,16 @@ func (s *Store) AddGroupMember(ctx context.Context, snap *feed.Snapshot, rootID,
 	return m, nil
 }
 
-// RemoveGroupMember removes memberID from groupID. A person's member left with
-// no direct bindings and no group memberships is removed. Removing an absent
-// membership or from a group already gone is unchanged.
+// RemoveGroupMember removes memberID from groupID without removing the member
+// from the tree. Removing an absent membership or from a group already gone
+// returns (false, nil).
 func (s *Store) RemoveGroupMember(ctx context.Context, snap *feed.Snapshot, rootID, groupID, memberID string) (bool, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "remove_group_member", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
 
 	if snap.ExternalAuthz() {
-		return false, op.Expected("disabled", errBuiltInRBACDisabled())
+		return false, op.Expected("disabled", ErrDisabled)
 	}
 	w, err := s.begin(ctx)
 	if err != nil {
@@ -358,9 +346,6 @@ func (s *Store) RemoveGroupMember(ctx context.Context, snap *feed.Snapshot, root
 		return false, nil
 	}
 	w.invalidate(lifecycle.InvalidateMember(memberID))
-	if err := s.removeEmptyPeople(ctx, w, []string{memberID}); err != nil {
-		return false, op.Fail(err)
-	}
 	if err := w.commit(ctx); err != nil {
 		return false, op.Fail(err)
 	}

@@ -165,8 +165,8 @@ fn shape_errors() {
             Box::new(|c| c["roles"]["admin"] = json!({ "permissions": [] })),
         ),
         (
-            "permissions.x.bindable_at",
-            Box::new(|c| c["permissions"] = json!({ "x": { "bindable_at": [] } })),
+            "custom_roles.permissions.x.bindable_at",
+            Box::new(|c| c["custom_roles"] = json!({ "permissions": { "x": { "bindable_at": [] } } })),
         ),
         (
             "policy_claims[0]",

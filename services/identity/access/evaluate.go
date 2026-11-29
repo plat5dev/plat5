@@ -18,11 +18,6 @@ type Evaluation struct {
 	MemberID, Kind, NodeID, Permission string
 }
 
-type memberInfo struct {
-	rootID    string
-	principal string
-}
-
 // Evaluate decides each evaluation, in order, with admit's resolution: the
 // node's chain live, the member active in its tree with a principal admit
 // accepts, and either built-in bindings (RBAC mode) or the external AuthZEN PDP
@@ -63,12 +58,12 @@ func (s *Store) Evaluate(ctx context.Context, snap *feed.Snapshot, evals []Evalu
 		var reqs []AuthzenRequest
 		for i, e := range evals {
 			chain := chains[e.NodeID]
-			m, ok := members[e.MemberID]
-			if !ok || chain == nil || chain[len(chain)-1].Kind != e.Kind || m.rootID != chain[0].ID {
+			rootID, ok := members[e.MemberID]
+			if !ok || chain == nil || chain[len(chain)-1].Kind != e.Kind || rootID != chain[0].ID {
 				continue
 			}
 			extIdx = append(extIdx, i)
-			reqs = append(reqs, BuildNodeAuthzenRequest(e.MemberID, m.principal, chain[0].ID, e.Permission, e.Kind, e.NodeID, chain))
+			reqs = append(reqs, BuildNodeAuthzenRequest(e.MemberID, chain[0].ID, e.Permission, e.Kind, e.NodeID, chain))
 		}
 		if len(reqs) > 0 {
 			decisions, err := EvaluateAuthorizerBatch(ctx, snap, s.pdp, reqs)
@@ -91,8 +86,8 @@ func (s *Store) Evaluate(ctx context.Context, snap *feed.Snapshot, evals []Evalu
 	for i, e := range evals {
 		targetIdx[i] = -1
 		chain := chains[e.NodeID]
-		m, ok := members[e.MemberID]
-		if !ok || chain == nil || chain[len(chain)-1].Kind != e.Kind || m.rootID != chain[0].ID {
+		rootID, ok := members[e.MemberID]
+		if !ok || chain == nil || chain[len(chain)-1].Kind != e.Kind || rootID != chain[0].ID {
 			continue
 		}
 		k := key{e.MemberID, e.NodeID}
@@ -151,10 +146,10 @@ func liveChains(ctx context.Context, q dbx.Querier, nodeIDs []string) (map[strin
 }
 
 // admissibleMembers maps each active unsuspended member whose principal admit
-// would accept to its root_id and principal kind.
-func admissibleMembers(ctx context.Context, q dbx.Querier, memberIDs []string) (map[string]memberInfo, error) {
+// would accept to its root_id.
+func admissibleMembers(ctx context.Context, q dbx.Querier, memberIDs []string) (map[string]string, error) {
 	rows, err := q.Query(ctx, `
-		SELECT m.id, m.root_id, m.principal, p.status, sn.status
+		SELECT m.id, m.root_id, p.status, sn.status
 		FROM members m
 		JOIN principals p ON p.id = m.principal_id
 		LEFT JOIN nodes sn ON sn.id = p.node_id
@@ -163,12 +158,12 @@ func admissibleMembers(ctx context.Context, q dbx.Querier, memberIDs []string) (
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]memberInfo{}
-	var memberID, rootID, principal, status string
+	out := map[string]string{}
+	var memberID, rootID, status string
 	var saNodeStatus *string
-	if _, err := pgx.ForEachRow(rows, []any{&memberID, &rootID, &principal, &status, &saNodeStatus}, func() error {
+	if _, err := pgx.ForEachRow(rows, []any{&memberID, &rootID, &status, &saNodeStatus}, func() error {
 		if admissible(status, saNodeStatus) {
-			out[memberID] = memberInfo{rootID: rootID, principal: principal}
+			out[memberID] = rootID
 		}
 		return nil
 	}); err != nil {

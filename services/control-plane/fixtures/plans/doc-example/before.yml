@@ -56,6 +56,9 @@ services:
             upstream: /nodes/{organization.id}/memberships/{member.id}
             methods:
               GET: { permissions: any_member }
+          - path: /membership
+            upstream: /nodes/{organization.id}/members/{member.id}
+            methods:
               DELETE: { permissions: any_member }
           - path: /bindings
             methods:
@@ -138,13 +141,6 @@ services:
           - path: /service-accounts/{service_account_id}/keys/{key_id}
             methods:
               DELETE: { permissions: [project:bindings:write] }
-          - path: /invites
-            methods:
-              GET: { permissions: [guests:write] }
-              POST: { permissions: [guests:write] }
-          - path: /invites/{invite_id}
-            methods:
-              DELETE: { permissions: [guests:write] }
           - path: /roles
             methods:
               GET: { permissions: any_member }
@@ -188,13 +184,6 @@ services:
           - path: /service-accounts/{service_account_id}/keys/{key_id}
             methods:
               DELETE: { permissions: [folder:bindings:write] }
-          - path: /invites
-            methods:
-              GET: { permissions: [guests:write] }
-              POST: { permissions: [guests:write] }
-          - path: /invites/{invite_id}
-            methods:
-              DELETE: { permissions: [guests:write] }
           - path: /roles
             methods:
               GET: { permissions: any_member }

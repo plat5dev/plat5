@@ -10,6 +10,7 @@ Forward the JWT claims your IdP puts on SSO/MFA sessions and scoped OAuth tokens
 
 ```bash
 AUTH_ISSUER=https://idp.example.com
+# Optional: omit when {AUTH_ISSUER}/.well-known/openid-configuration is reachable from the gateway
 AUTH_JWKS_URI=https://idp.example.com/.well-known/jwks.json
 AUTH_ALLOWED_AUDIENCES=https://api.example.com
 AUTH_SUBJECT_CLAIM=sub
@@ -24,7 +25,7 @@ TRUSTED_PROXIES=10.0.0.0/8
 
 ## 2. Deployment config (`plat5.yml`)
 
-Declare `policy_claims`, enable `custom_roles`, describe assignable permissions in `permissions`, and define plan `tiers` on rate-limit policies:
+Declare `policy_claims`, enable `custom_roles` (with optional `permissions` catalog metadata), and define plan `tiers` on rate-limit policies:
 
 ```yaml
 deletion_grace: 30d
@@ -65,20 +66,20 @@ roles:
 creator_role: admin
 
 # Let each organization create its own roles from the catalog below.
-custom_roles: true
-permissions:
-  project:read:
-    description: View projects, environments, and deployments
-    bindable_at: [organization, project, environment]
-  project:write:
-    description: Create and update deployments
-    bindable_at: [organization, project, environment]
-  audit:read:
-    description: Read organization and project audit logs
-    bindable_at: [organization, project]
-  # Keep privilege-bearing permissions out of custom roles if desired
-  organization:bindings:write:
-    custom_role_assignable: false
+custom_roles:
+  permissions:
+    project:read:
+      description: View projects, environments, and deployments
+      bindable_at: [organization, project, environment]
+    project:write:
+      description: Create and update deployments
+      bindable_at: [organization, project, environment]
+    audit:read:
+      description: Read organization and project audit logs
+      bindable_at: [organization, project]
+    # Keep privilege-bearing permissions out of custom roles if desired
+    organization:bindings:write:
+      assignable: false
 
 rate_limits:
   api-org:
@@ -183,7 +184,7 @@ Narrowed personal keys cannot call user routes (**403**) and can never exceed th
 
 ### Set an org's rate-limit tier
 
-From an internal service or operator plane on the private network (not exposed on customer routes), tag the root node with a tier name defined in your `rate_limits` policies ([nodes](../reference/api/identity.md#nodes)):
+From an internal service or operator plane on the private network (not exposed on customer routes), read or set a root node's tier sub-resource (`GET`/`PATCH /nodes/{root_id}/rate-limit-tier`) to a tier name defined in your `rate_limits` policies ([nodes](../reference/api/identity.md#nodes)):
 
 ```bash
 PATCH {IDENTITY_URL}/nodes/{root_id}/rate-limit-tier

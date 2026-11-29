@@ -145,9 +145,9 @@ func (s *Snapshot) rebuildRoleIndices() {
 // PermissionMeta describes one entry in the deployment's permission catalog
 // for custom roles.
 type PermissionMeta struct {
-	Description          string
-	BindableAt           []string
-	CustomRoleAssignable bool
+	Description string
+	BindableAt  []string
+	Assignable  bool
 }
 
 // PermissionCatalog returns the snapshot's permission catalog, falling back to
@@ -160,13 +160,13 @@ func (s *Snapshot) PermissionCatalog() map[string]PermissionMeta {
 	out := make(map[string]PermissionMeta)
 	for _, k := range s.Kinds {
 		if k.ListPermission != "" && k.ListPermission != "*" {
-			out[k.ListPermission] = PermissionMeta{CustomRoleAssignable: true}
+			out[k.ListPermission] = PermissionMeta{Assignable: true}
 		}
 	}
 	for _, r := range s.Roles {
 		for _, p := range r.Permissions {
 			if p != "*" {
-				out[p] = PermissionMeta{CustomRoleAssignable: true}
+				out[p] = PermissionMeta{Assignable: true}
 			}
 		}
 	}
@@ -216,8 +216,7 @@ type Kind struct {
 	// (docs/concepts/access.md#lists).
 	ListPermission string
 	// BindCreator is whether creating a node of this kind gives its creator
-	// creator_role (or a root member in external authorizer mode) on it
-	// (docs/concepts/access.md#assigning).
+	// creator_role on it in built-in RBAC mode (docs/concepts/access.md#assigning).
 	BindCreator bool
 }
 
@@ -257,22 +256,26 @@ type wireRole struct {
 }
 
 type wirePermissionMeta struct {
-	Description          string   `json:"description"`
-	BindableAt           []string `json:"bindable_at"`
-	CustomRoleAssignable *bool    `json:"custom_role_assignable"`
+	Description string   `json:"description"`
+	BindableAt  []string `json:"bindable_at"`
+	Assignable  *bool    `json:"assignable"`
+}
+
+type wireCustomRoles struct {
+	Permissions map[string]wirePermissionMeta `json:"permissions"`
 }
 
 type wireSnapshot struct {
-	Revision      int64                         `json:"revision"`
-	DeletionGrace string                        `json:"deletion_grace"`
-	ReservedSlugs []string                      `json:"reserved_slugs"`
-	PolicyClaims  []string                      `json:"policy_claims"`
-	Kinds         map[string]wireKind           `json:"kinds"`
-	Roles         map[string]wireRole           `json:"roles"`
-	CreatorRole   string                        `json:"creator_role"`
-	CustomRoles   bool                          `json:"custom_roles"`
-	Permissions   map[string]wirePermissionMeta `json:"permissions"`
-	Authorizer    *wireAuthorizer               `json:"authorizer"`
+	Revision          int64                         `json:"revision"`
+	DeletionGrace     string                        `json:"deletion_grace"`
+	ReservedSlugs     []string                      `json:"reserved_slugs"`
+	PolicyClaims      []string                      `json:"policy_claims"`
+	Kinds             map[string]wireKind           `json:"kinds"`
+	Roles             map[string]wireRole           `json:"roles"`
+	CreatorRole       string                        `json:"creator_role"`
+	CustomRoles       *wireCustomRoles              `json:"custom_roles"`
+	PermissionCatalog map[string]wirePermissionMeta `json:"permission_catalog"`
+	Authorizer        *wireAuthorizer               `json:"authorizer"`
 }
 
 // Parse reads a feed body. The control plane validated the config at apply;
@@ -291,6 +294,10 @@ func Parse(body []byte) (*Snapshot, error) {
 			return nil, fmt.Errorf("deletion_grace: %w", err)
 		}
 	}
+	catalogWire := w.PermissionCatalog
+	if len(catalogWire) == 0 && w.CustomRoles != nil {
+		catalogWire = w.CustomRoles.Permissions
+	}
 	s := &Snapshot{
 		Revision:      w.Revision,
 		DeletionGrace: grace,
@@ -298,8 +305,8 @@ func Parse(body []byte) (*Snapshot, error) {
 		PolicyClaims:  make(map[string]bool, len(w.PolicyClaims)),
 		Kinds:         make(map[string]Kind, len(w.Kinds)),
 		CreatorRole:   w.CreatorRole,
-		CustomRoles:   w.CustomRoles,
-		Permissions:   make(map[string]PermissionMeta, len(w.Permissions)),
+		CustomRoles:   w.CustomRoles != nil,
+		Permissions:   make(map[string]PermissionMeta, len(catalogWire)),
 	}
 	for _, claim := range w.PolicyClaims {
 		if c := strings.TrimSpace(claim); c != "" {
@@ -333,16 +340,16 @@ func Parse(body []byte) (*Snapshot, error) {
 			Token:    token,
 		}
 	}
-	for perm, wm := range w.Permissions {
+	for perm, wm := range catalogWire {
 		if perm == "*" {
 			continue
 		}
 		bindable := append([]string(nil), wm.BindableAt...)
 		sort.Strings(bindable)
 		s.Permissions[perm] = PermissionMeta{
-			Description:          wm.Description,
-			BindableAt:           bindable,
-			CustomRoleAssignable: wm.CustomRoleAssignable == nil || *wm.CustomRoleAssignable,
+			Description: wm.Description,
+			BindableAt:  bindable,
+			Assignable:  wm.Assignable == nil || *wm.Assignable,
 		}
 	}
 	for _, slug := range w.ReservedSlugs {
@@ -370,8 +377,8 @@ func Parse(body []byte) (*Snapshot, error) {
 			return nil, fmt.Errorf("kinds.%s.parent: no kind %q", name, k.Parent)
 		}
 	}
-	if s.Authorizer != nil && (len(w.Roles) > 0 || w.CreatorRole != "" || w.CustomRoles || len(w.Permissions) > 0) {
-		return nil, fmt.Errorf("authorizer: cannot be combined with roles, creator_role, custom_roles, or permissions")
+	if s.Authorizer != nil && (len(w.Roles) > 0 || w.CreatorRole != "" || w.CustomRoles != nil || len(w.PermissionCatalog) > 0) {
+		return nil, fmt.Errorf("authorizer: cannot be combined with roles, creator_role, custom_roles, or permission_catalog")
 	}
 	roles, err := resolveRoles(w.Roles)
 	if err != nil {

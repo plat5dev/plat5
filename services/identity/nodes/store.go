@@ -62,11 +62,6 @@ type Node struct {
 	UpdatedAt     time.Time
 }
 
-// PurgeHook cleans up domain tables owned by members (bindings, groups,
-// custom roles, security policies, invites, service accounts, members) inside
-// purgeTree's transaction and returns any additional lifecycle events to record.
-type PurgeHook func(ctx context.Context, tx pgx.Tx, rootID string, purgedIDs []string, rootPurged bool, now time.Time) ([]lifecycle.Event, error)
-
 // Store changes the tree. Every write that changes a tree's structure holds
 // that tree's lock, so a create never lands under a node being deleted, and a
 // delete or restore sees the whole subtree.
@@ -75,17 +70,10 @@ type Store struct {
 	tracer       trace.Tracer
 	now          func() time.Time
 	onInvalidate func(int64)
-	purgeHook    PurgeHook
 }
 
 func NewStore(pool *pgxpool.Pool) *Store {
 	return &Store{pool: pool, tracer: otel.Tracer(storeTracerName), now: time.Now}
-}
-
-// WithPurgeHook registers the callback that removes member/RBAC rows hanging
-// off purged nodes inside purgeTree's transaction.
-func (s *Store) WithPurgeHook(fn PurgeHook) {
-	s.purgeHook = fn
 }
 
 // WithInvalidationNotifier registers a callback invoked after a transaction
@@ -385,9 +373,26 @@ func (s *Store) UpdateDisplayName(ctx context.Context, nodeID, name string) (str
 	return before, n, nil
 }
 
+// GetRateLimitTier returns a root node's opaque rate_limit_tier, or nil when
+// unset. Non-root nodes return ErrNotFound.
+func (s *Store) GetRateLimitTier(ctx context.Context, nodeID string) (*string, error) {
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "get_node_rate_limit_tier", dbx.DefaultTimeout)
+	defer cancel()
+	defer op.End()
+	n, err := s.GetTx(ctx, s.pool, nodeID)
+	if err != nil {
+		return nil, op.Reject(err, ErrNotFound)
+	}
+	if n.ParentID != nil {
+		return nil, op.Expected("not root", ErrNotFound)
+	}
+	op.OK("ok")
+	return n.RateLimitTier, nil
+}
+
 // SetRateLimitTier sets or clears a root node's opaque rate_limit_tier.
-// Non-root nodes return 422. Changing the tier emits a root admit invalidation.
-func (s *Store) SetRateLimitTier(ctx context.Context, nodeID string, tier *string) (*string, *Node, error) {
+// Non-root nodes return ErrNotFound. Changing the tier emits a root admit invalidation.
+func (s *Store) SetRateLimitTier(ctx context.Context, nodeID string, tier *string) (*string, *string, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "set_node_rate_limit_tier", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
@@ -412,22 +417,21 @@ func (s *Store) SetRateLimitTier(ctx context.Context, nodeID string, tier *strin
 		return nil, nil, op.Reject(err, ErrNotFound)
 	}
 	if locked.ParentID != nil {
-		return nil, nil, op.Expected("not root", errors.FieldError("rate_limit_tier", "Rate limit tier can only be set on a root node."))
+		return nil, nil, op.Expected("not root", ErrNotFound)
 	}
 	before := locked.RateLimitTier
-	n, err := scanNode(tx.QueryRow(ctx, `
+	if _, err := tx.Exec(ctx, `
 		UPDATE nodes
 		SET rate_limit_tier = $2,
 		    updated_at = CASE WHEN rate_limit_tier IS NOT DISTINCT FROM $2 THEN updated_at ELSE $3 END
 		WHERE id = $1
-		RETURNING `+nodeColumns, nodeID, normalized, s.now().UTC()))
-	if err != nil {
+	`, nodeID, normalized, s.now().UTC()); err != nil {
 		return nil, nil, op.Fail(err)
 	}
 	changed := (before == nil) != (normalized == nil) || (before != nil && normalized != nil && *before != *normalized)
 	var invHead int64
 	if changed {
-		if invHead, err = lifecycle.RecordCommit(ctx, tx, nil, []lifecycle.Invalidation{lifecycle.InvalidateRoot(n.ID)}); err != nil {
+		if invHead, err = lifecycle.RecordCommit(ctx, tx, nil, []lifecycle.Invalidation{lifecycle.InvalidateRoot(locked.ID)}); err != nil {
 			return nil, nil, op.Fail(err)
 		}
 	}
@@ -438,7 +442,7 @@ func (s *Store) SetRateLimitTier(ctx context.Context, nodeID string, tier *strin
 		s.onInvalidate(invHead)
 	}
 	op.OK("ok")
-	return before, n, nil
+	return before, normalized, nil
 }
 
 // Delete soft-deletes a live node and its live descendants, parents before
@@ -702,9 +706,10 @@ func (s *Store) purgeBatch(ctx context.Context) (int, error) {
 
 // purgeTree purges one tree's due nodes in one transaction: the nodes and the
 // deleted nodes under them are marked purged, a purged node below the root
-// frees its slug, their bindings and invites go, service accounts that belong to
-// them go (principal, keys, member), and a purged root's members are removed.
-// A person left with no bindings in the tree is removed.
+// frees its slug, their bindings go, service accounts that belong to them go
+// (principal, keys, member), and a purged root's members, groups, custom roles,
+// security policies, and invites go. User members in a live root are never
+// auto-removed when a child node is purged.
 func (s *Store) purgeTree(ctx context.Context, rootID string, now time.Time) (int, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -741,20 +746,78 @@ func (s *Store) purgeTree(ctx context.Context, rootID string, now time.Time) (in
 		rootPurged = rootPurged || p.id == rootID
 	}
 
-	var extraEvents []lifecycle.Event
-	if s.purgeHook != nil {
-		extraEvents, err = s.purgeHook(ctx, tx, rootID, ids, rootPurged, now)
+	invs, err := nodeInvalidations(ctx, tx, rootID, purged)
+	if err != nil {
+		return 0, err
+	}
+
+	var removedIDs []string
+	removeMembers := func(sql string, args ...any) error {
+		r, err := tx.Query(ctx, sql, args...)
 		if err != nil {
+			return err
+		}
+		got, err := pgx.CollectRows(r, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		removedIDs = append(removedIDs, got...)
+		return nil
+	}
+
+	// Service accounts that belong to a purged node go with it.
+	if err := removeMembers(`
+		UPDATE members m SET removed_at = $2, suspended_at = NULL
+		FROM principals p
+		WHERE p.id = m.principal_id AND p.node_id = ANY($1) AND m.removed_at IS NULL
+		RETURNING m.id
+	`, ids, now); err != nil {
+		return 0, err
+	}
+	if rootPurged {
+		if err := removeMembers(`
+			UPDATE members m SET removed_at = $2, suspended_at = NULL
+			WHERE m.root_id = $1 AND m.removed_at IS NULL
+			RETURNING m.id
+		`, rootID, now); err != nil {
 			return 0, err
 		}
 	}
+	if len(removedIDs) > 0 {
+		if _, err := tx.Exec(ctx, `DELETE FROM group_members WHERE member_id = ANY($1)`, removedIDs); err != nil {
+			return 0, err
+		}
+	}
+	if rootPurged {
+		if _, err := tx.Exec(ctx, `DELETE FROM groups WHERE root_id = $1`, rootID); err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM custom_roles WHERE root_id = $1`, rootID); err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM root_security_policies WHERE root_id = $1`, rootID); err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM invites WHERE root_id = $1`, rootID); err != nil {
+			return 0, err
+		}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM bindings WHERE node_id = ANY($1) OR member_id = ANY($2)`, ids, removedIDs); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM principals WHERE kind = 'service_account' AND node_id = ANY($1)`, ids); err != nil {
+		return 0, err
+	}
 
-	events := make([]lifecycle.Event, 0, len(purged)+len(extraEvents))
+	sort.Strings(removedIDs)
+	events := make([]lifecycle.Event, 0, len(purged)+len(removedIDs))
 	for _, n := range purged {
 		events = append(events, lifecycle.NodeEvent(lifecycle.TypeNodePurged, n.kind, n.id, n.rootID))
 	}
-	events = append(events, extraEvents...)
-	invHead, err := lifecycle.RecordCommit(ctx, tx, events, []lifecycle.Invalidation{lifecycle.InvalidateRoot(rootID)})
+	for _, mid := range removedIDs {
+		events = append(events, lifecycle.MemberEvent(lifecycle.TypeMemberRemoved, mid, rootID))
+	}
+	invHead, err := lifecycle.RecordCommit(ctx, tx, events, invs)
 	if err != nil {
 		return 0, err
 	}

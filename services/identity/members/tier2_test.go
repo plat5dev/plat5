@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+
+	"github.com/plat5dev/plat5/identity/rbac"
 )
 
 const tier2TestConfig = `{
@@ -21,13 +23,21 @@ const tier2TestConfig = `{
 		"viewer": { "permissions": ["project:read"], "bindable_at": ["project"] }
 	},
 	"creator_role": "admin",
-	"custom_roles": true,
-	"permissions": {
-		"organization:read": { "description": "Read org", "bindable_at": ["organization"], "custom_role_assignable": true },
-		"project:read": { "description": "Read projects", "bindable_at": ["organization", "folder", "project"], "custom_role_assignable": true },
-		"project:write": { "description": "Write projects", "bindable_at": ["organization", "folder", "project"], "custom_role_assignable": true },
-		"billing:read": { "description": "Read billing", "bindable_at": ["organization"], "custom_role_assignable": true },
-		"internal:root": { "description": "Internal only", "bindable_at": ["organization"], "custom_role_assignable": false }
+	"custom_roles": {
+		"permissions": {
+			"organization:read": { "description": "Read org", "bindable_at": ["organization"], "assignable": true },
+			"project:read": { "description": "Read projects", "bindable_at": ["organization", "folder", "project"], "assignable": true },
+			"project:write": { "description": "Write projects", "bindable_at": ["organization", "folder", "project"], "assignable": true },
+			"billing:read": { "description": "Read billing", "bindable_at": ["organization"], "assignable": true },
+			"internal:root": { "description": "Internal only", "bindable_at": ["organization"], "assignable": false }
+		}
+	},
+	"permission_catalog": {
+		"organization:read": { "description": "Read org", "bindable_at": ["organization"], "assignable": true },
+		"project:read": { "description": "Read projects", "bindable_at": ["organization", "folder", "project"], "assignable": true },
+		"project:write": { "description": "Write projects", "bindable_at": ["organization", "folder", "project"], "assignable": true },
+		"billing:read": { "description": "Read billing", "bindable_at": ["organization"], "assignable": true },
+		"internal:root": { "description": "Internal only", "bindable_at": ["organization"], "assignable": false }
 	}
 }`
 
@@ -67,8 +77,8 @@ func TestTier2SecurityPoliciesAndCustomRoles(t *testing.T) {
 	if a.body["valid"] != true || a.body["member_id"] != nil {
 		t.Fatalf("personal key should be blocked by allow_personal_keys=false: %v", a.body)
 	}
-	if cidrs, _ := a.body["org_allowed_cidrs"].([]any); len(cidrs) != 1 || cidrs[0] != "10.0.0.0/8" {
-		t.Fatalf("expected org_allowed_cidrs=[10.0.0.0/8], got %v", a.body["org_allowed_cidrs"])
+	if cidrs, _ := a.body["root_allowed_cidrs"].([]any); len(cidrs) != 1 || cidrs[0] != "10.0.0.0/8" {
+		t.Fatalf("expected root_allowed_cidrs=[10.0.0.0/8], got %v", a.body["root_allowed_cidrs"])
 	}
 
 	// JWT without required claims is blocked; JWT with matching claims is admitted.
@@ -104,7 +114,7 @@ func TestTier2SecurityPoliciesAndCustomRoles(t *testing.T) {
 	r = e.call("POST", "/nodes/"+org.ID+"/roles", "", `{"display_name":"Billing Viewer","description":"Can view billing","permissions":["billing:read"],"bindable_at":["organization"]}`)
 	e.expect(r, 201, "create custom role")
 	customRoleID := r.str("id")
-	if r.str("source") != RoleSourceCustom {
+	if r.str("source") != rbac.RoleSourceCustom {
 		t.Fatalf("expected source=custom, got %v", r.body)
 	}
 	// Case-insensitive duplicate custom role name is rejected with 409.

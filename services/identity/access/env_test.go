@@ -21,6 +21,7 @@ import (
 	"github.com/plat5dev/plat5/identity/internal/testdb"
 	"github.com/plat5dev/plat5/identity/members"
 	"github.com/plat5dev/plat5/identity/nodes"
+	"github.com/plat5dev/plat5/identity/rbac"
 )
 
 const testSchema = "identity_test_access"
@@ -63,6 +64,7 @@ type env struct {
 	pool     *pgxpool.Pool
 	nodes    *nodes.Store
 	members  *members.Store
+	rbac     *rbac.Store
 	access   *access.Store
 	src      *feed.Source
 	clock    *clock
@@ -75,15 +77,17 @@ func setup(t *testing.T) *env {
 	c := &clock{t: time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)}
 	nodeStore := nodes.NewStore(pool).WithClock(c.now)
 	memberStore := members.NewStore(pool, nodeStore, "plat5").WithClock(c.now)
+	rbacStore := rbac.NewStore(pool, nodeStore).WithClock(c.now)
 	accessStore := access.NewStore(pool, "plat5", memberStore).WithClock(c.now)
 	e := &env{
 		t: t, ctx: context.Background(), pool: pool, nodes: nodeStore,
-		members: memberStore, access: accessStore, clock: c,
+		members: memberStore, rbac: rbacStore, access: accessStore, clock: c,
 		src: feed.Static(parseConfig(t, testConfig)),
 	}
 	e.app = fiber.New(fiber.Config{ErrorHandler: apierrors.FiberErrorHandler})
 	nodes.NewHandler(nodeStore, e.src).Mount(e.app)
 	members.NewHandler(memberStore, e.src).Mount(e.app)
+	rbac.NewHandler(rbacStore, e.src).Mount(e.app)
 	e.internal = fiber.New(fiber.Config{ErrorHandler: apierrors.FiberErrorHandler})
 	ah := access.NewHandler(accessStore, e.src)
 	ah.MountInternal(e.internal.Group("/internal"))
@@ -141,9 +145,9 @@ func (e *env) join(root *nodes.Node, subject, role string) string {
 	return m.ID
 }
 
-func (e *env) bind(n *nodes.Node, memberID, role string) *members.Binding {
+func (e *env) bind(n *nodes.Node, memberID, role string) *rbac.Binding {
 	e.t.Helper()
-	b, err := e.members.CreateBinding(e.ctx, e.snap(), n.ID, memberID, role, nil)
+	b, err := e.rbac.CreateBinding(e.ctx, e.snap(), n.ID, memberID, role, nil)
 	if err != nil {
 		e.t.Fatalf("bind %s on %s: %v", role, n.ID, err)
 	}
@@ -220,7 +224,7 @@ func (e *env) lastEvent() int64 {
 func (e *env) eventsAfter(after int64) []string {
 	e.t.Helper()
 	rows, err := e.pool.Query(e.ctx, `
-		SELECT type, kind, COALESCE(node_id, member_id), root_id, principal FROM events
+		SELECT type, kind, COALESCE(node_id, member_id), root_id FROM events
 		WHERE id > $1 AND type NOT LIKE 'user.%' ORDER BY id
 	`, after)
 	if err != nil {
@@ -228,15 +232,12 @@ func (e *env) eventsAfter(after int64) []string {
 	}
 	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (string, error) {
 		var typ, ref, root string
-		var kind, principal *string
-		if err := r.Scan(&typ, &kind, &ref, &root, &principal); err != nil {
+		var kind *string
+		if err := r.Scan(&typ, &kind, &ref, &root); err != nil {
 			return "", err
 		}
 		if kind != nil {
 			typ += " " + *kind
-		}
-		if principal != nil {
-			return fmt.Sprintf("%s %s %s %s", typ, ref, root, *principal), nil
 		}
 		return fmt.Sprintf("%s %s %s", typ, ref, root), nil
 	})

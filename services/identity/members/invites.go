@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -15,6 +16,7 @@ import (
 	"github.com/plat5dev/plat5/identity/internal/secret"
 	"github.com/plat5dev/plat5/identity/lifecycle"
 	"github.com/plat5dev/plat5/identity/nodes"
+	"github.com/plat5dev/plat5/identity/rbac"
 )
 
 const (
@@ -30,17 +32,17 @@ const (
 // DefaultInviteExpiry is how long a token works when expires_in is omitted.
 const DefaultInviteExpiry = 7 * 24 * time.Hour
 
-// Grant is a binding below the root an invite to the root makes on redeem.
+// Grant is a binding below the root that an invite makes on redeem.
 type Grant struct {
 	NodeID string `json:"node_id"`
 	Role   string `json:"role"`
 }
 
-// Invite is a join token for a node. Below a root it can admit a guest.
+// Invite is a root-level join token.
 type Invite struct {
 	ID          string
-	NodeID      string
-	Role        string
+	RootID      string
+	Role        *string
 	Grants      []Grant
 	MaxUses     *int // nil: unlimited
 	UseCount    int
@@ -52,14 +54,14 @@ type Invite struct {
 	Token string
 }
 
-const inviteColumns = `id, node_id, role, grants, max_uses, use_count, status, expires_at, token_prefix, created_at`
+const inviteColumns = `id, root_id, role, grants, max_uses, use_count, status, expires_at, token_prefix, created_at`
 
 // scanInvite reads an invite, with an active one past its expiry read as
 // expired: the sweeper writes that later.
 func (s *Store) scanInvite(row dbx.Scannable) (*Invite, error) {
 	var inv Invite
 	var grants []byte
-	if err := row.Scan(&inv.ID, &inv.NodeID, &inv.Role, &grants, &inv.MaxUses, &inv.UseCount,
+	if err := row.Scan(&inv.ID, &inv.RootID, &inv.Role, &grants, &inv.MaxUses, &inv.UseCount,
 		&inv.Status, &inv.ExpiresAt, &inv.TokenPrefix, &inv.CreatedAt); err != nil {
 		return nil, err
 	}
@@ -75,7 +77,7 @@ func (s *Store) scanInvite(row dbx.Scannable) (*Invite, error) {
 	return &inv, nil
 }
 
-// InviteInput is POST /nodes/{node_id}/invites, read.
+// InviteInput is POST /nodes/{root_id}/invites, read.
 type InviteInput struct {
 	Role      string
 	Grants    []Grant
@@ -83,8 +85,10 @@ type InviteInput struct {
 	ExpiresIn time.Duration
 }
 
-// CreateInvite makes an invite at nodeID. The token is in the result once.
-func (s *Store) CreateInvite(ctx context.Context, snap *feed.Snapshot, nodeID string, in InviteInput) (*Invite, error) {
+// CreateInvite makes a root-level invite. Non-root nodes return nodes.ErrNotFound.
+// In built-in RBAC mode, at least one of role or grants is required.
+// In external authorizer mode, role and grants are both forbidden.
+func (s *Store) CreateInvite(ctx context.Context, snap *feed.Snapshot, rootID string, in InviteInput) (*Invite, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "create_invite", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
@@ -101,14 +105,19 @@ func (s *Store) CreateInvite(ctx context.Context, snap *feed.Snapshot, nodeID st
 		return nil, op.Fail(err)
 	}
 	defer w.rollback(ctx)
-	n, err := s.nodes.LockedWritable(ctx, w.tx, nodeID)
+	root, err := s.lockedRoot(ctx, w, rootID)
 	if err != nil {
 		return nil, op.Reject(err, nodes.ErrNotFound)
 	}
-	var role string
+	if err := nodes.Writable(root); err != nil {
+		return nil, op.Reject(err)
+	}
+
+	roleStr := strings.TrimSpace(in.Role)
+	var role *string
 	var grants []Grant
 	if snap.ExternalAuthz() {
-		if in.Role != "" {
+		if roleStr != "" {
 			return nil, op.Expected("invalid", errors.FieldError("role", "Roles are managed by the external authorizer."))
 		}
 		if len(in.Grants) > 0 {
@@ -116,15 +125,19 @@ func (s *Store) CreateInvite(ctx context.Context, snap *feed.Snapshot, nodeID st
 		}
 		grants = []Grant{}
 	} else {
-		if err := checkRoleTx(ctx, w.tx, snap, n.RootID, in.Role, n.Kind, "role"); err != nil {
-			return nil, op.Expected("invalid", err)
+		if roleStr == "" && len(in.Grants) == 0 {
+			return nil, op.Expected("invalid", errors.FieldError("role", "Choose a role or at least one grant."))
 		}
-		var err error
-		grants, err = s.checkGrants(ctx, w, snap, n, in.Grants)
+		if roleStr != "" {
+			if err := rbac.CheckRoleTx(ctx, w.tx, snap, root.ID, roleStr, root.Kind, "role"); err != nil {
+				return nil, op.Expected("invalid", err)
+			}
+			role = &roleStr
+		}
+		grants, err = s.checkGrants(ctx, w, snap, root, in.Grants)
 		if err != nil {
 			return nil, op.Reject(err)
 		}
-		role = in.Role
 	}
 	grantsJSON, err := json.Marshal(grants)
 	if err != nil {
@@ -138,10 +151,10 @@ func (s *Store) CreateInvite(ctx context.Context, snap *feed.Snapshot, nodeID st
 	}
 	now := s.now().UTC()
 	inv, err := s.scanInvite(w.tx.QueryRow(ctx, `
-		INSERT INTO invites (id, node_id, role, grants, token_hash, token_prefix, status, max_uses, expires_at, created_at)
+		INSERT INTO invites (id, root_id, role, grants, token_hash, token_prefix, status, max_uses, expires_at, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9)
 		RETURNING `+inviteColumns,
-		id.New(), n.ID, role, grantsJSON, secret.Hash(token),
+		id.New(), root.ID, role, grantsJSON, secret.Hash(token),
 		secret.DisplayPrefix(token, prefix), in.MaxUses, now.Add(in.ExpiresIn), now))
 	if err != nil {
 		return nil, op.Fail(err)
@@ -165,19 +178,12 @@ func MaxUsesError() error {
 	return errors.FieldError("max_uses", "Max uses must be a number of at least 1, or null for unlimited.")
 }
 
-// checkGrants checks an invite's grants: only on a root, each on a distinct
-// live node below it, with a role bindable there.
-func (s *Store) checkGrants(ctx context.Context, w *write, snap *feed.Snapshot, n *nodes.Node, in []Grant) ([]Grant, error) {
+// checkGrants checks an invite's grants: each on a distinct live node below
+// root, with a role bindable there.
+func (s *Store) checkGrants(ctx context.Context, w *write, snap *feed.Snapshot, root *nodes.Node, in []Grant) ([]Grant, error) {
 	out := []Grant{}
 	if len(in) == 0 {
 		return out, nil
-	}
-	if n.ParentID != nil {
-		var rootKind string
-		if err := w.tx.QueryRow(ctx, `SELECT kind FROM nodes WHERE id = $1`, n.RootID).Scan(&rootKind); err != nil {
-			return nil, err
-		}
-		return nil, errors.FieldError("grants", fmt.Sprintf("Only an invite to the %s can grant more.", rootKind))
 	}
 	seen := map[string]bool{}
 	for i, g := range in {
@@ -189,7 +195,7 @@ func (s *Store) checkGrants(ctx context.Context, w *write, snap *feed.Snapshot, 
 		var kind string
 		err := w.tx.QueryRow(ctx, `
 			SELECT kind FROM nodes WHERE id = $1 AND root_id = $2 AND id <> $2 AND status = 'active'
-		`, g.NodeID, n.ID).Scan(&kind)
+		`, g.NodeID, root.ID).Scan(&kind)
 		if dbx.IsNoRows(err) {
 			return nil, badNode
 		}
@@ -197,7 +203,7 @@ func (s *Store) checkGrants(ctx context.Context, w *write, snap *feed.Snapshot, 
 			return nil, err
 		}
 		seen[g.NodeID] = true
-		if err := checkRoleTx(ctx, w.tx, snap, n.RootID, g.Role, kind, field+".role"); err != nil {
+		if err := rbac.CheckRoleTx(ctx, w.tx, snap, root.ID, g.Role, kind, field+".role"); err != nil {
 			return nil, err
 		}
 		out = append(out, Grant{NodeID: g.NodeID, Role: g.Role})
@@ -205,17 +211,17 @@ func (s *Store) checkGrants(ctx context.Context, w *write, snap *feed.Snapshot, 
 	return out, nil
 }
 
-// ListInvites is the invites at a node, id ascending. No tokens.
-func (s *Store) ListInvites(ctx context.Context, nodeID string, limit int, startingAfter string) ([]*Invite, bool, error) {
+// ListInvites is the invites on a root, id ascending. Non-roots return nodes.ErrNotFound.
+func (s *Store) ListInvites(ctx context.Context, rootID string, limit int, startingAfter string) ([]*Invite, bool, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "list_invites", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
-	if _, err := s.nodes.Get(ctx, nodeID); err != nil {
+	if err := s.checkRoot(ctx, rootID); err != nil {
 		return nil, false, op.Reject(err, nodes.ErrNotFound)
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT `+inviteColumns+` FROM invites WHERE node_id = $1 AND id > $2 ORDER BY id LIMIT $3
-	`, nodeID, startingAfter, limit+1)
+		SELECT `+inviteColumns+` FROM invites WHERE root_id = $1 AND id > $2 ORDER BY id LIMIT $3
+	`, rootID, startingAfter, limit+1)
 	if err != nil {
 		return nil, false, op.Fail(err)
 	}
@@ -228,9 +234,9 @@ func (s *Store) ListInvites(ctx context.Context, nodeID string, limit int, start
 	return out, hasMore, nil
 }
 
-// RevokeInvite revokes an active invite. Any other is left as it is: changed
-// is false.
-func (s *Store) RevokeInvite(ctx context.Context, nodeID, inviteID string) (bool, error) {
+// RevokeInvite revokes an active root invite. Any other is left as it is:
+// changed is false. Non-roots return nodes.ErrNotFound.
+func (s *Store) RevokeInvite(ctx context.Context, rootID, inviteID string) (bool, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "revoke_invite", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
@@ -239,21 +245,25 @@ func (s *Store) RevokeInvite(ctx context.Context, nodeID, inviteID string) (bool
 		return false, op.Fail(err)
 	}
 	defer w.rollback(ctx)
-	if _, err := s.nodes.LockedWritable(ctx, w.tx, nodeID); err != nil {
+	root, err := s.lockedRoot(ctx, w, rootID)
+	if err != nil {
 		return false, op.Reject(err, nodes.ErrNotFound)
+	}
+	if err := nodes.Writable(root); err != nil {
+		return false, op.Reject(err)
 	}
 	if !id.Valid(inviteID) {
 		return false, op.Expected("not found", ErrNotFound)
 	}
 	var exists, changed bool
 	err = w.tx.QueryRow(ctx, `
-		WITH target AS (SELECT id FROM invites WHERE id = $1 AND node_id = $2),
+		WITH target AS (SELECT id FROM invites WHERE id = $1 AND root_id = $2),
 		     revoked AS (
 		         UPDATE invites SET status = 'revoked'
 		         WHERE id IN (SELECT id FROM target) AND status = 'active' AND expires_at > $3
 		         RETURNING id)
 		SELECT EXISTS (SELECT 1 FROM target), EXISTS (SELECT 1 FROM revoked)
-	`, inviteID, nodeID, s.now().UTC()).Scan(&exists, &changed)
+	`, inviteID, root.ID, s.now().UTC()).Scan(&exists, &changed)
 	if err != nil {
 		return false, op.Fail(err)
 	}
@@ -282,21 +292,21 @@ func (s *Store) ExpireInvites(ctx context.Context) (int, error) {
 }
 
 // Redeemed is what a redeem did: the member in the invite's tree, and the
-// node it was for. Binding is the binding made on that node, nil when the
-// member already had one there.
+// root node it was for. Binding is the binding made at the root, nil when none
+// was made.
 type Redeemed struct {
 	MemberID      string
 	Node          *nodes.Node
 	MemberCreated bool
-	Binding       *Binding
+	Binding       *rbac.Binding
 }
 
-// Redeem uses an invite for a person, by user id. It binds what the member
-// doesn't hold yet, new member or existing: the invite's role on its node
-// and, at a root, each grant on a node still live. Below a root, someone not
-// in the tree becomes a guest. A redeem that binds anything is a use; one that
-// binds nothing changes nothing.
-func (s *Store) Redeem(ctx context.Context, userID, token string) (*Redeemed, error) {
+// Redeem uses a root invite for a user. Creates the member if not present in
+// the tree, and in built-in RBAC mode binds the invite's root role (if set)
+// and each grant on a live child node where the member does not yet hold an
+// unexpired binding for that (node, role). A redeem that creates a member or
+// binds anything is a use; one that changes nothing does not consume a use.
+func (s *Store) Redeem(ctx context.Context, snap *feed.Snapshot, userID, token string) (*Redeemed, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "redeem_invite", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
@@ -312,8 +322,8 @@ func (s *Store) Redeem(ctx context.Context, userID, token string) (*Redeemed, er
 		return nil, op.Expected("unknown token", errors.NotFoundError("invite", nil))
 	}
 	hash := secret.Hash(token)
-	var nodeID string
-	err = s.pool.QueryRow(ctx, `SELECT node_id FROM invites WHERE token_hash = $1`, hash).Scan(&nodeID)
+	var rootID string
+	err = s.pool.QueryRow(ctx, `SELECT root_id FROM invites WHERE token_hash = $1`, hash).Scan(&rootID)
 	if dbx.IsNoRows(err) {
 		return nil, op.Expected("unknown token", errors.NotFoundError("invite", nil))
 	}
@@ -326,7 +336,7 @@ func (s *Store) Redeem(ctx context.Context, userID, token string) (*Redeemed, er
 		return nil, op.Fail(err)
 	}
 	defer w.rollback(ctx)
-	n, err := s.nodes.LockedNode(ctx, w.tx, nodeID)
+	root, err := s.nodes.LockedNode(ctx, w.tx, rootID)
 	if err != nil {
 		return nil, op.Fail(err)
 	}
@@ -340,9 +350,9 @@ func (s *Store) Redeem(ctx context.Context, userID, token string) (*Redeemed, er
 	if inv.Status != InviteActive {
 		return nil, op.Expected("unusable", inviteUnusable(inv.Status))
 	}
-	if n.Status != nodes.StatusActive {
+	if root.Status != nodes.StatusActive {
 		return nil, op.Expected("node deleted", errors.InviteNotRedeemableError(
-			fmt.Sprintf("This invite's %s was deleted.", n.Kind), "node_deleted"))
+			fmt.Sprintf("This invite's %s was deleted.", root.Kind), "node_deleted"))
 	}
 
 	// Re-check principal status inside the transaction to prevent TOCTOU if the
@@ -359,11 +369,11 @@ func (s *Store) Redeem(ctx context.Context, userID, token string) (*Redeemed, er
 		return nil, op.Expected("suspended user", errors.InviteNotRedeemableError("This account is suspended.", "user_suspended"))
 	}
 
-	out := &Redeemed{Node: n}
+	out := &Redeemed{Node: root}
 	var memberSuspended bool
 	err = w.tx.QueryRow(ctx, `
 		SELECT id, suspended_at IS NOT NULL FROM members WHERE principal_id = $1 AND root_id = $2 AND removed_at IS NULL
-	`, u.principalID, n.RootID).Scan(&out.MemberID, &memberSuspended)
+	`, u.principalID, root.ID).Scan(&out.MemberID, &memberSuspended)
 	if err != nil && !dbx.IsNoRows(err) {
 		return nil, op.Fail(err)
 	}
@@ -371,10 +381,8 @@ func (s *Store) Redeem(ctx context.Context, userID, token string) (*Redeemed, er
 		return nil, op.Expected("suspended member", errors.InviteNotRedeemableError("This member is suspended.", "member_suspended"))
 	}
 	if out.MemberID == "" {
-		out.MemberID, err = s.insertMember(ctx, w, u.principalID, PrincipalPerson, n.RootID)
+		out.MemberID, err = s.insertMember(ctx, w, u.principalID, MemberTypeUser, root.ID)
 		if err == errPrincipalGone {
-			// The account was deleted meanwhile: the user is gone, as if it
-			// had been before the redeem.
 			return nil, op.Expected("account deleted", ErrNotFound)
 		}
 		if err != nil {
@@ -383,14 +391,36 @@ func (s *Store) Redeem(ctx context.Context, userID, token string) (*Redeemed, er
 		out.MemberCreated = true
 		w.invalidate(lifecycle.InvalidateUser(u.ID))
 	}
+
 	var granted bool
-	if inv.Role != "" && !s.externalAuthz() {
-		if out.Binding, err = s.bindIfNotHeld(ctx, w, out.MemberID, n.ID, inv.Role); err != nil {
-			return nil, op.Fail(err)
+	if !snap.ExternalAuthz() {
+		now := s.now().UTC()
+		if inv.Role != nil && *inv.Role != "" {
+			if out.Binding, err = rbac.BindIfNotHeldTx(ctx, w.tx, out.MemberID, root.ID, *inv.Role, now); err != nil {
+				return nil, op.Fail(err)
+			}
+			if out.Binding != nil {
+				w.invalidate(lifecycle.InvalidateMember(out.MemberID))
+			}
 		}
-		granted, err = s.applyGrants(ctx, w, out.MemberID, inv.Grants)
-		if err != nil {
-			return nil, op.Fail(err)
+		for _, g := range inv.Grants {
+			var live bool
+			if err := w.tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND status = 'active')`, g.NodeID).Scan(&live); err != nil {
+				return nil, op.Fail(err)
+			}
+			if !live {
+				continue
+			}
+			b, err := rbac.BindIfNotHeldTx(ctx, w.tx, out.MemberID, g.NodeID, g.Role, now)
+			if err != nil {
+				return nil, op.Fail(err)
+			}
+			if b != nil {
+				granted = true
+			}
+		}
+		if granted {
+			w.invalidate(lifecycle.InvalidateMember(out.MemberID))
 		}
 	}
 	if !out.MemberCreated && out.Binding == nil && !granted {
@@ -412,62 +442,6 @@ func (s *Store) Redeem(ctx context.Context, userID, token string) (*Redeemed, er
 	}
 	op.OK("redeemed")
 	return out, nil
-}
-
-// bindIfNotHeld binds role for the member on the node, unless the member
-// already has an unexpired binding there: then it returns nil and changes
-// nothing. Any expired binding for the same (member, node, role) is replaced.
-func (s *Store) bindIfNotHeld(ctx context.Context, w *write, memberID, nodeID, role string) (*Binding, error) {
-	now := s.now().UTC()
-	var held bool
-	if err := w.tx.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM bindings
-			WHERE member_id = $1 AND node_id = $2 AND (expires_at IS NULL OR expires_at > $3)
-		)
-	`, memberID, nodeID, now).Scan(&held); err != nil {
-		return nil, err
-	}
-	if held {
-		return nil, nil
-	}
-	if _, err := w.tx.Exec(ctx, `
-		DELETE FROM bindings WHERE member_id = $1 AND node_id = $2 AND role = $3 AND expires_at IS NOT NULL AND expires_at <= $4
-	`, memberID, nodeID, role, now); err != nil {
-		return nil, err
-	}
-	return s.insertBinding(ctx, w, memberID, nodeID, role, nil)
-}
-
-// applyGrants binds each grant on a node still live where the member has no
-// unexpired binding yet, and reports whether it bound any. Roles were checked
-// when the invite was made; one removed since binds and grants nothing, like
-// any binding whose role is gone.
-func (s *Store) applyGrants(ctx context.Context, w *write, memberID string, grants []Grant) (bool, error) {
-	now := s.now().UTC()
-	bound := false
-	for _, g := range grants {
-		var live, held bool
-		if err := w.tx.QueryRow(ctx, `
-			SELECT EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND status = 'active'),
-			       EXISTS (SELECT 1 FROM bindings WHERE member_id = $2 AND node_id = $1 AND (expires_at IS NULL OR expires_at > $3))
-		`, g.NodeID, memberID, now).Scan(&live, &held); err != nil {
-			return false, err
-		}
-		if !live || held {
-			continue
-		}
-		if _, err := w.tx.Exec(ctx, `
-			DELETE FROM bindings WHERE member_id = $1 AND node_id = $2 AND role = $3 AND expires_at IS NOT NULL AND expires_at <= $4
-		`, memberID, g.NodeID, g.Role, now); err != nil {
-			return false, err
-		}
-		if _, err := s.insertBinding(ctx, w, memberID, g.NodeID, g.Role, nil); err != nil {
-			return false, err
-		}
-		bound = true
-	}
-	return bound, nil
 }
 
 func inviteUnusable(status string) error {

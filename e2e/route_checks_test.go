@@ -112,8 +112,10 @@ func TestRouteChecks(t *testing.T) {
 	s.call(pat, "POST", "/user/invites/redeem", map[string]string{"token": invite.Token}, 200, &redeemed)
 	s.call(owner, "POST", projectPath+"/bindings", map[string]string{"member_id": redeemed.MemberID, "role": "viewer"}, 201, nil)
 
-	// A guest: invited at the project only.
-	s.call(owner, "POST", projectPath+"/invites", map[string]string{"role": "viewer"}, 201, &invite)
+	// A project-only collaborator: invited at the root with a project grant only.
+	s.call(owner, "POST", orgPath+"/invites", map[string]any{
+		"grants": []map[string]string{{"node_id": project.ID, "role": "viewer"}},
+	}, 201, &invite)
 	s.call(guest, "POST", "/user/invites/redeem", map[string]string{"token": invite.Token}, 200, nil)
 
 	// A service account at the environment.
@@ -158,7 +160,7 @@ func TestRouteChecks(t *testing.T) {
 	code, body, err := s.try(bot, "GET", "/user", nil)
 	var refused apiError
 	_ = json.Unmarshal(body, &refused)
-	if err != nil || code != 403 || refused.Error.Code != "FORBIDDEN" || refused.Error.Message != "Service accounts can't use this route." {
+	if err != nil || code != 403 || refused.Error.Code != "FORBIDDEN" || refused.Error.Message != "This credential can't use user routes." {
 		t.Fatalf("a service account on a user route: %d %s", code, body)
 	}
 

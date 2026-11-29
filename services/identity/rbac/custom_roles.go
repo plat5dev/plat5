@@ -1,4 +1,4 @@
-package members
+package rbac
 
 import (
 	"context"
@@ -29,10 +29,10 @@ const (
 )
 
 // RoleView is a predefined system role or a root-scoped custom role in one
-// unified shape (docs/reference/api/identity.md#roles).
+// unified shape (docs/reference/api/identity.md#roles). ID is the role slug
+// for system roles and a ULID for custom roles.
 type RoleView struct {
 	ID          string
-	Slug        string
 	DisplayName string
 	Description string
 	Source      string
@@ -44,13 +44,13 @@ type RoleView struct {
 
 // PermissionView is one entry of GET /nodes/{root_id}/permissions.
 type PermissionView struct {
-	Name                 string   `json:"name"`
-	Description          string   `json:"description"`
-	BindableAt           []string `json:"bindable_at"`
-	CustomRoleAssignable bool     `json:"custom_role_assignable"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	BindableAt  []string `json:"bindable_at"`
+	Assignable  bool     `json:"assignable"`
 }
 
-// CustomRoleInput creates an org custom role.
+// CustomRoleInput creates a root custom role.
 type CustomRoleInput struct {
 	DisplayName string
 	Description string
@@ -58,7 +58,7 @@ type CustomRoleInput struct {
 	BindableAt  []string
 }
 
-// CustomRolePatch partially updates an org custom role.
+// CustomRolePatch partially updates a root custom role.
 type CustomRolePatch struct {
 	DisplayName *string
 	Description *string
@@ -113,7 +113,7 @@ func validateCustomRoleFields(snap *feed.Snapshot, bindableAt, perms []string) (
 		if !ok {
 			return nil, nil, errors.FieldError("permissions", fmt.Sprintf("%q is not a known permission.", p))
 		}
-		if !meta.CustomRoleAssignable {
+		if !meta.Assignable {
 			return nil, nil, errors.FieldError("permissions", fmt.Sprintf("%q cannot be assigned to a custom role.", p))
 		}
 		if len(meta.BindableAt) > 0 {
@@ -137,7 +137,6 @@ func scanCustomRole(row dbx.Scannable) (RoleView, error) {
 	if err := row.Scan(&r.ID, &r.DisplayName, &r.Description, &r.Permissions, &r.BindableAt, &createdAt, &updatedAt); err != nil {
 		return RoleView{}, err
 	}
-	r.Slug = r.ID
 	r.Source = RoleSourceCustom
 	if r.Permissions == nil {
 		r.Permissions = []string{}
@@ -161,7 +160,6 @@ func systemRoleView(r feed.Role) RoleView {
 	}
 	return RoleView{
 		ID:          r.Slug,
-		Slug:        r.Slug,
 		DisplayName: r.Slug,
 		Source:      RoleSourceSystem,
 		Permissions: perms,
@@ -169,25 +167,25 @@ func systemRoleView(r feed.Role) RoleView {
 	}
 }
 
-// ListRoles returns system and org custom roles bindable at nodeID's kind (or
-// all roles in the tree when all is true on a root node).
+// ListRoles returns system and root custom roles bindable at nodeID's kind (or
+// all roles in the tree when all is true on a root node; all=true on a
+// non-root returns 422).
 func (s *Store) ListRoles(ctx context.Context, snap *feed.Snapshot, nodeID string, all bool) ([]RoleView, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "list_roles", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
 
+	if snap.ExternalAuthz() {
+		return nil, op.Expected("disabled", ErrDisabled)
+	}
 	n, err := s.nodes.Get(ctx, nodeID)
 	if err != nil {
 		return nil, op.Reject(err, nodes.ErrNotFound)
 	}
 	if all && n.ParentID != nil {
-		all = false
+		return nil, op.Expected("invalid", errors.FieldError("all", "The all parameter is only valid on a root node."))
 	}
 	out := []RoleView{}
-	if snap.ExternalAuthz() {
-		op.OK("ok")
-		return out, nil
-	}
 	for _, slug := range snap.RoleSlugs() {
 		r := snap.Roles[slug]
 		if all || r.BindableAtKind(n.Kind) {
@@ -197,7 +195,7 @@ func (s *Store) ListRoles(ctx context.Context, snap *feed.Snapshot, nodeID strin
 	if snap.CustomRoles {
 		rows, err := s.pool.Query(ctx, `
 			SELECT id, display_name, description, permissions, bindable_at, created_at, updated_at
-			FROM org_roles
+			FROM custom_roles
 			WHERE root_id = $1 AND ($2 OR $3 = ANY(bindable_at))
 			ORDER BY id ASC
 		`, n.RootID, all, n.Kind)
@@ -214,18 +212,18 @@ func (s *Store) ListRoles(ctx context.Context, snap *feed.Snapshot, nodeID strin
 	return out, nil
 }
 
-// GetRole reads one role by slug (system) or ULID (custom role in nodeID's root).
-func (s *Store) GetRole(ctx context.Context, snap *feed.Snapshot, nodeID, roleRef string) (*RoleView, error) {
+// GetRole reads one role by slug (system) or ULID (custom role in rootID).
+// Root-only: non-root nodes return nodes.ErrNotFound.
+func (s *Store) GetRole(ctx context.Context, snap *feed.Snapshot, rootID, roleRef string) (*RoleView, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "get_role", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
 
-	n, err := s.nodes.Get(ctx, nodeID)
-	if err != nil {
-		return nil, op.Reject(err, nodes.ErrNotFound)
-	}
 	if snap.ExternalAuthz() {
-		return nil, op.Expected("not found", ErrNotFound)
+		return nil, op.Expected("disabled", ErrDisabled)
+	}
+	if err := s.checkRoot(ctx, rootID); err != nil {
+		return nil, op.Reject(err, nodes.ErrNotFound)
 	}
 	if r, ok := snap.Role(roleRef); ok {
 		v := systemRoleView(r)
@@ -237,8 +235,8 @@ func (s *Store) GetRole(ctx context.Context, snap *feed.Snapshot, nodeID, roleRe
 	}
 	r, err := scanCustomRole(s.pool.QueryRow(ctx, `
 		SELECT id, display_name, description, permissions, bindable_at, created_at, updated_at
-		FROM org_roles WHERE id = $1 AND root_id = $2
-	`, roleRef, n.RootID))
+		FROM custom_roles WHERE id = $1 AND root_id = $2
+	`, roleRef, rootID))
 	if dbx.IsNoRows(err) {
 		return nil, op.Expected("not found", ErrNotFound)
 	}
@@ -266,7 +264,7 @@ func (s *Store) CreateCustomRole(ctx context.Context, snap *feed.Snapshot, rootI
 	defer op.End()
 
 	if snap.ExternalAuthz() {
-		return nil, op.Expected("disabled", errBuiltInRBACDisabled())
+		return nil, op.Expected("disabled", ErrDisabled)
 	}
 	if !snap.CustomRoles {
 		return nil, op.Expected("disabled", errors.FieldError("custom_roles", "Custom roles are not enabled for this deployment."))
@@ -302,7 +300,7 @@ func (s *Store) CreateCustomRole(ctx context.Context, snap *feed.Snapshot, rootI
 	now := s.now().UTC()
 	roleID := id.New()
 	r, err := scanCustomRole(w.tx.QueryRow(ctx, `
-		INSERT INTO org_roles (id, root_id, display_name, description, permissions, bindable_at, created_at, updated_at)
+		INSERT INTO custom_roles (id, root_id, display_name, description, permissions, bindable_at, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
 		RETURNING id, display_name, description, permissions, bindable_at, created_at, updated_at
 	`, roleID, root.ID, displayName, desc, perms, bindableAt, now))
@@ -327,7 +325,7 @@ func (s *Store) PatchCustomRole(ctx context.Context, snap *feed.Snapshot, rootID
 	defer op.End()
 
 	if snap.ExternalAuthz() {
-		return nil, nil, op.Expected("disabled", errBuiltInRBACDisabled())
+		return nil, nil, op.Expected("disabled", ErrDisabled)
 	}
 	if !snap.CustomRoles {
 		return nil, nil, op.Expected("disabled", errors.FieldError("custom_roles", "Custom roles are not enabled for this deployment."))
@@ -356,7 +354,7 @@ func (s *Store) PatchCustomRole(ctx context.Context, snap *feed.Snapshot, rootID
 	}
 	before, err := scanCustomRole(w.tx.QueryRow(ctx, `
 		SELECT id, display_name, description, permissions, bindable_at, created_at, updated_at
-		FROM org_roles WHERE id = $1 AND root_id = $2 FOR UPDATE
+		FROM custom_roles WHERE id = $1 AND root_id = $2 FOR UPDATE
 	`, roleID, root.ID))
 	if dbx.IsNoRows(err) {
 		return nil, nil, op.Expected("not found", ErrNotFound)
@@ -399,7 +397,7 @@ func (s *Store) PatchCustomRole(ctx context.Context, snap *feed.Snapshot, rootID
 		!slices.Equal(before.Permissions, perms) ||
 		!slices.Equal(before.BindableAt, bindableAt)
 	after, err := scanCustomRole(w.tx.QueryRow(ctx, `
-		UPDATE org_roles
+		UPDATE custom_roles
 		SET display_name = $2, description = $3, permissions = $4, bindable_at = $5,
 		    updated_at = CASE WHEN $6 THEN $7 ELSE updated_at END
 		WHERE id = $1
@@ -422,16 +420,15 @@ func (s *Store) PatchCustomRole(ctx context.Context, snap *feed.Snapshot, rootID
 }
 
 // DeleteCustomRole deletes a root's custom role and any bindings referencing it
-// in that tree. A person's member left with no bindings or groups is removed.
+// in that tree without removing members from the tree.
 func (s *Store) DeleteCustomRole(ctx context.Context, snap *feed.Snapshot, rootID, roleID string) (*RoleView, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "delete_custom_role", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
 
 	if snap.ExternalAuthz() {
-		return nil, op.Expected("disabled", errBuiltInRBACDisabled())
+		return nil, op.Expected("disabled", ErrDisabled)
 	}
-
 	if _, isSystem := snap.Role(roleID); isSystem {
 		return nil, op.Expected("system role", errors.FieldError("role_id", "System roles cannot be deleted."))
 	}
@@ -450,7 +447,7 @@ func (s *Store) DeleteCustomRole(ctx context.Context, snap *feed.Snapshot, rootI
 	}
 	before, err := scanCustomRole(w.tx.QueryRow(ctx, `
 		SELECT id, display_name, description, permissions, bindable_at, created_at, updated_at
-		FROM org_roles WHERE id = $1 AND root_id = $2 FOR UPDATE
+		FROM custom_roles WHERE id = $1 AND root_id = $2 FOR UPDATE
 	`, roleID, root.ID))
 	if dbx.IsNoRows(err) {
 		op.OK("unchanged")
@@ -459,26 +456,14 @@ func (s *Store) DeleteCustomRole(ctx context.Context, snap *feed.Snapshot, rootI
 	if err != nil {
 		return nil, op.Fail(err)
 	}
-	rows, err := w.tx.Query(ctx, `
-		WITH deleted AS (
-			DELETE FROM bindings b
-			USING nodes n
-			WHERE b.node_id = n.id AND n.root_id = $1 AND b.role = $2
-			RETURNING b.member_id
-		)
-		SELECT DISTINCT member_id FROM deleted WHERE member_id IS NOT NULL
-	`, root.ID, before.ID)
-	if err != nil {
+	if _, err := w.tx.Exec(ctx, `
+		DELETE FROM bindings b
+		USING nodes n
+		WHERE b.node_id = n.id AND n.root_id = $1 AND b.role = $2
+	`, root.ID, before.ID); err != nil {
 		return nil, op.Fail(err)
 	}
-	touched, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return nil, op.Fail(err)
-	}
-	if _, err := w.tx.Exec(ctx, `DELETE FROM org_roles WHERE id = $1`, before.ID); err != nil {
-		return nil, op.Fail(err)
-	}
-	if err := s.removeEmptyPeople(ctx, w, touched); err != nil {
+	if _, err := w.tx.Exec(ctx, `DELETE FROM custom_roles WHERE id = $1`, before.ID); err != nil {
 		return nil, op.Fail(err)
 	}
 	w.invalidate(lifecycle.InvalidateRoot(root.ID))
@@ -495,12 +480,11 @@ func (s *Store) ListPermissions(ctx context.Context, snap *feed.Snapshot, rootID
 	defer cancel()
 	defer op.End()
 
+	if snap.ExternalAuthz() {
+		return nil, op.Expected("disabled", ErrDisabled)
+	}
 	if err := s.checkRoot(ctx, rootID); err != nil {
 		return nil, op.Reject(err, nodes.ErrNotFound)
-	}
-	if snap.ExternalAuthz() {
-		op.OK("ok")
-		return []PermissionView{}, nil
 	}
 	catalog := snap.PermissionCatalog()
 	names := make([]string, 0, len(catalog))
@@ -516,10 +500,10 @@ func (s *Store) ListPermissions(ctx context.Context, snap *feed.Snapshot, rootID
 			bindable = []string{}
 		}
 		out = append(out, PermissionView{
-			Name:                 name,
-			Description:          meta.Description,
-			BindableAt:           bindable,
-			CustomRoleAssignable: meta.CustomRoleAssignable,
+			Name:        name,
+			Description: meta.Description,
+			BindableAt:  bindable,
+			Assignable:  meta.Assignable,
 		})
 	}
 	op.OK("ok")

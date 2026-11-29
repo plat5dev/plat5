@@ -22,7 +22,7 @@ type User struct {
 	principalID string
 }
 
-const userSelect = `SELECT user_id, name, status, id FROM principals WHERE kind = 'person' AND `
+const userSelect = `SELECT user_id, name, status, id FROM principals WHERE kind = 'user' AND `
 
 func scanUser(row dbx.Scannable) (*User, error) {
 	var u User
@@ -90,7 +90,7 @@ func (s *Store) MemberUser(ctx context.Context, memberID string) (*User, error) 
 	u, err := scanUser(s.pool.QueryRow(ctx, `
 		SELECT p.user_id, p.name, p.status, p.id
 		FROM members m JOIN principals p ON p.id = m.principal_id
-		WHERE m.id = $1 AND p.kind = 'person'
+		WHERE m.id = $1 AND p.kind = 'user'
 	`, memberID))
 	if dbx.IsNoRows(err) {
 		return nil, op.Expected("not found", ErrNotFound)
@@ -122,7 +122,7 @@ func (s *Store) SetStatus(ctx context.Context, userID, status string) (string, *
 	var before string
 	err = w.tx.QueryRow(ctx, `
 		UPDATE principals p SET status = $2, updated_at = CASE WHEN old.status = $2 THEN p.updated_at ELSE $3 END
-		FROM (SELECT id, status FROM principals WHERE user_id = $1 AND kind = 'person' FOR UPDATE) old
+		FROM (SELECT id, status FROM principals WHERE user_id = $1 AND kind = 'user' FOR UPDATE) old
 		WHERE p.id = old.id
 		RETURNING p.user_id, p.name, p.status, p.id, old.status
 	`, userID, status, s.now().UTC()).Scan(&u.ID, &u.Name, &u.Status, &u.principalID, &before)

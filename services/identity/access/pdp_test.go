@@ -67,14 +67,17 @@ func TestFeedParsesAuthorizerAndTokenEnv(t *testing.T) {
 }
 
 func TestBuildNodeAuthzenRequest(t *testing.T) {
-	req := BuildNodeAuthzenRequest("01m1", "person", "01r1", "project:read", "project", "01p1", []ChainNode{
+	req := BuildNodeAuthzenRequest("01m1", "01r1", "project:read", "project", "01p1", []ChainNode{
 		{Kind: "organization", ID: "01r1"},
 	})
 	if req.Subject.Type != "member" || req.Subject.ID != "01m1" {
 		t.Fatalf("unexpected subject: %+v", req.Subject)
 	}
-	if req.Subject.Properties["principal"] != "person" || req.Subject.Properties["root_id"] != "01r1" {
+	if req.Subject.Properties["root_id"] != "01r1" {
 		t.Fatalf("unexpected subject properties: %+v", req.Subject.Properties)
+	}
+	if _, hasPrincipal := req.Subject.Properties["principal"]; hasPrincipal {
+		t.Fatalf("subject properties should not contain principal: %+v", req.Subject.Properties)
 	}
 	if req.Action.Name != "project:read" || req.Resource.Type != "project" || req.Resource.ID != "01p1" {
 		t.Fatalf("unexpected action/resource: %+v %+v", req.Action, req.Resource)

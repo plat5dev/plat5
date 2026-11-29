@@ -33,7 +33,7 @@ func newPurgedTree(e *env) purgedTree {
 	tr.project = e.child(tr.folder, "project", "Site")
 	tr.bob = e.join(tr.org, "bob", "member")
 	tr.binding = e.bind(tr.project, tr.bob, "developer").ID
-	g, err := e.store.CreateGroup(e.ctx, e.snap(), tr.org.ID, "Team")
+	g, err := e.rbac.CreateGroup(e.ctx, e.snap(), tr.org.ID, "Team")
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func newPurgedTree(e *env) purgedTree {
 		e.t.Fatal(err)
 	}
 	tr.keyID = k.ID
-	tr.invite = e.invite(tr.project, "viewer").ID
+	tr.invite = e.invite(tr.org, "member").ID
 	return tr
 }
 
@@ -70,8 +70,8 @@ func (tr purgedTree) writes() []purgedWrite {
 		{"create a key", "POST", sa + "/keys", `{"name": "another"}`},
 		{"update a key", "PATCH", sa + "/keys/" + tr.keyID, `{"name": "renamed"}`},
 		{"revoke a key", "DELETE", sa + "/keys/" + tr.keyID, ""},
-		{"create an invite", "POST", p + "/invites", `{"role": "viewer"}`},
-		{"revoke an invite", "DELETE", p + "/invites/" + tr.invite, ""},
+		{"create an invite", "POST", o + "/invites", `{"role": "member"}`},
+		{"revoke an invite", "DELETE", o + "/invites/" + tr.invite, ""},
 	}
 }
 
@@ -100,8 +100,8 @@ func TestPurgedNodeIsReadOnly(t *testing.T) {
 	if r.message() != "This organization was permanently deleted." {
 		t.Fatalf("message %q", r.message())
 	}
-	if n := e.count(`SELECT count(*) FROM principals WHERE kind = 'person'`); n != 2 {
-		t.Fatalf("a refused add created a person: %d", n)
+	if n := e.count(`SELECT count(*) FROM principals WHERE kind = 'user'`); n != 2 {
+		t.Fatalf("a refused add created a user: %d", n)
 	}
 	if got := e.nodeName(tr.project.ID); got != "Site" {
 		t.Fatalf("a refused rename changed the node: %q", got)
@@ -112,7 +112,6 @@ func TestPurgedNodeIsReadOnly(t *testing.T) {
 		"/nodes/" + tr.project.ID,
 		"/nodes/" + tr.project.ID + "/bindings/" + tr.binding,
 		"/nodes/" + tr.org.ID + "/members/" + tr.bob,
-		"/nodes/" + tr.org.ID + "/memberships/" + tr.bob,
 		"/nodes/" + tr.org.ID + "/groups/" + tr.group,
 		"/nodes/" + tr.org.ID + "/groups/" + tr.group + "/members/" + tr.bob,
 		"/nodes/" + tr.project.ID + "/service-accounts/" + tr.sa,
@@ -183,7 +182,6 @@ func TestPurgeAfterTheGraceCleansMembersAndBindings(t *testing.T) {
 	if err := e.pool.QueryRow(e.ctx, `SELECT principal_id FROM members WHERE id = $1`, saMember).Scan(&saPrincipal); err != nil {
 		t.Fatal(err)
 	}
-	e.invite(folder, "browser")
 
 	if _, err := e.nodes.Delete(e.ctx, e.snap(), folder.ID); err != nil {
 		t.Fatal(err)
@@ -203,26 +201,20 @@ func TestPurgeAfterTheGraceCleansMembersAndBindings(t *testing.T) {
 	if e.count(`SELECT count(*) FROM bindings WHERE node_id = $1`, folder.ID) != 0 {
 		t.Fatal("bindings on the purged node remain")
 	}
-	if e.count(`SELECT count(*) FROM invites WHERE node_id = $1`, folder.ID) != 0 {
-		t.Fatal("invites on the purged node remain")
-	}
 	if e.count(`SELECT count(*) FROM principals WHERE id = $1`, saPrincipal) != 0 || e.count(`SELECT count(*) FROM api_keys WHERE principal_id = $1`, saPrincipal) != 0 {
 		t.Fatal("the service account that belongs there remains")
 	}
 	if e.count(`SELECT count(*) FROM bindings WHERE member_id = $1`, saMember) != 0 {
 		t.Fatal("the service account's other bindings remain")
 	}
-	if !e.removed(onlyHere) || e.removed(alsoOrg) || !e.removed(saMember) {
+	// User members survive child node purge (even with 0 bindings left); SA owned by folder is removed.
+	if e.removed(onlyHere) || e.removed(alsoOrg) || !e.removed(saMember) {
 		t.Fatalf("removed: onlyHere %v alsoOrg %v sa %v", e.removed(onlyHere), e.removed(alsoOrg), e.removed(saMember))
 	}
-	wantRemoved := []string{
-		"member.removed " + saMember + " " + org.ID + " service_account",
-		"member.removed " + onlyHere + " " + org.ID + " person",
+	want := []string{
+		"node.purged folder " + folder.ID + " " + org.ID,
+		"member.removed " + saMember + " " + org.ID,
 	}
-	if onlyHere < saMember {
-		wantRemoved[0], wantRemoved[1] = wantRemoved[1], wantRemoved[0]
-	}
-	want := append([]string{"node.purged folder " + folder.ID + " " + org.ID}, wantRemoved...)
 	if got := e.eventsAfter(mark); !slices.Equal(got, want) {
 		t.Fatalf("events:\n got  %v\n want %v", got, want)
 	}
@@ -262,8 +254,8 @@ func TestPurgingARootRemovesItsMembers(t *testing.T) {
 		t.Fatal("the person's member in another tree was removed")
 	}
 	removedEvents := []string{
-		"member.removed " + saMember + " " + org.ID + " service_account",
-		"member.removed " + member + " " + org.ID + " person",
+		"member.removed " + saMember + " " + org.ID,
+		"member.removed " + member + " " + org.ID,
 	}
 	if member < saMember {
 		removedEvents[0], removedEvents[1] = removedEvents[1], removedEvents[0]

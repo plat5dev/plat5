@@ -75,10 +75,9 @@ type AdmitNode struct {
 // one as identity failing.
 type AdmitResponse struct {
 	Valid            bool        `json:"valid"`
-	Principal        *string     `json:"principal"`
 	KeyID            *string     `json:"key_id"`
 	AllowedCIDRs     []string    `json:"allowed_cidrs"`
-	OrgAllowedCIDRs  []string    `json:"org_allowed_cidrs"`
+	RootAllowedCIDRs []string    `json:"root_allowed_cidrs"`
 	Nodes            []AdmitNode `json:"nodes"`
 	MemberID         *string     `json:"member_id"`
 	UserID           *string     `json:"user_id"`
@@ -125,10 +124,9 @@ func (h *Handler) Admit(c fiber.Ctx) error {
 func admitResponse(a *Admitted) AdmitResponse {
 	out := AdmitResponse{
 		Valid:            a.Valid,
-		Principal:        nullable(a.Principal),
 		KeyID:            nullable(a.KeyID),
 		AllowedCIDRs:     a.AllowedCIDRs,
-		OrgAllowedCIDRs:  a.OrgAllowedCIDRs,
+		RootAllowedCIDRs: a.RootAllowedCIDRs,
 		Nodes:            make([]AdmitNode, 0, len(a.Nodes)),
 		MemberID:         nullable(a.MemberID),
 		UserID:           nullable(a.UserID),
@@ -142,8 +140,8 @@ func admitResponse(a *Admitted) AdmitResponse {
 	if out.AllowedCIDRs == nil {
 		out.AllowedCIDRs = []string{}
 	}
-	if out.OrgAllowedCIDRs == nil {
-		out.OrgAllowedCIDRs = []string{}
+	if out.RootAllowedCIDRs == nil {
+		out.RootAllowedCIDRs = []string{}
 	}
 	if out.Permissions == nil {
 		out.Permissions = []string{}

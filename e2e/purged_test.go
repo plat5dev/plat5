@@ -104,7 +104,7 @@ func TestPurgedNodeIsReadOnly(t *testing.T) {
 		{"POST", "/nodes/" + org.ID + "/members", map[string]any{"idp": map[string]string{"issuer": s.issuer, "subject": "e2e-purged-" + run}, "role": "member"}},
 		{"POST", "/nodes/" + project.ID + "/bindings", map[string]string{"member_id": org.ID, "role": "viewer"}},
 		{"POST", "/nodes/" + project.ID + "/service-accounts", map[string]string{"name": "ci", "role": "viewer"}},
-		{"POST", "/nodes/" + project.ID + "/invites", map[string]string{"role": "viewer"}},
+		{"POST", "/nodes/" + org.ID + "/invites", map[string]string{"role": "member"}},
 	} {
 		status, out := s.direct(w.method, w.path, w.body)
 		var refused apiError

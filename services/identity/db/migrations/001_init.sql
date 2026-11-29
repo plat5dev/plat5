@@ -1,22 +1,25 @@
 -- Identity's schema (docs/internals/identity-schema.md).
 
 CREATE TABLE nodes (
-    id           TEXT PRIMARY KEY,
-    kind         TEXT NOT NULL,
-    parent_id    TEXT REFERENCES nodes (id),
-    root_id      TEXT NOT NULL REFERENCES nodes (id),
-    slug         TEXT,
-    display_name TEXT NOT NULL,
-    status       TEXT NOT NULL CHECK (status IN ('active', 'deleted', 'purged')),
-    deleted_at   TIMESTAMPTZ,
-    purge_after  TIMESTAMPTZ,
-    deletion_id  TEXT,
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+    id              TEXT PRIMARY KEY,
+    kind            TEXT NOT NULL,
+    parent_id       TEXT REFERENCES nodes (id),
+    root_id         TEXT NOT NULL REFERENCES nodes (id),
+    slug            TEXT,
+    display_name    TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('active', 'deleted', 'purged')),
+    rate_limit_tier TEXT,
+    deleted_at      TIMESTAMPTZ,
+    purge_after     TIMESTAMPTZ,
+    deletion_id     TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT nodes_rate_limit_tier_root_chk CHECK (parent_id IS NULL OR rate_limit_tier IS NULL)
 );
 -- A purged root keeps its slug as a tombstone; a purged node below a root frees it.
 CREATE UNIQUE INDEX nodes_slug_uidx ON nodes (COALESCE(parent_id, ''), kind, slug) WHERE slug IS NOT NULL;
 CREATE INDEX nodes_parent_idx ON nodes (parent_id, kind);
+CREATE INDEX nodes_root_id_idx ON nodes (root_id, id);
 CREATE INDEX nodes_purge_idx ON nodes (purge_after) WHERE status = 'deleted';
 CREATE INDEX nodes_deletion_idx ON nodes (deletion_id) WHERE deletion_id IS NOT NULL;
 
@@ -30,7 +33,7 @@ CREATE INDEX node_ancestors_ancestor_idx ON node_ancestors (ancestor_id, depth);
 
 CREATE TABLE principals (
     id            TEXT PRIMARY KEY,
-    kind          TEXT NOT NULL CHECK (kind IN ('person', 'service_account')),
+    kind          TEXT NOT NULL CHECK (kind IN ('user', 'service_account')),
     user_id       TEXT UNIQUE,
     status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
     name          TEXT,
@@ -38,24 +41,26 @@ CREATE TABLE principals (
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     CHECK ((kind = 'service_account') = (node_id IS NOT NULL)),
-    CHECK ((kind = 'person') = (user_id IS NOT NULL))
+    CHECK ((kind = 'user') = (user_id IS NOT NULL))
 );
 CREATE INDEX principals_node_idx ON principals (node_id) WHERE node_id IS NOT NULL;
 
 CREATE TABLE idp_links (
-    issuer TEXT NOT NULL, subject TEXT NOT NULL,
+    issuer       TEXT NOT NULL,
+    subject      TEXT NOT NULL,
     principal_id TEXT NOT NULL REFERENCES principals (id) ON DELETE CASCADE,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (issuer, subject)
 );
 
 CREATE TABLE members (
     id            TEXT PRIMARY KEY,
     principal_id  TEXT REFERENCES principals (id) ON DELETE SET NULL,
-    -- The principal's kind outlives the principal: a removed service account
-    -- or a deleted account still reads as one.
-    principal     TEXT NOT NULL CHECK (principal IN ('person', 'service_account')),
+    -- The member's type outlives its principal: a removed service account
+    -- or a deleted user still reads as one.
+    member_type   TEXT NOT NULL CHECK (member_type IN ('user', 'service_account')),
     root_id       TEXT NOT NULL REFERENCES nodes (id),
+    suspended_at  TIMESTAMPTZ,
     removed_at    TIMESTAMPTZ,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     -- Only a removed member loses its principal: an active one always has one.
@@ -63,19 +68,52 @@ CREATE TABLE members (
 );
 CREATE UNIQUE INDEX members_active_uidx ON members (principal_id, root_id) WHERE removed_at IS NULL;
 CREATE INDEX members_root_idx ON members (root_id) WHERE removed_at IS NULL;
-CREATE INDEX members_principal_idx ON members (principal_id) WHERE removed_at IS NULL;
+
+CREATE TABLE groups (
+    id         TEXT PRIMARY KEY,
+    root_id    TEXT NOT NULL REFERENCES nodes (id),
+    name       TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX groups_root_idx ON groups (root_id);
+
+CREATE TABLE group_members (
+    group_id   TEXT NOT NULL REFERENCES groups (id) ON DELETE CASCADE,
+    member_id  TEXT NOT NULL REFERENCES members (id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (group_id, member_id)
+);
+CREATE INDEX group_members_member_idx ON group_members (member_id);
+
+-- Per-root custom roles (ULID-keyed; never collides with letter-prefixed predefined slugs).
+CREATE TABLE custom_roles (
+    id           TEXT PRIMARY KEY,
+    root_id      TEXT NOT NULL REFERENCES nodes (id),
+    display_name TEXT NOT NULL,
+    description  TEXT NOT NULL DEFAULT '',
+    permissions  TEXT[] NOT NULL DEFAULT '{}',
+    bindable_at  TEXT[] NOT NULL DEFAULT '{}',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX custom_roles_root_idx ON custom_roles (root_id);
+CREATE UNIQUE INDEX custom_roles_root_name_uidx ON custom_roles (root_id, lower(display_name));
 
 CREATE TABLE bindings (
     id          TEXT PRIMARY KEY,
-    member_id   TEXT NOT NULL REFERENCES members (id),
+    member_id   TEXT REFERENCES members (id),
+    group_id    TEXT REFERENCES groups (id) ON DELETE CASCADE,
     node_id     TEXT NOT NULL REFERENCES nodes (id),
     role        TEXT NOT NULL,
+    expires_at  TIMESTAMPTZ,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT bindings_subject_chk CHECK (((member_id IS NOT NULL)::int + (group_id IS NOT NULL)::int) = 1)
 );
-CREATE UNIQUE INDEX bindings_uidx ON bindings (member_id, node_id);
+CREATE UNIQUE INDEX bindings_member_role_uidx ON bindings (member_id, node_id, role) WHERE member_id IS NOT NULL;
+CREATE UNIQUE INDEX bindings_group_role_uidx ON bindings (group_id, node_id, role) WHERE group_id IS NOT NULL;
 CREATE INDEX bindings_node_idx ON bindings (node_id);
-CREATE INDEX bindings_member_idx ON bindings (member_id);
 
 CREATE TABLE api_keys (
     id            TEXT PRIMARY KEY,
@@ -83,24 +121,37 @@ CREATE TABLE api_keys (
     name          TEXT NOT NULL,
     key_prefix    TEXT NOT NULL,
     key_hash      TEXT NOT NULL UNIQUE,
+    allowed_cidrs TEXT[] NOT NULL DEFAULT '{}',
+    scopes        TEXT[] NOT NULL DEFAULT '{}',
+    allowed_roots TEXT[] NOT NULL DEFAULT '{}',
+    expires_at    TIMESTAMPTZ,
     revoked_at    TIMESTAMPTZ,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX api_keys_principal_idx ON api_keys (principal_id);
 
+CREATE TABLE root_security_policies (
+    root_id             TEXT PRIMARY KEY REFERENCES nodes (id),
+    allow_personal_keys BOOLEAN NOT NULL DEFAULT true,
+    allowed_cidrs       TEXT[]  NOT NULL DEFAULT '{}',
+    required_idp_claims JSONB   NOT NULL DEFAULT '{}'::jsonb,
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE TABLE invites (
     id           TEXT PRIMARY KEY,
-    node_id      TEXT NOT NULL REFERENCES nodes (id),
-    role         TEXT NOT NULL,
+    root_id      TEXT NOT NULL REFERENCES nodes (id),
+    role         TEXT,
     grants       JSONB NOT NULL DEFAULT '[]',
     token_hash   TEXT NOT NULL UNIQUE,
     token_prefix TEXT NOT NULL,
     status       TEXT NOT NULL CHECK (status IN ('active', 'redeemed', 'revoked', 'expired')),
-    max_uses     INT, use_count INT NOT NULL DEFAULT 0,
+    max_uses     INT,
+    use_count    INT NOT NULL DEFAULT 0,
     expires_at   TIMESTAMPTZ NOT NULL,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX invites_node_idx ON invites (node_id);
+CREATE INDEX invites_root_idx ON invites (root_id);
 CREATE INDEX invites_expiry_idx ON invites (expires_at) WHERE status = 'active';
 
 -- The lifecycle log: one sequence, append-only; outlives what it names.
@@ -113,14 +164,31 @@ CREATE TABLE events (
     node_id     TEXT,
     member_id   TEXT,
     root_id     TEXT,
-    principal   TEXT CHECK (principal IN ('person', 'service_account')),
     user_id     TEXT,
     occurred_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     -- Each type carries its own fields and no others.
     CHECK ((type LIKE 'node.%') = (kind IS NOT NULL AND node_id IS NOT NULL)),
-    CHECK ((type LIKE 'member.%') = (member_id IS NOT NULL AND principal IS NOT NULL)),
+    CHECK ((type LIKE 'member.%') = (member_id IS NOT NULL)),
     CHECK ((type LIKE 'user.%') = (user_id IS NOT NULL)),
     CHECK ((type LIKE 'user.%') = (root_id IS NULL)),
     CHECK (type LIKE 'node.%' OR (kind IS NULL AND node_id IS NULL)),
-    CHECK (type LIKE 'member.%' OR (member_id IS NULL AND principal IS NULL))
+    CHECK (type LIKE 'member.%' OR member_id IS NULL)
 );
+
+-- Commit-ordered admit cache invalidations for gateway replicas
+-- (docs/reference/api/internal.md#admit-invalidations).
+CREATE TABLE admit_invalidations (
+    id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    scope       TEXT NOT NULL CHECK (scope IN ('key', 'user', 'member', 'root')),
+    target      TEXT NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX admit_invalidations_created_idx ON admit_invalidations (created_at);
+
+-- Tracks the highest invalidation id removed by pruning so readers can tell
+-- whether their cursor fell behind the retained window.
+CREATE TABLE admit_invalidation_watermark (
+    id             INT PRIMARY KEY CHECK (id = 1),
+    pruned_through BIGINT NOT NULL DEFAULT 0
+);
+INSERT INTO admit_invalidation_watermark (id, pruned_through) VALUES (1, 0);

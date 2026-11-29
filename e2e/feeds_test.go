@@ -150,7 +150,7 @@ func (e event) fields() []string {
 // The fields each event carries, and no others.
 var (
 	nodeEventFields   = []string{"id", "kind", "node_id", "occurred_at", "root_id", "type"}
-	memberEventFields = []string{"id", "member_id", "occurred_at", "principal", "root_id", "type"}
+	memberEventFields = []string{"id", "member_id", "occurred_at", "root_id", "type"}
 	userEventFields   = []string{"id", "occurred_at", "type", "user_id"}
 )
 

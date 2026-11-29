@@ -318,9 +318,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
             }
             AdmitOutcome::InvalidCredential { .. } => return Err(CheckRefused::Credential),
             AdmitOutcome::Unavailable => return Err(CheckRefused::Unavailable),
-            AdmitOutcome::ServiceAccount { .. }
-            | AdmitOutcome::ScopedCredential { .. }
-            | AdmitOutcome::NotAdmitted { .. } => {
+            AdmitOutcome::UserRouteForbidden | AdmitOutcome::NotAdmitted { .. } => {
                 *credential_verified = true;
                 return Ok(CheckOutcome::Decided(false));
             }

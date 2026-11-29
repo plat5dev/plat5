@@ -6,11 +6,11 @@ A service behind Plat5 is a plain HTTP server in any language. This guide separa
 
 Requests arrive from a front door on the private network:
 
-- **Tree routes:** resolved node ids in the path (and in `X-Plat5-<Kind>-Id`), `X-Plat5-Member-Id`, and `X-Plat5-Principal` (`person` or `service_account`).
-- **User routes:** the caller's user id in the path (and in `X-Plat5-User-Id`), and `X-Plat5-Principal`.
+- **Tree routes:** resolved node ids in the path (and in `X-Plat5-<Kind>-Id`) and `X-Plat5-Member-Id`.
+- **User routes:** the caller's user id in the path (and in `X-Plat5-User-Id`).
 - **Every route:** `X-Request-ID`, `traceparent`, and (when `UPSTREAM_SIGNING_KEY` is set) `X-Plat5-Signature`.
 
-Full header list: [`reference/headers.md`](../reference/headers.md). Services never receive slugs, `Authorization`, principal ids, or the caller's role or permissions.
+Full header list: [`reference/headers.md`](../reference/headers.md). Services never receive slugs, `Authorization`, or the caller's role or permissions.
 
 ## Must do
 
@@ -28,7 +28,7 @@ These three rules keep multi-tenant isolation intact:
    A record in another node returns the same **404** as one that doesn't exist. Inserts take the node id from the request, never from the body. (You may also store ancestor ids from `X-Plat5-<Kind>-Id` alongside the node id for roll-ups or Postgres RLS, never instead of it.)
 3. **Leave auth and access decisions to the front door.** Don't validate JWTs, parse `Authorization`, implement CORS, or check roles yourself. Document which `X-Plat5-*` headers your endpoints require (e.g. `X-Plat5-Member-Id` when recording an author) and answer **400** if a required header is missing.
 
-Key tree data by node id (and `X-Plat5-Member-Id` when logic needs an author or owner). Key per-person data that is the same across every tree by `X-Plat5-User-Id` on user routes ([where a field goes](../concepts/model.md#where-a-field-goes)).
+Key tree data by node id (and `X-Plat5-Member-Id` when logic needs an author or owner). Key per-user data that is the same across every tree by `X-Plat5-User-Id` on user routes ([where a field goes](../concepts/model.md#where-a-field-goes)).
 
 ## Follow Plat5 standards for more
 
@@ -97,15 +97,16 @@ If your deployment configures a top-level external AuthZEN 1.0 `authorizer` and 
 
 ## Nodes with service fields
 
-Identity stores a node's `id`, `kind`, `parent_id`, `slug`, `display_name`, and `status`. Any product-specific fields about a node (like a project's region or plan settings) live in your service, keyed by the node id:
+Identity stores a node's `id`, `kind`, `parent_id`, `slug`, `display_name`, and `status` (plus root-only sub-resources like `security-policy` and `rate-limit-tier`). Any product-specific fields about a node (like a project's region or plan settings) live in your service, keyed by the node id:
 
 - Identity creates the node through its route.
 - Your service treats a node with no row yet as having defaults, creating its row lazily on first read/write or via a follow-up `PUT` from the console.
 
 ## Wrapping identity routes for custom orchestration
 
-Identity's public routes live in `services/identity.yml` like any other service. When a lifecycle mutation needs synchronous business logic — such as checking seat or project limits, refusing to delete a project that still has active resources, creating default child nodes, or writing bootstrap relations to an external PDP before returning **201** — the expected pattern is to **claim that `(method, path)` in your own service file** (`services/api.yml`) and call identity's internal API (`http://identity:3000/…`) from your handler:
+Identity's public routes live in `services/identity.yml` like any other service. When a lifecycle mutation needs synchronous business logic — such as checking seat or project limits, refusing to delete a project that still has active resources, creating default child nodes, or writing bootstrap relations to an external PDP before returning **201** — the expected pattern is to **claim that `(method, path)` in your own service file** (`services/api.yml`) and call identity's service API (`http://identity:3000/…`) from your handler:
 
 1. Claim the public route (for example `POST /orgs`, `POST /orgs/{organization}/projects`, or `DELETE /orgs/{organization}/projects/{project}`) in your service's YAML. The gateway still handles authentication, permission checks, rate limits, and audit, and forwards `X-Plat5-User-Id` or `X-Plat5-<Kind>-Id` + `X-Plat5-Member-Id`.
-2. In your handler, run your validation or checks, call identity's service API (`POST /nodes`, `POST /nodes/{org_id}/children/project`, `DELETE /nodes/{id}`, …) forwarding `X-Plat5-User-Id` / `X-Plat5-Member-Id`, perform any synchronous follow-up work (seeding DB rows, writing PDP tuples), and return the response.
-3. Because the public path and response shape stay unchanged, consoles and API clients keep working without modification — and `plat5 routes generate` skips routes already claimed by your services.
+2. In your handler, run your validation or checks, call identity's service API (`POST /roots/organization`, `POST /nodes/{org_id}/children/project`, `DELETE /nodes/{id}`, …) forwarding `X-Plat5-User-Id` / `X-Plat5-Member-Id`, perform any synchronous follow-up work (seeding DB rows, writing PDP tuples), and return the response. Remember that identity's service API trusts its front door on the private network: only pass verified `X-Plat5-*` values received from the gateway.
+3. Forward any `X-Plat5-Audit-*` response headers (`X-Plat5-Audit-Details`, `X-Plat5-Audit-Created`, `X-Plat5-Audit-Nodes`, `X-Plat5-Audit-Member`) returned by identity back to the gateway so user routes like `POST /orgs` and `POST /user/invites/redeem` still land in the new tree's audit log and carry full audit details.
+4. Because the public path and response shape stay unchanged, consoles and API clients keep working without modification — and `plat5 routes generate` skips routes already claimed by your services.

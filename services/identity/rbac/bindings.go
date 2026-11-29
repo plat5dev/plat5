@@ -1,8 +1,7 @@
-package members
+package rbac
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -25,9 +24,6 @@ type Binding struct {
 	NodeID    string
 	Role      string
 	Inherited bool
-	Guest     bool
-	Principal string
-	Name      *string
 	ExpiresAt *time.Time
 	CreatedAt time.Time
 	UpdatedAt time.Time
@@ -40,31 +36,18 @@ type BindingPatch struct {
 	ExpiresAt    *time.Time
 }
 
-// bindingSelect reads Bindings as listed at node $1; nowParam names the
-// timestamp placeholder for guestSQL and where uses $2 on.
-func bindingSelect(nowParam, where string) string {
+// bindingSelect reads Bindings as listed at node $1; where uses $2 on.
+func bindingSelect(where string) string {
 	return `
 		SELECT b.id, b.member_id, b.group_id, b.node_id, b.role, b.node_id <> $1,
-		       COALESCE(` + guestSQL(nowParam) + `, false),
-		       CASE
-		           WHEN b.group_id IS NOT NULL THEN 'group'
-		           ELSE m.principal
-		       END,
-		       CASE
-		           WHEN b.group_id IS NOT NULL THEN g.name
-		           ELSE p.name
-		       END,
 		       b.expires_at, b.created_at, b.updated_at
 		FROM bindings b
-		LEFT JOIN members m ON m.id = b.member_id
-		LEFT JOIN principals p ON p.id = m.principal_id
-		LEFT JOIN groups g ON g.id = b.group_id
 		WHERE b.node_id IN (SELECT ancestor_id FROM node_ancestors WHERE node_id = $1) AND ` + where
 }
 
 func scanBinding(row dbx.Scannable) (*Binding, error) {
 	var b Binding
-	if err := row.Scan(&b.ID, &b.MemberID, &b.GroupID, &b.NodeID, &b.Role, &b.Inherited, &b.Guest, &b.Principal, &b.Name,
+	if err := row.Scan(&b.ID, &b.MemberID, &b.GroupID, &b.NodeID, &b.Role, &b.Inherited,
 		&b.ExpiresAt, &b.CreatedAt, &b.UpdatedAt); err != nil {
 		return nil, err
 	}
@@ -75,28 +58,41 @@ func collectBindings(rows pgx.Rows) ([]*Binding, error) {
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (*Binding, error) { return scanBinding(r) })
 }
 
-// insertBinding binds role for a member on a node. Multiple distinct roles per
-// member per node are allowed; repeating an unexpired role on the node is 409.
-func (s *Store) insertBinding(ctx context.Context, w *write, memberID, nodeID, role string, expiresAt *time.Time) (*Binding, error) {
-	b, err := s.insertSubjectBinding(ctx, w, "member_id", memberID, nodeID, role, expiresAt, "This member already has that role here.")
-	if err != nil {
-		return nil, err
-	}
-	w.invalidate(lifecycle.InvalidateMember(memberID))
-	return b, nil
+// InsertMemberBindingTx inserts a direct member binding inside tx, replacing
+// any expired binding for the same (member, node, role). Callers are
+// responsible for recording the member admit invalidation before commit.
+func InsertMemberBindingTx(ctx context.Context, tx pgx.Tx, memberID, nodeID, role string, expiresAt *time.Time, now time.Time) (*Binding, error) {
+	return insertSubjectBindingTx(ctx, tx, "member_id", memberID, nodeID, role, expiresAt, now, "This member already has that role here.")
 }
 
-// insertSubjectBinding inserts a binding for a member or group, replacing any
-// expired binding for the same (subject, node, role) so re-granting succeeds.
-func (s *Store) insertSubjectBinding(ctx context.Context, w *write, col, subject, nodeID, role string, expiresAt *time.Time, conflictMsg string) (*Binding, error) {
+// BindIfNotHeldTx binds role for memberID on nodeID unless the member already
+// holds an unexpired binding for the same (member, node, role), in which case
+// it returns (nil, nil). Any expired binding for that triple is replaced.
+func BindIfNotHeldTx(ctx context.Context, tx pgx.Tx, memberID, nodeID, role string, now time.Time) (*Binding, error) {
+	var held bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM bindings
+			WHERE member_id = $1 AND node_id = $2 AND role = $3
+			  AND (expires_at IS NULL OR expires_at > $4)
+		)
+	`, memberID, nodeID, role, now).Scan(&held); err != nil {
+		return nil, err
+	}
+	if held {
+		return nil, nil
+	}
+	return InsertMemberBindingTx(ctx, tx, memberID, nodeID, role, nil, now)
+}
+
+func insertSubjectBindingTx(ctx context.Context, tx pgx.Tx, col, subject, nodeID, role string, expiresAt *time.Time, now time.Time, conflictMsg string) (*Binding, error) {
 	bindingID := id.New()
-	now := s.now().UTC()
-	if _, err := w.tx.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		DELETE FROM bindings WHERE `+col+` = $1 AND node_id = $2 AND role = $3 AND expires_at IS NOT NULL AND expires_at <= $4
 	`, subject, nodeID, role, now); err != nil {
 		return nil, err
 	}
-	_, err := w.tx.Exec(ctx, `
+	_, err := tx.Exec(ctx, `
 		INSERT INTO bindings (id, `+col+`, node_id, role, expires_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $6)
 	`, bindingID, subject, nodeID, role, expiresAt, now)
 	if dbx.IsUniqueViolation(err) {
@@ -105,11 +101,9 @@ func (s *Store) insertSubjectBinding(ctx context.Context, w *write, col, subject
 	if err != nil {
 		return nil, err
 	}
-	return scanBinding(w.tx.QueryRow(ctx, bindingSelect("$3", `b.id = $2`), nodeID, bindingID, now))
+	return scanBinding(tx.QueryRow(ctx, bindingSelect(`b.id = $2`), nodeID, bindingID))
 }
 
-// createBinding runs the shared transaction/validation flow for creating a
-// member or group binding on nodeID.
 func (s *Store) createBinding(
 	ctx context.Context,
 	opName string,
@@ -123,7 +117,7 @@ func (s *Store) createBinding(
 	defer op.End()
 
 	if snap.ExternalAuthz() {
-		return nil, op.Expected("disabled", errBuiltInRBACDisabled())
+		return nil, op.Expected("disabled", ErrDisabled)
 	}
 	if expiresAt != nil && !expiresAt.After(s.now().UTC()) {
 		return nil, op.Expected("invalid", errors.FieldError("expires_at", "Expiry must be in the future."))
@@ -137,7 +131,7 @@ func (s *Store) createBinding(
 	if err != nil {
 		return nil, op.Reject(err, nodes.ErrNotFound)
 	}
-	if err := checkRoleTx(ctx, w.tx, snap, n.RootID, role, n.Kind, "role"); err != nil {
+	if err := CheckRoleTx(ctx, w.tx, snap, n.RootID, role, n.Kind, "role"); err != nil {
 		return nil, op.Expected("invalid", err)
 	}
 	b, err := insert(ctx, w, n)
@@ -157,7 +151,7 @@ func (s *Store) CreateGroupBinding(ctx context.Context, snap *feed.Snapshot, nod
 		if err := s.checkGroupInTree(ctx, w, n, groupID); err != nil {
 			return nil, err
 		}
-		b, err := s.insertSubjectBinding(ctx, w, "group_id", groupID, n.ID, role, expiresAt, "This group already has that role here.")
+		b, err := insertSubjectBindingTx(ctx, w.tx, "group_id", groupID, n.ID, role, expiresAt, s.now().UTC(), "This group already has that role here.")
 		if err != nil {
 			return nil, err
 		}
@@ -166,44 +160,34 @@ func (s *Store) CreateGroupBinding(ctx context.Context, snap *feed.Snapshot, nod
 	})
 }
 
-// CreateBinding binds role for a member already in the node's tree.
+// CreateBinding binds role for an active, unsuspended member in the node's tree.
 func (s *Store) CreateBinding(ctx context.Context, snap *feed.Snapshot, nodeID, memberID, role string, expiresAt *time.Time) (*Binding, error) {
 	return s.createBinding(ctx, "create_binding", snap, nodeID, role, expiresAt, func(ctx context.Context, w *write, n *nodes.Node) (*Binding, error) {
-		if err := s.checkInTree(ctx, w, n, memberID); err != nil {
+		if err := checkActiveMember(ctx, w.tx, n, memberID); err != nil {
 			return nil, err
 		}
-		return s.insertBinding(ctx, w, memberID, n.ID, role, expiresAt)
-	})
-}
-
-// checkInTree refuses a direct binding for anyone not an active member of n's
-// tree: guests come through invites.
-func (s *Store) checkInTree(ctx context.Context, w *write, n *nodes.Node, memberID string) error {
-	m, err := s.lockedMember(ctx, w, memberID)
-	if err == ErrNotFound || (err == nil && (m.removed || m.rootID != n.RootID)) {
-		var rootKind string
-		if err := w.tx.QueryRow(ctx, `SELECT kind FROM nodes WHERE id = $1`, n.RootID).Scan(&rootKind); err != nil {
-			return err
+		b, err := InsertMemberBindingTx(ctx, w.tx, memberID, n.ID, role, expiresAt, s.now().UTC())
+		if err != nil {
+			return nil, err
 		}
-		return errors.FieldError("member_id", fmt.Sprintf("Add this person to the %s first, or invite them.", rootKind))
-	}
-	return err
+		w.invalidate(lifecycle.InvalidateMember(memberID))
+		return b, nil
+	})
 }
 
 // ListBindings is the access list: every unexpired binding that counts at a
 // node, on it and on each ancestor, or with inherited false only its own.
-func (s *Store) ListBindings(ctx context.Context, nodeID string, inherited bool, limit int, startingAfter string) ([]*Binding, bool, error) {
+func (s *Store) ListBindings(ctx context.Context, snap *feed.Snapshot, nodeID string, inherited bool, limit int, startingAfter string) ([]*Binding, bool, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "list_bindings", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
+	if snap.ExternalAuthz() {
+		return nil, false, op.Expected("disabled", ErrDisabled)
+	}
 	if _, err := s.nodes.Get(ctx, nodeID); err != nil {
 		return nil, false, op.Reject(err, nodes.ErrNotFound)
 	}
-	if s.externalAuthz() {
-		op.OK("ok")
-		return []*Binding{}, false, nil
-	}
-	rows, err := s.pool.Query(ctx, bindingSelect("$5", `($2 OR b.node_id = $1) AND (b.expires_at IS NULL OR b.expires_at > $5) AND b.id > $3 ORDER BY b.id LIMIT $4`),
+	rows, err := s.pool.Query(ctx, bindingSelect(`($2 OR b.node_id = $1) AND (b.expires_at IS NULL OR b.expires_at > $5) AND b.id > $3 ORDER BY b.id LIMIT $4`),
 		nodeID, inherited, startingAfter, limit+1, s.now().UTC())
 	if err != nil {
 		return nil, false, op.Fail(err)
@@ -225,7 +209,7 @@ func (s *Store) PatchBinding(ctx context.Context, snap *feed.Snapshot, nodeID, b
 	defer op.End()
 
 	if snap.ExternalAuthz() {
-		return nil, nil, op.Expected("disabled", errBuiltInRBACDisabled())
+		return nil, nil, op.Expected("disabled", ErrDisabled)
 	}
 	if patch.Role == nil && !patch.ExpiresAtSet {
 		return nil, nil, op.Expected("invalid", errors.FieldError("", "Nothing to update."))
@@ -249,7 +233,7 @@ func (s *Store) PatchBinding(ctx context.Context, snap *feed.Snapshot, nodeID, b
 	}
 	role := before.Role
 	if patch.Role != nil {
-		if err := checkRoleTx(ctx, w.tx, snap, n.RootID, *patch.Role, n.Kind, "role"); err != nil {
+		if err := CheckRoleTx(ctx, w.tx, snap, n.RootID, *patch.Role, n.Kind, "role"); err != nil {
 			return nil, nil, op.Expected("invalid", err)
 		}
 		role = *patch.Role
@@ -261,8 +245,6 @@ func (s *Store) PatchBinding(ctx context.Context, snap *feed.Snapshot, nodeID, b
 	now := s.now().UTC()
 	changed := before.Role != role || !timesEqual(before.ExpiresAt, expiresAt)
 	if before.Role != role {
-		// Replace any expired binding for the target (subject, node, role) so
-		// patching onto a previously expired role succeeds, matching POST.
 		var col, subject string
 		if before.MemberID != nil {
 			col, subject = "member_id", *before.MemberID
@@ -291,7 +273,7 @@ func (s *Store) PatchBinding(ctx context.Context, snap *feed.Snapshot, nodeID, b
 		}
 		return nil, nil, op.Fail(err)
 	}
-	after, err := scanBinding(w.tx.QueryRow(ctx, bindingSelect("$3", `b.id = $2`), n.ID, before.ID, s.now().UTC()))
+	after, err := scanBinding(w.tx.QueryRow(ctx, bindingSelect(`b.id = $2`), n.ID, before.ID))
 	if err != nil {
 		return nil, nil, op.Fail(err)
 	}
@@ -319,27 +301,26 @@ func timesEqual(a, b *time.Time) bool {
 	return a.Equal(*b)
 }
 
-// lockedBinding reads a binding sitting on nodeID.
 func (s *Store) lockedBinding(ctx context.Context, w *write, nodeID, bindingID string) (*Binding, error) {
 	if !id.Valid(bindingID) {
 		return nil, ErrNotFound
 	}
-	b, err := scanBinding(w.tx.QueryRow(ctx, bindingSelect("$3", `b.id = $2 AND b.node_id = $1 FOR UPDATE OF b`), nodeID, bindingID, s.now().UTC()))
+	b, err := scanBinding(w.tx.QueryRow(ctx, bindingSelect(`b.id = $2 AND b.node_id = $1 FOR UPDATE OF b`), nodeID, bindingID))
 	if dbx.IsNoRows(err) {
 		return nil, ErrNotFound
 	}
 	return b, err
 }
 
-// DeleteBinding removes a binding. A person's member left with no bindings is
-// removed; a service account's isn't. A binding already gone is nil.
+// DeleteBinding removes a binding without removing the member. A binding
+// already gone returns (nil, nil).
 func (s *Store) DeleteBinding(ctx context.Context, snap *feed.Snapshot, nodeID, bindingID string) (*Binding, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "delete_binding", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
 
 	if snap.ExternalAuthz() {
-		return nil, op.Expected("disabled", errBuiltInRBACDisabled())
+		return nil, op.Expected("disabled", ErrDisabled)
 	}
 	w, err := s.begin(ctx)
 	if err != nil {
@@ -363,9 +344,6 @@ func (s *Store) DeleteBinding(ctx context.Context, snap *feed.Snapshot, nodeID, 
 	}
 	if b.MemberID != nil {
 		w.invalidate(lifecycle.InvalidateMember(*b.MemberID))
-		if err := s.removeEmptyPeople(ctx, w, []string{*b.MemberID}); err != nil {
-			return nil, op.Fail(err)
-		}
 	} else if b.GroupID != nil {
 		w.invalidate(lifecycle.InvalidateRoot(n.RootID))
 	}
@@ -406,7 +384,7 @@ func (s *Store) Membership(ctx context.Context, snap *feed.Snapshot, nodeID, mem
 	if err != nil {
 		return nil, op.Reject(err, nodes.ErrNotFound)
 	}
-	m, err := s.getMember(ctx, tx, memberID, snap.ExternalAuthz())
+	m, err := getMemberView(ctx, tx, memberID)
 	if err == nil && m.RootID != n.RootID {
 		err = ErrNotFound
 	}
@@ -419,7 +397,7 @@ func (s *Store) Membership(ctx context.Context, snap *feed.Snapshot, nodeID, mem
 	}
 
 	now := s.now().UTC()
-	rows, err := tx.Query(ctx, bindingSelect("$3", `(
+	rows, err := tx.Query(ctx, bindingSelect(`(
 		b.member_id = $2
 		OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = b.group_id AND gm.member_id = $2)
 	) AND (b.expires_at IS NULL OR b.expires_at > $3) ORDER BY b.id`), n.ID, m.ID, now)

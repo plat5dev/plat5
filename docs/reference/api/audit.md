@@ -11,7 +11,7 @@ The event and the read API. Concept: [audit](../../concepts/audit.md).
   "request_id": "7d6f1c2e-4b0a-4e8e-9a51-3f2b8c1d9e04",
   "root_id": "01j9zx4k7m2p5q8r1s3t6v9w0y",
   "nodes": [ { "kind": "organization", "id": "01j9zx4k…" }, { "kind": "project", "id": "01j9zx5a…" } ],
-  "actor": { "member_id": "01j9zx5b…", "user_id": null, "principal": "service_account", "auth_type": "apikey", "key_id": "01j9zx5c…" },
+  "actor": { "member_id": "01j9zx5b…", "user_id": null, "auth_type": "apikey", "key_id": "01j9zx5c…" },
   "service": "e10s",
   "method": "POST",
   "route": "/orgs/{organization}/projects/{project}/plans/{plan_id}/versions",
@@ -36,9 +36,8 @@ The event and the read API. Concept: [audit](../../concepts/audit.md).
 | `nodes` | The route's chain, root first, as ids. `[]` on a user route |
 | `named_node_ids`, `named_member_id` | On a user route, the chain and member the service named. `[]` and `null` otherwise |
 | `actor.member_id` | The caller's member in this tree. `null` on a user route, except in a named node's read ([reading](#reading)) |
-| `actor.user_id` | The caller's user id on a user route, in the person's own log only. `null` otherwise |
-| `actor.principal` | `person`, `service_account`, or `anonymous` |
-| `actor.auth_type` | `jwt`, `apikey`, or `none` |
+| `actor.user_id` | The caller's user id on a user route, in the user's own log only. `null` otherwise |
+| `actor.auth_type` | `jwt` or `apikey` |
 | `actor.key_id` | The key's id. `null` for a JWT |
 | `service`, `method` | From the route |
 | `route` | The matched public path template. Kind params stay as `{organization}`; their values are in `nodes`, never as slugs |
@@ -50,7 +49,7 @@ The event and the read API. Concept: [audit](../../concepts/audit.md).
 | `details` | The service's object, or `null` |
 | `created_id` | From `X-Plat5-Audit-Created`, or `null` |
 
-Not in an event: bodies, the query string, headers other than `User-Agent`, the actor's role or permissions, slugs, or a principal id.
+Not in an event: bodies, the query string, headers other than `User-Agent`, the actor's role or permissions, or slugs.
 
 ## Reading
 
@@ -59,7 +58,7 @@ GET /nodes/{node_id}/audit-events
 GET /users/{user_id}/audit-events
 ```
 
-On audit's public port. The first is a node's log: every event whose `nodes` or `named_node_ids` contain it, or whose `created_id` is it, so the node and everything below it. In it, a named event's `actor.member_id` is `named_member_id`, its `actor.user_id` is `null`, and `actor_member_id` filters on the named member: a user id never appears outside the person's own log. The second is a person's own log: the user-route events whose actor is that user.
+On audit's public port. The first is a node's log: every event whose `nodes` or `named_node_ids` contain it, or whose `created_id` is it, so the node and everything below it. In it, a named event's `actor.member_id` is `named_member_id`, its `actor.user_id` is `null`, and `actor_member_id` filters on the named member: a user id never appears outside the user's own log. The second is a user's own log: the user-route events whose actor is that user.
 
 Audit's generated routes publish them: `GET …/audit-events` at every kind with `audit:read`, and `GET /user/audit-events` for the caller's own ([generated routes](../config/generated-routes.md#audits-routes)). Reading a project's history takes `audit:read` at the project, or at the org.
 

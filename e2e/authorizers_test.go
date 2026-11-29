@@ -135,7 +135,6 @@ func configWithDocsAuthorizerSep(base map[string]any, authzURL, upstreamURL, cac
 	delete(base, "roles")
 	delete(base, "creator_role")
 	delete(base, "custom_roles")
-	delete(base, "permissions")
 	base["authorizer"] = map[string]any{
 		"url":                authzURL,
 		"timeout":            "2s",

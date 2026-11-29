@@ -69,6 +69,25 @@ func TestRoutes(t *testing.T) {
 	if _, ok := body["deletion_id"]; ok {
 		t.Fatal("deletion_id is internal")
 	}
+	if _, ok := body["rate_limit_tier"]; ok {
+		t.Fatal("rate_limit_tier is a root sub-resource, not a node field")
+	}
+	// Root-only rate-limit-tier sub-resource.
+	if status, body, _ := call(t, app, "GET", "/nodes/"+org.ID+"/rate-limit-tier", ""); status != 200 || body["rate_limit_tier"] != nil {
+		t.Fatalf("get default tier: %d %v", status, body)
+	}
+	if status, body, details := call(t, app, "PATCH", "/nodes/"+org.ID+"/rate-limit-tier", `{"rate_limit_tier":"enterprise"}`); status != 200 || body["rate_limit_tier"] != "enterprise" || details != `{"rate_limit_tier":{"from":null,"to":"enterprise"}}` {
+		t.Fatalf("patch tier: %d %v %s", status, body, details)
+	}
+	if status, body, _ := call(t, app, "GET", "/nodes/"+org.ID+"/rate-limit-tier", ""); status != 200 || body["rate_limit_tier"] != "enterprise" {
+		t.Fatalf("get updated tier: %d %v", status, body)
+	}
+	if status, body, _ := call(t, app, "GET", "/nodes/"+project.ID+"/rate-limit-tier", ""); status != 404 || errorCode(body) != "NOT_FOUND" {
+		t.Fatalf("get tier on child: %d %v", status, body)
+	}
+	if status, body, _ := call(t, app, "PATCH", "/nodes/"+project.ID+"/rate-limit-tier", `{"rate_limit_tier":"pro"}`); status != 404 || errorCode(body) != "NOT_FOUND" {
+		t.Fatalf("patch tier on child: %d %v", status, body)
+	}
 	ancestors, _ := json.Marshal(body["ancestors"])
 	want := `[{"display_name":"Gruow","id":"` + org.ID + `","kind":"organization","slug":"gruow"},{"display_name":"Apps","id":"` + folder.ID + `","kind":"folder","slug":"apps"}]`
 	if string(ancestors) != want {

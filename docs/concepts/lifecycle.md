@@ -1,6 +1,6 @@
 # Lifecycle
 
-How nodes and members are created, deleted, restored and purged, how a person's account ends, and the events services read to follow along.
+How nodes and members are created, deleted, restored and purged, how a user's account ends, and the events services read to follow along.
 
 ## Creating nodes
 
@@ -22,7 +22,7 @@ A service never creates a node in its own tables first: it creates it through th
 
 - **Restore.** Before `purge_after`, by anyone who could delete the node: a full undo. The node and the descendants its delete cascaded to come back, with their bindings, service accounts, keys and unexpired invites. A node whose parent is deleted can't be restored until the parent is (**409**); parents are never restored for it. Restoring a live node succeeds and changes nothing.
 
-- **Purge.** Once `purge_after` has passed, the purge sweeper sets `status = 'purged'` on the node and the deleted nodes below it, even those whose own `purge_after` is later, and deletes everything that hung off them: bindings (member and group), invites, and service accounts that belong there (principal and keys; the member removed with `member.removed`). Purging a root also deletes its groups. A person's member it leaves with no direct bindings and no group memberships, a guest included, is removed with `member.removed`, and a purged root removes all its members. The node rows are kept. A purged node below a root frees its slug; a purged root keeps its slug as a tombstone ([ids and slugs](model.md#ids-and-slugs)).
+- **Purge.** Once `purge_after` has passed, the purge sweeper sets `status = 'purged'` on the node and the deleted nodes below it, even those whose own `purge_after` is later, and deletes everything that hung off them: bindings (member and group) and service accounts that belong there (credentials, keys, and their member removed with `member.removed`). Purging a root also deletes its invites, groups, custom roles, security policy, and removes all its remaining members with `member.removed`. Purging a child node does **not** remove user members, even if they are left with no bindings. The node rows are kept. A purged node below a root frees its slug; a purged root keeps its slug as a tombstone ([ids and slugs](model.md#ids-and-slugs)).
 
 - **A purged node is read-only.** Every write to it, or to what hangs off it, is **409** `NODE_PURGED`: renaming it, creating children under it, adding or changing its bindings, members, groups and service accounts, and creating or revoking its service accounts' keys and its invites. Two writes are allowed: releasing a purged root's slug ([slug release](../reference/api/identity.md#slug-release)), and the deletes that find nothing left (the node, a binding, a group, a group membership, a member, a service account), which answer **204** and change nothing. A restore past the grace is **409** `GRACE_EXPIRED`, purged or not. A deleted node that isn't purged yet takes every write a live node does, since it can still be restored.
 
@@ -36,13 +36,13 @@ A kind is removed, or changes parent, only while it has no nodes, deleted ones i
 
 - **Removed is final.** Re-adding someone to a tree makes a new member id, keeping distinct stints and authorship history separate. The old member stays, and a lookup returns its name and `status: removed`.
 
-- **Members.** One active member per principal per tree, created with its first binding. Removal sets `removed_at`, deletes its direct bindings and group memberships, and emits `member.removed`; it's never undone, and re-adding makes a new member. A person's member left with no direct bindings and no group memberships — by a binding delete, a group delete, a group-member removal, or a purge — is removed. A service account's member is removed only with the service account (deleted directly, or at purge of the node it belongs to: either way its principal and keys are deleted); with no bindings or groups its keys still authenticate and are refused everywhere, so a team can re-bind it.
+- **Members.** One active member per user or service account per tree. Removal (`DELETE /nodes/{root_id}/members/{member_id}`) sets `removed_at`, deletes direct bindings and group memberships, emits `member.removed`, and — for a `service_account` member — deletes its service account and keys (the same effect as `DELETE /nodes/{node_id}/service-accounts/{id}`). Removal is never undone, and re-adding a user makes a new member. Removing a member's last binding, deleting a group or custom role, or purging a child node does **not** remove the member: membership (Layer A) is independent of RBAC bindings (Layer B), so a member with zero permissions stays active in the tree until explicitly removed, leaving, account deletion, or root purge.
 
-- **Suspension.** A suspended person's credentials are all invalid across every tree. Individual members can also be reversibly suspended within one tree (`PATCH /nodes/{root_id}/members/{member_id}/status`), keeping their `member_id`, bindings and group memberships intact while blocking access until reactivated.
+- **Suspension.** A suspended user's credentials are all invalid across every tree. Individual members can also be reversibly suspended within one tree (`PATCH /nodes/{root_id}/members/{member_id}/status`), keeping their `member_id`, bindings and group memberships intact while blocking access until reactivated.
 
 ### Deleting an account
 
-`DELETE /users/{user_id}`, in one transaction: every member of the person in every tree is removed (bindings deleted, `member.removed` per tree), personal keys and IdP links are deleted, and the principal is deleted, with `user.deleted`. Removed member rows stay, with no name. Nothing blocks it: an org left with no admin is recovered through an operator plane. A join racing it (a redeem, an admin add, a root create) either lands first, and its member is removed with the rest, or acts as it would once the account is gone: a redeem or root create is refused as for a deleted user ([identity's errors](../reference/api/identity.md#errors)), and an admin add finds the subject new and creates the person.
+`DELETE /users/{user_id}`, in one transaction: every member of the user in every tree is removed (bindings deleted, `member.removed` per tree), personal keys and IdP links are deleted, and the user account is deleted, with `user.deleted`. Removed member rows stay, with no name. Nothing blocks it: an org left with no admin is recovered through an operator plane. A join racing it (a redeem, an admin add, a root create) either lands first, and its member is removed with the rest, or acts as it would once the account is gone: a redeem or root create is refused as for a deleted user ([identity's errors](../reference/api/identity.md#errors)), and an admin add finds the subject new and creates the user.
 
 ## Lifecycle events
 
@@ -54,14 +54,14 @@ What's created and what ends, for other services to act on, in one log on identi
 | `node.deleted` | Soft delete, directly or by cascade |
 | `node.restored` | Restore within the grace period |
 | `node.purged` | `deletion_grace` after delete |
-| `member.created` | A principal joins a tree: a redeemed invite, an admin add, a service account create, a root create |
-| `member.removed` | Removed, left, account deleted, a person left with no bindings, a service account deleted, or its root purged |
-| `user.created` | A person comes to exist: first sign-in, or an admin adding someone who has never signed in |
+| `member.created` | A user or service account joins a tree: a redeemed invite, an admin add, a service account create, a root create |
+| `member.removed` | Removed, left, account deleted, a service account deleted (or its node purged), or its root purged |
+| `user.created` | A user comes to exist: first sign-in, or an admin adding someone who has never signed in |
 | `user.deleted` | The account is deleted ([deleting an account](#deleting-an-account)) |
 
-The set of types is fixed, whatever kinds a deployment declares. A cascade writes one event per node, parents before children. Node events carry the node's `kind`; member events carry `principal`, `person` or `service_account`.
+The set of types is fixed, whatever kinds a deployment declares. A cascade writes one event per node, parents before children. Node events carry the node's `kind`; member events carry `member_id` and `root_id`.
 
-Events hold the same line as `X-Plat5-Member-Id` and `X-Plat5-User-Id`: a node or member event never carries a user id, and a user event carries the person's user id and nothing else: no tree, no member, no name. No event carries a principal id or a role.
+Events hold the same line as `X-Plat5-Member-Id` and `X-Plat5-User-Id`: a node or member event never carries a user id, and a user event carries the user's `user_id` and nothing else: no tree, no member, no name. No event carries a role.
 
 Binding changes and suspension aren't events: they're access, which is asked for, not pushed. A service asks identity when its work runs ([access](access.md#outside-a-request)).
 

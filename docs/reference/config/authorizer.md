@@ -2,7 +2,7 @@
 
 Optional external **OpenID AuthZEN 1.0** policy decision point (PDP) such as Topaz, Cerbos, OpenFGA (with AuthZEN adapter), or a custom PDP.
 
-Authorization in Plat5 is **all or nothing**: a deployment either uses Plat5's built-in RBAC (`roles` + `creator_role`) **or** delegates all access decisions (nodes and records) to a single top-level `authorizer`. Setting `authorizer` is mutually exclusive with `roles`, `creator_role`, `custom_roles`, and `permissions`. Plat5 still handles authentication, slug-to-ULID resolution, membership, org security policies, credential scopes, rate limiting, and audit.
+Authorization in Plat5 is **all or nothing**: a deployment either uses Plat5's built-in RBAC (`roles` + `creator_role`) **or** delegates all access decisions (nodes and records) to a single top-level `authorizer`. Setting `authorizer` is mutually exclusive with `roles`, `creator_role`, and `custom_roles`. Plat5 still handles authentication, slug-to-ULID resolution, membership, org security policies, credential scopes, rate limiting, and audit.
 
 ```yaml
 authorizer:
@@ -16,7 +16,7 @@ authorizer:
 <!-- generated from schema: authorizer.json#/properties/authorizer authorizer.json#/$defs/authorizer/properties -->
 | Field | Rule |
 |-------|------|
-| `authorizer` | External OpenID AuthZEN 1.0 PDP configuration. Mutually exclusive with `roles`, `creator_role`, `custom_roles`, and `permissions` |
+| `authorizer` | External OpenID AuthZEN 1.0 PDP configuration. Mutually exclusive with `roles`, `creator_role`, and `custom_roles` |
 | `url` | Base URL of an OpenID AuthZEN 1.0 PDP (`http://` or `https://`, optional path prefix without trailing slash, no credentials or query). Plat5 appends `/access/v1/evaluation` and `/access/v1/evaluations` |
 | `timeout` | HTTP timeout for each AuthZEN request, as a duration (`2s`). Default `2s` |
 | `cache_ttl` | How long the gateway caches positive (`decision: true`) answers from the authorizer (`0s` disables caching). Default `0s` |
@@ -48,7 +48,7 @@ By default, the gateway checks every kind-scoped route against its scope node (`
 
 Plat5 calls `POST {url}/access/v1/evaluation` for a single action and `POST {url}/access/v1/evaluations` for multi-permission OR routes (`evaluations_semantic: "permit_on_first_permit"`), `POST /access/routes` UI checks, and identity node-list filtering (`evaluations_semantic: "execute_all"`).
 
-- **Subject:** `{ "type": "member", "id": "<member_id>", "properties": { "principal": "person" | "service_account", "root_id": "<root_id>" } }`.
+- **Subject:** `{ "type": "member", "id": "<member_id>", "properties": { "root_id": "<root_id>" } }`.
 - **Resource:** Defaults to `{ "type": "<scope_kind>", "id": "<leaf_node_id>" }` (or the route's `resource: { type, id }` template filled with resolved IDs and route params), with `properties` carrying `root_id`, `<kind>_id` for each chain node, and `nodes`.
 - **Action:** Each permission in the route's `permissions` (for kind list filtering in identity, the kind's `list_permission`). Gateway requests also include `action.properties: { "method": "<HTTP_METHOD>", "route": "<route_template>" }`.
 - **Context:** Gateway requests include `client_ip`, `request_id`, and matched route `params`.

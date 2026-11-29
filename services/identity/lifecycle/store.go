@@ -40,8 +40,8 @@ var Types = []string{
 const lockKey int64 = 0x706c617435_6c63 // "plat5" "lc"
 
 // Event is one event in the log. A field the event's type doesn't carry is
-// nil: node events carry Kind, NodeID and RootID; member events MemberID,
-// RootID and Principal; user events only UserID.
+// nil: node events carry Kind, NodeID and RootID; member events MemberID and
+// RootID; user events only UserID.
 type Event struct {
 	ID         int64
 	Type       string
@@ -49,7 +49,6 @@ type Event struct {
 	NodeID     *string
 	MemberID   *string
 	RootID     *string
-	Principal  *string
 	UserID     *string
 	OccurredAt time.Time
 }
@@ -59,17 +58,17 @@ func NodeEvent(typ, kind, nodeID, rootID string) Event {
 	return Event{Type: typ, Kind: &kind, NodeID: &nodeID, RootID: &rootID}
 }
 
-// MemberEvent is a member.<op> event. principal is person or service_account.
-func MemberEvent(typ, memberID, rootID, principal string) Event {
-	return Event{Type: typ, MemberID: &memberID, RootID: &rootID, Principal: &principal}
+// MemberEvent is a member.<op> event.
+func MemberEvent(typ, memberID, rootID string) Event {
+	return Event{Type: typ, MemberID: &memberID, RootID: &rootID}
 }
 
-// UserCreated is user.created: a person came to exist.
+// UserCreated is user.created: a user came to exist.
 func UserCreated(userID string) Event {
 	return Event{Type: TypeUserCreated, UserID: &userID}
 }
 
-// UserDeleted is user.deleted: the person's account was deleted.
+// UserDeleted is user.deleted: the user's account was deleted.
 func UserDeleted(userID string) Event {
 	return Event{Type: TypeUserDeleted, UserID: &userID}
 }
@@ -105,9 +104,9 @@ func RecordCommit(ctx context.Context, tx pgx.Tx, events []Event, invalidations 
 		execs++
 		e := events[0]
 		batch.Queue(`
-			INSERT INTO events (type, kind, node_id, member_id, root_id, principal, user_id)
-			VALUES ($1, $2, $3, $4, $5, $6, $7)
-		`, e.Type, e.Kind, e.NodeID, e.MemberID, e.RootID, e.Principal, e.UserID)
+			INSERT INTO events (type, kind, node_id, member_id, root_id, user_id)
+			VALUES ($1, $2, $3, $4, $5, $6)
+		`, e.Type, e.Kind, e.NodeID, e.MemberID, e.RootID, e.UserID)
 	} else if len(events) > 1 {
 		execs++
 		n := len(events)
@@ -116,7 +115,6 @@ func RecordCommit(ctx context.Context, tx pgx.Tx, events []Event, invalidations 
 		nodeIDs := make([]*string, n)
 		memberIDs := make([]*string, n)
 		rootIDs := make([]*string, n)
-		principals := make([]*string, n)
 		userIDs := make([]*string, n)
 		for i, e := range events {
 			types[i] = e.Type
@@ -124,16 +122,15 @@ func RecordCommit(ctx context.Context, tx pgx.Tx, events []Event, invalidations 
 			nodeIDs[i] = e.NodeID
 			memberIDs[i] = e.MemberID
 			rootIDs[i] = e.RootID
-			principals[i] = e.Principal
 			userIDs[i] = e.UserID
 		}
 		batch.Queue(`
-			INSERT INTO events (type, kind, node_id, member_id, root_id, principal, user_id)
-			SELECT u.type, u.kind, u.node_id, u.member_id, u.root_id, u.principal, u.user_id
-			FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[])
-				WITH ORDINALITY AS u (type, kind, node_id, member_id, root_id, principal, user_id, ord)
+			INSERT INTO events (type, kind, node_id, member_id, root_id, user_id)
+			SELECT u.type, u.kind, u.node_id, u.member_id, u.root_id, u.user_id
+			FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
+				WITH ORDINALITY AS u (type, kind, node_id, member_id, root_id, user_id, ord)
 			ORDER BY u.ord
-		`, types, kinds, nodeIDs, memberIDs, rootIDs, principals, userIDs)
+		`, types, kinds, nodeIDs, memberIDs, rootIDs, userIDs)
 	}
 	hasInvs := queueInvalidations(batch, invalidations)
 	br := tx.SendBatch(ctx, batch)
@@ -179,7 +176,7 @@ func (s *Store) List(ctx context.Context, after int64, limit int, types []string
 	ctx, cancel := context.WithTimeout(ctx, dbx.DefaultTimeout)
 	defer cancel()
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, type, kind, node_id, member_id, root_id, principal, user_id, occurred_at
+		SELECT id, type, kind, node_id, member_id, root_id, user_id, occurred_at
 		FROM events
 		WHERE id > $1 AND ($2::text[] IS NULL OR type = ANY($2))
 		ORDER BY id ASC
@@ -190,7 +187,7 @@ func (s *Store) List(ctx context.Context, after int64, limit int, types []string
 	}
 	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (*Event, error) {
 		var e Event
-		err := r.Scan(&e.ID, &e.Type, &e.Kind, &e.NodeID, &e.MemberID, &e.RootID, &e.Principal, &e.UserID, &e.OccurredAt)
+		err := r.Scan(&e.ID, &e.Type, &e.Kind, &e.NodeID, &e.MemberID, &e.RootID, &e.UserID, &e.OccurredAt)
 		return &e, err
 	})
 	if err != nil {

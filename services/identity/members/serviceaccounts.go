@@ -15,9 +15,10 @@ import (
 	"github.com/plat5dev/plat5/identity/internal/secret"
 	"github.com/plat5dev/plat5/identity/lifecycle"
 	"github.com/plat5dev/plat5/identity/nodes"
+	"github.com/plat5dev/plat5/identity/rbac"
 )
 
-// ServiceAccount is a principal that belongs to a node, addressed by its member id.
+// ServiceAccount is a machine identity that belongs to a node, addressed by its member id.
 type ServiceAccount struct {
 	ID        string // its member id
 	Name      string
@@ -26,8 +27,6 @@ type ServiceAccount struct {
 	UpdatedAt time.Time
 }
 
-// serviceAccountSelect reads active service accounts that belong to $1; where may
-// use $2 on.
 func serviceAccountSelect(where string) string {
 	return `
 		SELECT m.id, p.name, p.node_id, p.created_at, p.updated_at, p.id
@@ -65,7 +64,7 @@ func normalizeName(raw string) (string, error) {
 // CreateServiceAccount makes a service account that belongs to nodeID, in one
 // transaction: principal, member in the node's tree, and (in built-in RBAC
 // mode) a binding at the node.
-func (s *Store) CreateServiceAccount(ctx context.Context, snap *feed.Snapshot, nodeID, name, role string) (*ServiceAccount, *Binding, error) {
+func (s *Store) CreateServiceAccount(ctx context.Context, snap *feed.Snapshot, nodeID, name, role string) (*ServiceAccount, *rbac.Binding, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "create_service_account", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
@@ -88,7 +87,7 @@ func (s *Store) CreateServiceAccount(ctx context.Context, snap *feed.Snapshot, n
 			return nil, nil, op.Expected("invalid", errors.FieldError("role", "Roles are managed by the external authorizer."))
 		}
 	} else {
-		if err := checkRoleTx(ctx, w.tx, snap, n.RootID, role, n.Kind, "role"); err != nil {
+		if err := rbac.CheckRoleTx(ctx, w.tx, snap, n.RootID, role, n.Kind, "role"); err != nil {
 			return nil, nil, op.Expected("invalid", err)
 		}
 	}
@@ -100,16 +99,17 @@ func (s *Store) CreateServiceAccount(ctx context.Context, snap *feed.Snapshot, n
 	`, principalID, name, n.ID, now); err != nil {
 		return nil, nil, op.Fail(err)
 	}
-	memberID, err := s.insertMember(ctx, w, principalID, PrincipalServiceAccount, n.RootID)
+	memberID, err := s.insertMember(ctx, w, principalID, MemberTypeServiceAccount, n.RootID)
 	if err != nil {
 		return nil, nil, op.Fail(err)
 	}
-	var b *Binding
+	var b *rbac.Binding
 	if !snap.ExternalAuthz() {
-		b, err = s.insertBinding(ctx, w, memberID, n.ID, role, nil)
+		b, err = rbac.InsertMemberBindingTx(ctx, w.tx, memberID, n.ID, role, nil, now)
 		if err != nil {
 			return nil, nil, op.Fail(err)
 		}
+		w.invalidate(lifecycle.InvalidateMember(memberID))
 	}
 	if err := w.commit(ctx); err != nil {
 		return nil, nil, op.Fail(err)
@@ -139,7 +139,6 @@ func (s *Store) ListServiceAccounts(ctx context.Context, nodeID string, limit in
 	return out, hasMore, nil
 }
 
-// serviceAccount reads a live service account that belongs to nodeID, and its principal.
 func (s *Store) serviceAccount(ctx context.Context, q dbx.Querier, nodeID, memberID string) (*ServiceAccount, string, error) {
 	if !id.Valid(nodeID) || !id.Valid(memberID) {
 		return nil, "", ErrNotFound
@@ -201,10 +200,10 @@ func (s *Store) RenameServiceAccount(ctx context.Context, nodeID, memberID, name
 	return before.Name, after, nil
 }
 
-// DeleteServiceAccount ends it as purge does: its member is removed with
-// member.removed, and its principal is deleted with its keys. One already
-// deleted, in the node's tree, is left as it is: changed is false. Returns the
-// member's status prior to deletion when changed is true.
+// DeleteServiceAccount ends it as purge and DELETE /members/{id} do: its
+// member is removed with member.removed, and its principal is deleted with its
+// keys. One already deleted, in the node's tree, is left as it is: changed is
+// false. Returns the member's status prior to deletion when changed is true.
 func (s *Store) DeleteServiceAccount(ctx context.Context, nodeID, memberID string) (string, bool, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "delete_service_account", dbx.DefaultTimeout)
 	defer cancel()
@@ -219,11 +218,11 @@ func (s *Store) DeleteServiceAccount(ctx context.Context, nodeID, memberID strin
 	if err != nil {
 		return "", false, op.Reject(err, nodes.ErrNotFound)
 	}
-	_, principalID, err := s.serviceAccount(ctx, w.tx, n.ID, memberID)
+	_, _, err = s.serviceAccount(ctx, w.tx, n.ID, memberID)
 	if err == ErrNotFound {
 		var gone bool
 		if err := w.tx.QueryRow(ctx, `
-			SELECT EXISTS (SELECT 1 FROM members WHERE id = $1 AND root_id = $2 AND principal = 'service_account' AND removed_at IS NOT NULL)
+			SELECT EXISTS (SELECT 1 FROM members WHERE id = $1 AND root_id = $2 AND member_type = 'service_account' AND removed_at IS NOT NULL)
 		`, memberID, n.RootID).Scan(&gone); err != nil {
 			return "", false, op.Fail(err)
 		}
@@ -245,20 +244,6 @@ func (s *Store) DeleteServiceAccount(ctx context.Context, nodeID, memberID strin
 		prior = StatusSuspended
 	}
 	if err := s.removeMember(ctx, w, m); err != nil {
-		return "", false, op.Fail(err)
-	}
-	keyRows, err := w.tx.Query(ctx, `SELECT id FROM api_keys WHERE principal_id = $1 AND revoked_at IS NULL`, principalID)
-	if err != nil {
-		return "", false, op.Fail(err)
-	}
-	keyIDs, err := pgx.CollectRows(keyRows, pgx.RowTo[string])
-	if err != nil {
-		return "", false, op.Fail(err)
-	}
-	for _, kid := range keyIDs {
-		w.invalidate(lifecycle.InvalidateKey(kid))
-	}
-	if _, err := w.tx.Exec(ctx, `DELETE FROM principals WHERE id = $1`, principalID); err != nil {
 		return "", false, op.Fail(err)
 	}
 	if err := w.commit(ctx); err != nil {

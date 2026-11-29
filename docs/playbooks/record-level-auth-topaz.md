@@ -40,7 +40,6 @@ types:
       project_delete: admin | organization->admin
       project_bindings_read: admin | organization->admin
       project_bindings_write: admin | organization->admin
-      guests_write: admin | organization->admin
       audit_read: viewer | editor | admin | organization->admin
 
   document:
@@ -69,7 +68,6 @@ kinds:
     parent: organization
     path: /projects/{project}
     list_permission: project_read
-    bind_creator: false
 
 authorizer:
   url: http://topaz:9393
@@ -110,13 +108,13 @@ docs:
 
 Using `{project.id}:{doc_id}` (or globally unique ULIDs) as `resource.id` guarantees tenant-scoped object IDs inside Topaz.
 
-Identity automatically queries Topaz on node lists (`GET /orgs/{org}/projects` using each kind's `list_permission`) and `/access/v1/*` calls. In external `authorizer` mode, creating a root/member/invite/service account creates the `member` without requiring a `role` (and built-in RBAC writes to `/bindings`, `/groups`, and custom `/roles` return **422**).
+Identity automatically queries Topaz on node lists (`GET /orgs/{org}/projects` using each kind's `list_permission`) and `/access/v1/*` calls. In external `authorizer` mode, creating a root/member/invite/service account creates the `member` without requiring a `role` (passing `role` or `grants` returns **422**), and built-in RBAC endpoints (`/bindings`, `/groups`, `/roles`, `/permissions`) return **404**.
 
 ## 3. What your service does
 
 Your `docs` service still does **no auth checks** on individual document endpoints — the gateway already enforced Topaz before forwarding. Your service only:
 
-1. **Bootstraps root and project relations in Topaz:** in external `authorizer` mode, creating an organization creates the creator's `member` row but writes no role in Plat5. The cleanest synchronous pattern is to **wrap `POST /orgs` and `POST /orgs/{organization}/projects` in your own service** ([wrapping identity routes](../guides/write-a-service.md#wrapping-identity-routes-for-custom-orchestration)): call identity's internal API to create the node, write `(subject: member:<member_id>, relation: admin, object: organization:<org_id>)` (and `(subject: organization:<org_id>, relation: organization, object: project:<project_id>)` for inheritance) to Topaz's directory, and then return **201** — so the creator's very next request succeeds immediately with no async race.
+1. **Bootstraps root and project relations in Topaz:** in external `authorizer` mode, creating an organization creates the creator's `member` row but writes no role in Plat5. The cleanest synchronous pattern is to **wrap `POST /orgs` and `POST /orgs/{organization}/projects` in your own service** ([wrapping identity routes](../guides/write-a-service.md#wrapping-identity-routes-for-custom-orchestration)): call identity's service API (`POST /roots/organization`, `POST /nodes/{org_id}/children/project`), write `(subject: member:<member_id>, relation: admin, object: organization:<org_id>)` (and `(subject: organization:<org_id>, relation: organization, object: project:<project_id>)` for inheritance) to Topaz's directory, forward identity's `X-Plat5-Audit-*` response headers back to the gateway, and return **201** — so the creator's very next request succeeds immediately with no async race.
 2. **Writes record relations to Topaz on create/share/unshare** using `X-Plat5-Member-Id` and the document ID:
    - On `POST /projects/{project_id}/documents`: create the document in your DB and write `(subject: member:<X-Plat5-Member-Id>, relation: owner, object: document:<project_id>:<doc_id>)` to Topaz's directory.
    - On `POST /projects/{project_id}/documents/{doc_id}/shares`: write/delete the `viewer`/`editor` relation in Topaz.

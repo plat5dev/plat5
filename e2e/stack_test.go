@@ -302,7 +302,6 @@ type binding struct {
 	NodeID    string `json:"node_id"`
 	Role      string `json:"role"`
 	Inherited bool   `json:"inherited"`
-	Principal string `json:"principal"`
 }
 
 type membership struct {
@@ -452,11 +451,10 @@ func TestOrgProjectServiceAccountDeleteRestore(t *testing.T) {
 		}
 	}
 	if len(inherited) != 1 || inherited[0].NodeID != org.ID || inherited[0].MemberID != mine.MemberID ||
-		inherited[0].Role != "admin" || inherited[0].Principal != "person" {
+		inherited[0].Role != "admin" {
 		t.Fatalf("inherited bindings: %+v", access)
 	}
-	if len(own) != 1 || own[0].MemberID != sa.ID || own[0].Role != "developer" || own[0].NodeID != env.ID ||
-		own[0].Principal != "service_account" {
+	if len(own) != 1 || own[0].MemberID != sa.ID || own[0].Role != "developer" || own[0].NodeID != env.ID {
 		t.Fatalf("the environment's own bindings: %+v", access)
 	}
 	s.call(owner, "GET", envPath+"/bindings?inherited=false", nil, 200, &access)
@@ -541,7 +539,7 @@ func TestUserRoutesKeysInvites(t *testing.T) {
 	if n := about(events, "node_id", org.ID); len(n) != 1 || n[0]["type"] != "node.created" || n[0]["kind"] != "organization" || !slices.Equal(n[0].fields(), nodeEventFields) {
 		t.Fatalf("node.created: %v", n)
 	}
-	if m := about(events, "member_id", ownerHeld.MemberID); len(m) != 1 || m[0]["type"] != "member.created" || m[0]["root_id"] != org.ID || m[0]["principal"] != "person" || !slices.Equal(m[0].fields(), memberEventFields) {
+	if m := about(events, "member_id", ownerHeld.MemberID); len(m) != 1 || m[0]["type"] != "member.created" || m[0]["root_id"] != org.ID || !slices.Equal(m[0].fields(), memberEventFields) {
 		t.Fatalf("member.created: %v", m)
 	}
 
@@ -629,7 +627,7 @@ func TestUserRoutesKeysInvites(t *testing.T) {
 	deletion := events[i-2 : i+1]
 	removed := map[any]any{}
 	for _, e := range deletion[:2] {
-		if e["type"] != "member.removed" || e["principal"] != "person" || !slices.Equal(e.fields(), memberEventFields) {
+		if e["type"] != "member.removed" || !slices.Equal(e.fields(), memberEventFields) {
 			t.Fatalf("member.removed: %v", deletion)
 		}
 		removed[e["member_id"]] = e["root_id"]

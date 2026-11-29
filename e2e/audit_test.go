@@ -18,11 +18,10 @@ type auditEvent struct {
 	NamedNodeIDs  []string `json:"named_node_ids"`
 	NamedMemberID *string  `json:"named_member_id"`
 	Actor         struct {
-		MemberID  *string `json:"member_id"`
-		UserID    *string `json:"user_id"`
-		Principal string  `json:"principal"`
-		AuthType  string  `json:"auth_type"`
-		KeyID     *string `json:"key_id"`
+		MemberID *string `json:"member_id"`
+		UserID   *string `json:"user_id"`
+		AuthType string  `json:"auth_type"`
+		KeyID    *string `json:"key_id"`
 	} `json:"actor"`
 	Service   string            `json:"service"`
 	Method    string            `json:"method"`
@@ -151,7 +150,7 @@ func TestAuditLogs(t *testing.T) {
 	if created.Root != nil || len(created.Nodes) != 0 || !slices.Equal(created.NamedNodeIDs, []string{org.ID}) ||
 		!is(created.NamedMemberID, ownerMember) || !is(created.Actor.MemberID, ownerMember) || created.Actor.UserID != nil ||
 		!is(created.CreatedID, org.ID) || created.Outcome != "responded" || *created.Status != 201 ||
-		created.Actor.Principal != "person" || created.Actor.AuthType != "jwt" || created.Actor.KeyID != nil {
+		created.Actor.AuthType != "jwt" || created.Actor.KeyID != nil {
 		t.Fatalf("org create in the org's log: %+v", created)
 	}
 	projectCreate := find(t, orgLog, "POST", projects)
@@ -171,7 +170,7 @@ func TestAuditLogs(t *testing.T) {
 	// account and its key.
 	refused := find(t, orgLog, "DELETE", theProj)
 	if refused.Outcome != "rejected" || *refused.Status != 403 || chain(refused) != projectChain ||
-		!is(refused.Actor.MemberID, sa.ID) || refused.Actor.Principal != "service_account" ||
+		!is(refused.Actor.MemberID, sa.ID) ||
 		refused.Actor.AuthType != "apikey" || !is(refused.Actor.KeyID, saKey.ID) {
 		t.Fatalf("permission 403: %+v", refused)
 	}

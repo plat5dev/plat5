@@ -12,12 +12,13 @@ import (
 	"github.com/plat5dev/plat5/identity/lifecycle"
 	"github.com/plat5dev/plat5/identity/metrics"
 	"github.com/plat5dev/plat5/identity/nodes"
+	"github.com/plat5dev/plat5/identity/rbac"
 )
 
 // CreateChild creates a node under parentID. The caller's member, if any,
 // must be active in the parent's tree; in built-in RBAC mode it gets
 // creator_role on the new node when the kind binds its creator.
-func (s *Store) CreateChild(ctx context.Context, snap *feed.Snapshot, parentID string, in nodes.CreateInput, callerID string) (*nodes.Node, *Binding, error) {
+func (s *Store) CreateChild(ctx context.Context, snap *feed.Snapshot, parentID string, in nodes.CreateInput, callerID string) (*nodes.Node, *rbac.Binding, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "create_child_node", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
@@ -34,7 +35,7 @@ func (s *Store) CreateChild(ctx context.Context, snap *feed.Snapshot, parentID s
 	}
 	w.event(lifecycle.NodeEvent(lifecycle.TypeNodeCreated, n.Kind, n.ID, n.RootID))
 
-	var b *Binding
+	var b *rbac.Binding
 	if callerID != "" {
 		m, err := s.lockedMember(ctx, w, callerID)
 		if err == ErrNotFound || (err == nil && (m.removed || m.suspended || m.rootID != n.RootID)) {
@@ -44,9 +45,10 @@ func (s *Store) CreateChild(ctx context.Context, snap *feed.Snapshot, parentID s
 			return nil, nil, op.Fail(err)
 		}
 		if k, _ := snap.Kind(n.Kind); k.BindCreator && !snap.ExternalAuthz() {
-			if b, err = s.insertBinding(ctx, w, m.id, n.ID, snap.CreatorRole, nil); err != nil {
+			if b, err = rbac.InsertMemberBindingTx(ctx, w.tx, m.id, n.ID, snap.CreatorRole, nil, s.now().UTC()); err != nil {
 				return nil, nil, op.Fail(err)
 			}
+			w.invalidate(lifecycle.InvalidateMember(m.id))
 		}
 	}
 	if err := w.commit(ctx); err != nil {
@@ -57,9 +59,10 @@ func (s *Store) CreateChild(ctx context.Context, snap *feed.Snapshot, parentID s
 	return n, b, nil
 }
 
-// CreateRoot creates a root. The user, if any, must be an active person; when
-// the kind binds its creator, they get a member in the new tree (and in
-// built-in RBAC mode, creator_role at its root). It returns that member's id, or "".
+// CreateRoot creates a root. When userID is provided, it must name an active
+// user, who always gets a member in the new root (Layer A tenancy). In
+// built-in RBAC mode, when the kind's bind_creator is on, that member also
+// gets creator_role at the new root (Layer B). Returns that member's id, or "".
 func (s *Store) CreateRoot(ctx context.Context, snap *feed.Snapshot, in nodes.CreateInput, userID string) (*nodes.Node, string, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "create_root_node", dbx.DefaultTimeout)
 	defer cancel()
@@ -88,8 +91,8 @@ func (s *Store) CreateRoot(ctx context.Context, snap *feed.Snapshot, in nodes.Cr
 	w.event(lifecycle.NodeEvent(lifecycle.TypeNodeCreated, n.Kind, n.ID, n.RootID))
 
 	var memberID string
-	if k, _ := snap.Kind(n.Kind); u != nil && k.BindCreator {
-		memberID, err = s.insertMember(ctx, w, u.principalID, PrincipalPerson, n.ID)
+	if u != nil {
+		memberID, err = s.insertMember(ctx, w, u.principalID, MemberTypeUser, n.ID)
 		if err == errPrincipalGone {
 			// The account was deleted meanwhile: the header names no active user.
 			return nil, "", op.Expected("bad caller", ErrBadCaller)
@@ -97,10 +100,11 @@ func (s *Store) CreateRoot(ctx context.Context, snap *feed.Snapshot, in nodes.Cr
 		if err != nil {
 			return nil, "", op.Fail(err)
 		}
-		if !snap.ExternalAuthz() {
-			if _, err := s.insertBinding(ctx, w, memberID, n.ID, snap.CreatorRole, nil); err != nil {
+		if k, _ := snap.Kind(n.Kind); k.BindCreator && !snap.ExternalAuthz() {
+			if _, err := rbac.InsertMemberBindingTx(ctx, w.tx, memberID, n.ID, snap.CreatorRole, nil, s.now().UTC()); err != nil {
 				return nil, "", op.Fail(err)
 			}
+			w.invalidate(lifecycle.InvalidateMember(memberID))
 		}
 		w.invalidate(lifecycle.InvalidateUser(u.ID))
 	}
@@ -118,8 +122,7 @@ func (s *Store) CreateRoot(ctx context.Context, snap *feed.Snapshot, in nodes.Cr
 // external PDP policies decide it.
 type listed struct {
 	*nodes.Node
-	memberID  string
-	principal string
+	memberID string
 }
 
 // ListChildren is the children of kind under parentID, live or, with
@@ -139,37 +142,39 @@ func (s *Store) ListChildren(ctx context.Context, snap *feed.Snapshot, parentID,
 	if k, ok := snap.Kind(kind); !ok || k.Parent != parent.Kind {
 		return nil, false, op.Expected("invalid", nodes.KindNotHere(kind))
 	}
-	var callerPrincipal string
 	if callerID != "" {
+		var callerOK bool
 		if id.Valid(callerID) {
 			err := s.pool.QueryRow(ctx, `
-				SELECT m.principal
-				FROM members m
-				JOIN principals p ON p.id = m.principal_id
-				LEFT JOIN nodes sn ON sn.id = p.node_id
-				WHERE m.id = $1 AND m.root_id = $2
-				  AND m.removed_at IS NULL AND m.suspended_at IS NULL
-				  AND p.status = 'active'
-				  AND (sn.id IS NULL OR sn.status = 'active')
-			`, callerID, parent.RootID).Scan(&callerPrincipal)
-			if err != nil && !dbx.IsNoRows(err) {
+				SELECT EXISTS (
+					SELECT 1
+					FROM members m
+					JOIN principals p ON p.id = m.principal_id
+					LEFT JOIN nodes sn ON sn.id = p.node_id
+					WHERE m.id = $1 AND m.root_id = $2
+					  AND m.removed_at IS NULL AND m.suspended_at IS NULL
+					  AND p.status = 'active'
+					  AND (sn.id IS NULL OR sn.status = 'active')
+				)
+			`, callerID, parent.RootID).Scan(&callerOK)
+			if err != nil {
 				return nil, false, op.Fail(err)
 			}
 		}
-		if callerPrincipal == "" {
+		if !callerOK {
 			return nil, false, op.Expected("bad caller", ErrBadCaller)
 		}
 	}
 	fetch := func(after string, n int) ([]*listed, error) {
 		rows, err := s.pool.Query(ctx, `
-			SELECT `+nodes.Columns("n")+`, $6::text, $7::text
+			SELECT `+nodes.Columns("n")+`, $6::text
 			FROM nodes n
 			WHERE n.parent_id = $1 AND n.kind = $2 AND n.status = $3 AND n.id > $4
 			  AND NOT EXISTS (
 			      SELECT 1 FROM node_ancestors a JOIN nodes an ON an.id = a.ancestor_id
 			      WHERE a.node_id = n.id AND a.depth > 0 AND an.status <> 'active')
 			ORDER BY n.id LIMIT $5
-		`, parent.ID, kind, statusOf(deleted), after, n, callerID, callerPrincipal)
+		`, parent.ID, kind, statusOf(deleted), after, n, callerID)
 		if err != nil {
 			return nil, err
 		}
@@ -184,7 +189,7 @@ func (s *Store) ListChildren(ctx context.Context, snap *feed.Snapshot, parentID,
 }
 
 // ListUserNodes is /users/{user_id}/nodes: nodes of kind (every kind when
-// empty) across every tree the person is in, filtered to what they can see.
+// empty) across every tree the user is in, filtered to what they can see.
 func (s *Store) ListUserNodes(ctx context.Context, snap *feed.Snapshot, userID, kind string, deleted bool, limit int, startingAfter string) ([]*nodes.Node, bool, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "list_user_nodes", 4*dbx.DefaultTimeout)
 	defer cancel()
@@ -200,7 +205,7 @@ func (s *Store) ListUserNodes(ctx context.Context, snap *feed.Snapshot, userID, 
 	}
 	fetch := func(after string, n int) ([]*listed, error) {
 		rows, err := s.pool.Query(ctx, `
-			SELECT `+nodes.Columns("n")+`, m.id, m.principal
+			SELECT `+nodes.Columns("n")+`, m.id
 			FROM nodes n
 			JOIN members m ON m.root_id = n.root_id AND m.principal_id = $1 AND m.removed_at IS NULL AND m.suspended_at IS NULL
 			WHERE ($2 = '' OR n.kind = $2) AND n.status = $3 AND n.id > $4
@@ -229,20 +234,15 @@ func statusOf(deleted bool) string {
 	return nodes.StatusActive
 }
 
-// collectListed scans node rows followed by the member id and principal kind.
 func collectListed(rows pgx.Rows) ([]*listed, error) {
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (*listed, error) {
 		l := &listed{}
-		n, err := nodes.ScanNode(r, &l.memberID, &l.principal)
+		n, err := nodes.ScanNode(r, &l.memberID)
 		l.Node = n
 		return l, err
 	})
 }
 
-// filterPage walks candidates in id order until it has a page, of visible
-// ones when filter is set. A page can't stop short with nothing in it, or the
-// caller would have no cursor, so it reads on until limit+1 are found or none
-// are left.
 func (s *Store) filterPage(ctx context.Context, snap *feed.Snapshot, filter bool, limit int, after string, fetch func(after string, n int) ([]*listed, error)) ([]*nodes.Node, bool, error) {
 	batch := max(limit+1, 100)
 	if filter && snap.ExternalAuthz() {
@@ -277,8 +277,6 @@ func (s *Store) filterPage(ctx context.Context, snap *feed.Snapshot, filter bool
 	}
 }
 
-// visible decides each candidate against its kind's list_permission, using
-// either the deployment-wide external AuthZEN PDP or Plat5's built-in bindings.
 func (s *Store) visible(ctx context.Context, snap *feed.Snapshot, cands []*listed) (map[string]bool, error) {
 	out := make(map[string]bool, len(cands))
 	if len(cands) == 0 {
@@ -313,7 +311,7 @@ func (s *Store) visible(ctx context.Context, snap *feed.Snapshot, cands []*liste
 				chain = append(chain, access.ChainNode{Kind: a.Kind, ID: a.ID})
 			}
 			chain = append(chain, access.ChainNode{Kind: c.Kind, ID: c.ID})
-			reqs[i] = access.BuildNodeAuthzenRequest(c.memberID, c.principal, c.RootID, actions[i], c.Kind, c.ID, chain)
+			reqs[i] = access.BuildNodeAuthzenRequest(c.memberID, c.RootID, actions[i], c.Kind, c.ID, chain)
 		}
 		decisions, err := access.EvaluateAuthorizerBatch(ctx, snap, s.pdp, reqs)
 		if err != nil {

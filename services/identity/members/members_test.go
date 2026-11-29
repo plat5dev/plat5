@@ -20,10 +20,16 @@ func TestAddMember(t *testing.T) {
 	r := e.call("POST", "/nodes/"+org.ID+"/members", "", `{"idp": {"issuer": "https://idp.test", "subject": "new"}, "role": "member"}`)
 	e.expect(r, 201, "add")
 	memberID := r.str("id")
-	if r.str("principal") != "person" || r.str("status") != "active" || r.body["guest"] != false || r.body["name"] != nil || !id.Valid(memberID) {
+	if r.str("type") != MemberTypeUser || r.str("status") != "active" || r.body["name"] != nil || !id.Valid(memberID) {
 		t.Fatalf("member %v", r.body)
 	}
-	if got := e.eventsAfter(before); !slices.Equal(got, []string{"member.created " + memberID + " " + org.ID + " person"}) {
+	if _, hasGuest := r.body["guest"]; hasGuest {
+		t.Fatalf("member must not have guest: %v", r.body)
+	}
+	if _, hasPrincipal := r.body["principal"]; hasPrincipal {
+		t.Fatalf("member must not have principal: %v", r.body)
+	}
+	if got := e.eventsAfter(before); !slices.Equal(got, []string{"member.created " + memberID + " " + org.ID}) {
 		t.Fatalf("events %v", got)
 	}
 	if n := e.count(`SELECT count(*) FROM bindings WHERE member_id = $1 AND node_id = $2 AND role = 'member'`, memberID, org.ID); n != 1 {
@@ -46,7 +52,7 @@ func TestAddMember(t *testing.T) {
 	}
 
 	r = e.call("POST", "/nodes/"+org.ID+"/members", "", `{"idp": {"issuer": "https://idp.test", "subject": "new"}, "role": "member"}`)
-	if r.status != 409 || r.message() != "This person is already a member." {
+	if r.status != 409 || r.message() != "This user is already a member." {
 		t.Fatalf("already a member: %d %v", r.status, r.body)
 	}
 
@@ -88,29 +94,32 @@ func TestAddMember(t *testing.T) {
 	e.expect(e.call("GET", "/nodes/"+f.ID+"/members", "", ""), 404, "list below a root")
 }
 
-func TestMembersAndGuests(t *testing.T) {
+func TestMembersAndTypes(t *testing.T) {
 	e := setup(t)
 	org, admin := e.org(e.person("dana"), "Gruow")
 	f := e.child(org, "folder", "One")
 	p := e.child(f, "project", "One")
 	plain := e.join(org, "plain", "member")
-
-	// A guest: a person whose only binding is below the root.
-	guest := e.join(org, "guest", "member")
-	e.bind(p, guest, "viewer")
-	e.expect(e.call("DELETE", "/nodes/"+org.ID+"/bindings/"+e.bindingOf(guest, org.ID), "", ""), 204, "drop root binding")
-	// A service account that belongs below the root is never a guest.
 	sa, _ := e.serviceAccount(p, "viewer")
 
 	r := e.call("GET", "/nodes/"+org.ID+"/members", "", "")
 	e.expect(r, 200, "list")
-	guests := map[string]bool{}
+	types := map[string]string{}
 	for _, m := range r.list("members") {
-		guests[m["id"].(string)] = m["guest"].(bool)
+		types[m["id"].(string)] = m["type"].(string)
 	}
-	if len(guests) != 4 || guests[admin] || guests[plain] || !guests[guest] || guests[sa] {
-		t.Fatalf("members %v", guests)
+	if len(types) != 3 || types[admin] != MemberTypeUser || types[plain] != MemberTypeUser || types[sa] != MemberTypeServiceAccount {
+		t.Fatalf("members %v", types)
 	}
+
+	// Filter by ?type=user and ?type=service_account; invalid value is 422.
+	if got := ids(e.call("GET", "/nodes/"+org.ID+"/members?type=user", "", "").list("members")); !slices.Equal(got, sorted(admin, plain)) {
+		t.Fatalf("type=user: %v", got)
+	}
+	if got := ids(e.call("GET", "/nodes/"+org.ID+"/members?type=service_account", "", "").list("members")); !slices.Equal(got, []string{sa}) {
+		t.Fatalf("type=service_account: %v", got)
+	}
+	e.expect(e.call("GET", "/nodes/"+org.ID+"/members?type=bot", "", ""), 422, "invalid type filter")
 
 	// Removing is final: bindings go, member.removed, a lookup says removed.
 	before := e.lastEvent()
@@ -118,7 +127,7 @@ func TestMembersAndGuests(t *testing.T) {
 	if !e.removed(plain) || e.count(`SELECT count(*) FROM bindings WHERE member_id = $1`, plain) != 0 {
 		t.Fatal("removed member keeps bindings")
 	}
-	if got := e.eventsAfter(before); !slices.Equal(got, []string{"member.removed " + plain + " " + org.ID + " person"}) {
+	if got := e.eventsAfter(before); !slices.Equal(got, []string{"member.removed " + plain + " " + org.ID}) {
 		t.Fatalf("events %v", got)
 	}
 	e.expect(e.call("DELETE", "/nodes/"+org.ID+"/members/"+plain, "", ""), 204, "remove again")
@@ -127,7 +136,7 @@ func TestMembersAndGuests(t *testing.T) {
 	}
 	r = e.call("GET", "/nodes/"+org.ID+"/members/"+plain, "", "")
 	e.expect(r, 200, "lookup removed")
-	if r.str("status") != "removed" || r.body["guest"] != false {
+	if r.str("status") != "removed" || r.str("type") != MemberTypeUser {
 		t.Fatalf("removed member %v", r.body)
 	}
 	// Re-adding makes a new member id.
@@ -139,28 +148,15 @@ func TestMembersAndGuests(t *testing.T) {
 	_, otherAdmin := e.org(e.person("erin"), "Acme")
 	e.expect(e.call("GET", "/nodes/"+org.ID+"/members/"+otherAdmin, "", ""), 404, "member of another tree")
 
-	// A service account's member goes only with the service account.
-	r = e.call("DELETE", "/nodes/"+org.ID+"/members/"+sa, "", "")
-	if r.status != 422 || r.message() != "Delete the service account to remove it." {
-		t.Fatalf("remove service account member: %d %s", r.status, r.message())
-	}
-
-	// DELETE on a membership is the members DELETE: a public membership route
-	// reads and leaves through one upstream. A root only.
-	leaver := e.join(org, "leaver", "member")
-	e.expect(e.call("GET", "/nodes/"+org.ID+"/memberships/"+leaver, "", ""), 200, "membership")
+	// Service accounts are members: DELETE /members/{sa} deletes the SA cleanly.
 	before = e.lastEvent()
-	e.expect(e.call("DELETE", "/nodes/"+org.ID+"/memberships/"+leaver, "", ""), 204, "leave")
-	if !e.removed(leaver) {
-		t.Fatal("left member isn't removed")
+	e.expect(e.call("DELETE", "/nodes/"+org.ID+"/members/"+sa, "", ""), 204, "remove service account member")
+	if !e.removed(sa) || e.count(`SELECT count(*) FROM principals WHERE kind = 'service_account' AND node_id = $1`, p.ID) != 0 {
+		t.Fatal("removing SA via DELETE /members should delete principal and remove member")
 	}
-	if got := e.eventsAfter(before); !slices.Equal(got, []string{"member.removed " + leaver + " " + org.ID + " person"}) {
+	if got := e.eventsAfter(before); !slices.Equal(got, []string{"member.removed " + sa + " " + org.ID}) {
 		t.Fatalf("events %v", got)
 	}
-	e.expect(e.call("DELETE", "/nodes/"+org.ID+"/memberships/"+leaver, "", ""), 204, "leave again")
-	e.expect(e.call("DELETE", "/nodes/"+p.ID+"/memberships/"+guest, "", ""), 404, "below a root")
-	r = e.call("DELETE", "/nodes/"+org.ID+"/memberships/"+sa, "", "")
-	e.expect(r, 422, "a service account's membership")
 }
 
 func TestBindings(t *testing.T) {
@@ -171,19 +167,21 @@ func TestBindings(t *testing.T) {
 	m := e.join(org, "dev", "member")
 	_, outsider := e.org(e.person("erin"), "Acme")
 
-	// Direct bindings are for members of the tree only: guests come through invites.
+	// Direct bindings are for active, unsuspended members of the tree only.
 	for _, who := range []string{outsider, id.New(), "nope"} {
 		r := e.call("POST", "/nodes/"+p.ID+"/bindings", "", `{"member_id": "`+who+`", "role": "viewer"}`)
-		if r.status != 422 || r.message() != "Add this person to the organization first, or invite them." {
+		if r.status != 422 || r.message() != "Add this user to the organization first, or invite them." {
 			t.Fatalf("bind %s: %d %s", who, r.status, r.message())
 		}
 	}
 	r := e.call("POST", "/nodes/"+p.ID+"/bindings", "", `{"member_id": "`+m+`", "role": "viewer"}`)
 	e.expect(r, 201, "bind")
 	bindingID := r.str("id")
-	if r.str("member_id") != m || r.str("node_id") != p.ID || r.body["inherited"] != false || r.body["guest"] != false ||
-		r.str("principal") != "person" || r.str("role") != "viewer" {
+	if r.str("member_id") != m || r.str("node_id") != p.ID || r.body["inherited"] != false || r.str("role") != "viewer" {
 		t.Fatalf("binding %v", r.body)
+	}
+	if _, hasPrincipal := r.body["principal"]; hasPrincipal {
+		t.Fatalf("binding must not include principal: %v", r.body)
 	}
 	if v, ok := r.body["expires_at"]; !ok || v != nil {
 		t.Fatalf("expected expires_at: null, got %v", r.body)
@@ -231,21 +229,21 @@ func TestBindings(t *testing.T) {
 	}
 	e.expect(e.call("GET", "/nodes/"+p.ID+"/bindings?inherited=maybe", "", ""), 422, "bad inherited")
 
-	// A person's member left with no bindings is removed.
+	// Deleting a user's last binding keeps the member active (0 bindings = 0 permissions).
 	orgBinding := e.bindingOf(m, org.ID)
 	before := e.lastEvent()
 	e.expect(e.call("DELETE", "/nodes/"+p.ID+"/bindings/"+bindingID, "", ""), 204, "delete project binding")
-	if e.removed(m) {
-		t.Fatal("still bound at the org")
-	}
 	r = e.call("DELETE", "/nodes/"+org.ID+"/bindings/"+orgBinding, "", "")
 	e.expect(r, 204, "delete last binding")
-	if !e.removed(m) || !strings.Contains(r.headers[auditx.Header], `"role":{"from":"member","to":null}`) {
-		t.Fatalf("a person left with no bindings should be removed; details %s", r.headers[auditx.Header])
+	if e.removed(m) || !strings.Contains(r.headers[auditx.Header], `"role":{"from":"member","to":null}`) {
+		t.Fatalf("deleting last binding must keep member active; removed=%v details=%s", e.removed(m), r.headers[auditx.Header])
 	}
-	if got := e.eventsAfter(before); !slices.Equal(got, []string{"member.removed " + m + " " + org.ID + " person"}) {
-		t.Fatalf("events %v", got)
+	if got := e.eventsAfter(before); len(got) != 0 {
+		t.Fatalf("expected no member.removed events, got %v", got)
 	}
+	// Suspended members cannot receive new bindings.
+	e.expect(e.call("PATCH", "/nodes/"+org.ID+"/members/"+m+"/status", "", `{"status":"suspended"}`), 200, "suspend m")
+	e.expect(e.call("POST", "/nodes/"+p.ID+"/bindings", "", `{"member_id": "`+m+`", "role": "viewer"}`), 422, "suspended member binding rejected")
 	r = e.call("DELETE", "/nodes/"+org.ID+"/bindings/"+orgBinding, "", "")
 	if r.status != 204 || r.headers[auditx.Header] != "" {
 		t.Fatalf("delete again: %d %s", r.status, r.headers[auditx.Header])
@@ -316,7 +314,7 @@ func TestServiceAccountsAndKeys(t *testing.T) {
 	if r.str("name") != "CI" || r.str("node_id") != p.ID {
 		t.Fatalf("service account %v", r.body)
 	}
-	if got := e.eventsAfter(before); !slices.Equal(got, []string{"member.created " + sa + " " + org.ID + " service_account"}) {
+	if got := e.eventsAfter(before); !slices.Equal(got, []string{"member.created " + sa + " " + org.ID}) {
 		t.Fatalf("events %v", got)
 	}
 	if e.bindingOf(sa, p.ID) == "" {
@@ -380,7 +378,7 @@ func TestServiceAccountsAndKeys(t *testing.T) {
 	e.call("POST", "/nodes/"+p.ID+"/service-accounts/"+sa+"/keys", "", `{"name": "live"}`)
 	before = e.lastEvent()
 	e.expect(e.call("DELETE", "/nodes/"+p.ID+"/service-accounts/"+sa, "", ""), 204, "delete")
-	if got := e.eventsAfter(before); !slices.Equal(got, []string{"member.removed " + sa + " " + org.ID + " service_account"}) {
+	if got := e.eventsAfter(before); !slices.Equal(got, []string{"member.removed " + sa + " " + org.ID}) {
 		t.Fatalf("events %v", got)
 	}
 	if e.count(`SELECT count(*) FROM principals WHERE kind = 'service_account' AND node_id = $1`, p.ID) != 0 ||
@@ -388,7 +386,7 @@ func TestServiceAccountsAndKeys(t *testing.T) {
 		t.Fatal("principal or keys left behind")
 	}
 	r = e.call("GET", "/nodes/"+org.ID+"/members/"+sa, "", "")
-	if r.str("status") != "removed" || r.body["name"] != nil || r.str("principal") != "service_account" {
+	if r.str("status") != "removed" || r.body["name"] != nil || r.str("type") != MemberTypeServiceAccount {
 		t.Fatalf("lookup %v", r.body)
 	}
 	e.expect(e.call("GET", "/nodes/"+p.ID+"/service-accounts/"+sa, "", ""), 404, "deleted")
@@ -460,8 +458,8 @@ func TestUsers(t *testing.T) {
 	e.expect(e.call("DELETE", "/users/"+dana, "", ""), 204, "delete account")
 	got := e.eventsAfter(before)
 	want := sorted(
-		"member.removed "+danaGruow+" "+gruow.ID+" person",
-		"member.removed "+danaAcme+" "+acme.ID+" person",
+		"member.removed "+danaGruow+" "+gruow.ID,
+		"member.removed "+danaAcme+" "+acme.ID,
 	)
 	if !slices.Equal(sorted(got...), want) {
 		t.Fatalf("events %v, want %v", got, want)
@@ -515,7 +513,7 @@ func TestDeleteAccountRace(t *testing.T) {
 		}
 		want := []string{}
 		if userID == member {
-			want = []string{"member.removed " + m + " " + org.ID + " person"}
+			want = []string{"member.removed " + m + " " + org.ID}
 		}
 		if got := e.eventsAfter(before); !slices.Equal(got, want) {
 			t.Fatalf("tree events %v, want %v", got, want)

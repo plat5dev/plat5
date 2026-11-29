@@ -386,7 +386,6 @@ fn audit_intent(
         actor: audit::Actor {
             member_id: caller.member_id().map(str::to_string),
             user_id: caller.user_id().map(str::to_string),
-            principal: caller.principal.as_str().to_string(),
             auth_type: caller.auth_type.as_str(),
             key_id: caller.key_id.clone(),
         },

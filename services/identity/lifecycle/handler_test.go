@@ -126,7 +126,7 @@ func sample() *fakeStore {
 	at := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
 	return &fakeStore{events: []*Event{
 		{ID: 1, Type: TypeNodeDeleted, Kind: strp("project"), NodeID: strp("01jbx0000000000000000000n1"), RootID: strp("01jbx0000000000000000000n0"), OccurredAt: at},
-		{ID: 2, Type: TypeMemberRemoved, RootID: strp("01jbx0000000000000000000n2"), MemberID: strp("01jbx0000000000000000000m1"), Principal: strp("service_account"), OccurredAt: at},
+		{ID: 2, Type: TypeMemberRemoved, RootID: strp("01jbx0000000000000000000n2"), MemberID: strp("01jbx0000000000000000000m1"), OccurredAt: at},
 		{ID: 4, Type: TypeUserDeleted, UserID: strp("01jbx0000000000000000000u1"), OccurredAt: at.Add(time.Hour)},
 	}}
 }
@@ -144,7 +144,7 @@ func TestEventsShape(t *testing.T) {
 	events := body["events"].([]any)
 	for i, want := range []map[string]any{
 		{"id": "1", "type": "node.deleted", "kind": "project", "node_id": "01jbx0000000000000000000n1", "root_id": "01jbx0000000000000000000n0", "occurred_at": "2026-10-13T12:00:00Z"},
-		{"id": "2", "type": "member.removed", "member_id": "01jbx0000000000000000000m1", "root_id": "01jbx0000000000000000000n2", "principal": "service_account", "occurred_at": "2026-10-13T12:00:00Z"},
+		{"id": "2", "type": "member.removed", "member_id": "01jbx0000000000000000000m1", "root_id": "01jbx0000000000000000000n2", "occurred_at": "2026-10-13T12:00:00Z"},
 		{"id": "4", "type": "user.deleted", "user_id": "01jbx0000000000000000000u1", "occurred_at": "2026-10-13T13:00:00Z"},
 	} {
 		if got := events[i].(map[string]any); !maps.Equal(got, want) {

@@ -61,7 +61,7 @@ func TestRecordAndList(t *testing.T) {
 	record(t, pool,
 		NodeEvent(TypeNodeCreated, "organization", n1, n1),
 		NodeEvent(TypeNodePurged, "project", n2, n1),
-		MemberEvent(TypeMemberRemoved, m1, n1, "person"),
+		MemberEvent(TypeMemberRemoved, m1, n1),
 		UserCreated(u1),
 		UserDeleted(u2),
 	)
@@ -78,7 +78,7 @@ func TestRecordAndList(t *testing.T) {
 	if err != nil || !slices.Equal(ids(rest), []int64{3, 4, 5}) || more {
 		t.Fatalf("page 2: %v %v %v", ids(rest), more, err)
 	}
-	if m := rest[0]; m.Type != TypeMemberRemoved || m.Kind != nil || m.NodeID != nil || *m.MemberID != m1 || *m.Principal != "person" || *m.RootID != n1 || m.UserID != nil {
+	if m := rest[0]; m.Type != TypeMemberRemoved || m.Kind != nil || m.NodeID != nil || *m.MemberID != m1 || *m.RootID != n1 || m.UserID != nil {
 		t.Fatalf("member event: %+v", m)
 	}
 	if u := rest[2]; u.Type != TypeUserDeleted || *u.UserID != u2 || u.RootID != nil || u.MemberID != nil || u.NodeID != nil {
@@ -117,26 +117,22 @@ func TestEventChecks(t *testing.T) {
 	ctx := context.Background()
 	s := func(v string) *string { return &v }
 	bad := map[string]Event{
-		"unknown type":             {Type: "node.moved", Kind: s("project"), NodeID: s(n1), RootID: s(n1)},
-		"node without kind":        {Type: TypeNodeCreated, NodeID: s(n1), RootID: s(n1)},
-		"node without node_id":     {Type: TypeNodeCreated, Kind: s("project"), RootID: s(n1)},
-		"node without root_id":     {Type: TypeNodeCreated, Kind: s("project"), NodeID: s(n1)},
-		"node with a member":       {Type: TypeNodeCreated, Kind: s("project"), NodeID: s(n1), RootID: s(n1), MemberID: s(m1)},
-		"node with a principal":    {Type: TypeNodeCreated, Kind: s("project"), NodeID: s(n1), RootID: s(n1), Principal: s("person")},
-		"node with a user id":      {Type: TypeNodeCreated, Kind: s("project"), NodeID: s(n1), RootID: s(n1), UserID: s(u1)},
-		"member without member":    {Type: TypeMemberCreated, RootID: s(n1), Principal: s("person")},
-		"member without principal": {Type: TypeMemberCreated, MemberID: s(m1), RootID: s(n1)},
-		"member without root_id":   {Type: TypeMemberCreated, MemberID: s(m1), Principal: s("person")},
-		"member with a kind":       {Type: TypeMemberCreated, MemberID: s(m1), RootID: s(n1), Principal: s("person"), Kind: s("project")},
-		"member with a node_id":    {Type: TypeMemberCreated, MemberID: s(m1), RootID: s(n1), Principal: s("person"), NodeID: s(n1)},
-		"member with a user id":    {Type: TypeMemberRemoved, MemberID: s(m1), RootID: s(n1), Principal: s("person"), UserID: s(u1)},
-		"bad principal":            {Type: TypeMemberCreated, MemberID: s(m1), RootID: s(n1), Principal: s("robot")},
-		"user without user id":     {Type: TypeUserCreated},
-		"user with a root":         {Type: TypeUserDeleted, UserID: s(u1), RootID: s(n1)},
-		"user with a member":       {Type: TypeUserDeleted, UserID: s(u1), MemberID: s(m1)},
-		"user with a node":         {Type: TypeUserDeleted, UserID: s(u1), NodeID: s(n1)},
-		"user with a kind":         {Type: TypeUserDeleted, UserID: s(u1), Kind: s("project")},
-		"user with a principal":    {Type: TypeUserDeleted, UserID: s(u1), Principal: s("person")},
+		"unknown type":          {Type: "node.moved", Kind: s("project"), NodeID: s(n1), RootID: s(n1)},
+		"node without kind":     {Type: TypeNodeCreated, NodeID: s(n1), RootID: s(n1)},
+		"node without node_id":  {Type: TypeNodeCreated, Kind: s("project"), RootID: s(n1)},
+		"node without root_id":  {Type: TypeNodeCreated, Kind: s("project"), NodeID: s(n1)},
+		"node with a member":    {Type: TypeNodeCreated, Kind: s("project"), NodeID: s(n1), RootID: s(n1), MemberID: s(m1)},
+		"node with a user id":   {Type: TypeNodeCreated, Kind: s("project"), NodeID: s(n1), RootID: s(n1), UserID: s(u1)},
+		"member without member": {Type: TypeMemberCreated, RootID: s(n1)},
+		"member without root":   {Type: TypeMemberCreated, MemberID: s(m1)},
+		"member with a kind":    {Type: TypeMemberCreated, MemberID: s(m1), RootID: s(n1), Kind: s("project")},
+		"member with a node_id": {Type: TypeMemberCreated, MemberID: s(m1), RootID: s(n1), NodeID: s(n1)},
+		"member with a user id": {Type: TypeMemberRemoved, MemberID: s(m1), RootID: s(n1), UserID: s(u1)},
+		"user without user id":  {Type: TypeUserCreated},
+		"user with a root":      {Type: TypeUserDeleted, UserID: s(u1), RootID: s(n1)},
+		"user with a member":    {Type: TypeUserDeleted, UserID: s(u1), MemberID: s(m1)},
+		"user with a node":      {Type: TypeUserDeleted, UserID: s(u1), NodeID: s(n1)},
+		"user with a kind":      {Type: TypeUserDeleted, UserID: s(u1), Kind: s("project")},
 	}
 	for name, e := range bad {
 		tx, err := pool.Begin(ctx)
@@ -152,7 +148,7 @@ func TestEventChecks(t *testing.T) {
 	// The constructors' events all pass.
 	record(t, pool,
 		NodeEvent(TypeNodeDeleted, "project", n2, n1),
-		MemberEvent(TypeMemberCreated, m1, n1, "service_account"),
+		MemberEvent(TypeMemberCreated, m1, n1),
 		UserCreated(u1),
 	)
 }
@@ -175,7 +171,7 @@ func TestConcurrentWritersLeaveNoGap(t *testing.T) {
 		defer tx.Rollback(ctx)
 		// An account deletion's shape: member events, then the user event.
 		for range 1 + rand.IntN(3) {
-			if err := Record(ctx, tx, MemberEvent(TypeMemberRemoved, m1, n1, "person")); err != nil {
+			if err := Record(ctx, tx, MemberEvent(TypeMemberRemoved, m1, n1)); err != nil {
 				return err
 			}
 		}

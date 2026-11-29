@@ -16,7 +16,7 @@ import (
 // table (docs/concepts/access.md#how-a-request-is-decided).
 
 // admitFields is every field of every answer.
-var admitFields = []string{"valid", "principal", "key_id", "allowed_cidrs", "nodes", "member_id", "user_id", "permissions", "invalidation_seq", "config_revision"}
+var admitFields = []string{"valid", "key_id", "allowed_cidrs", "root_allowed_cidrs", "nodes", "member_id", "user_id", "permissions", "invalidation_seq", "config_revision"}
 
 // gatewayStatus is what the gateway answers for an admit response on a route
 // requiring need (nil on a user route, "any_member" for any member).
@@ -34,7 +34,7 @@ func gatewayStatus(r response, need any) int {
 		return 401
 	}
 	if need == nil {
-		if r.body["principal"] == "service_account" || r.body["user_id"] == nil {
+		if r.body["user_id"] == nil {
 			return 403
 		}
 		return 200
@@ -113,9 +113,9 @@ func TestAdmit(t *testing.T) {
 	// on old.
 	bobM := e.join(gruow, "bob", "developer")
 	e.bind(old, bobM, "viewer")
-	// carol: a guest, viewer on web only, through an invite below the root.
+	// carol: viewer on web only, through a root invite with a child grant and no root role.
 	carol := e.person("carol")
-	if _, err := e.members.Redeem(e.ctx, carol, e.invite(web, "viewer").Token); err != nil {
+	if _, err := e.members.Redeem(e.ctx, e.snap(), carol, e.invite(gruow, "", members.Grant{NodeID: web.ID, Role: "viewer"}).Token); err != nil {
 		t.Fatal(err)
 	}
 	// dave: a person in no tree. frank: suspended, with a personal key.
@@ -171,7 +171,6 @@ func TestAdmit(t *testing.T) {
 		anyMember   bool
 		user        string
 		keyID       string
-		principal   string // checked when set
 	}
 	cases := []struct {
 		name string
@@ -194,10 +193,10 @@ func TestAdmit(t *testing.T) {
 		{"user route: revoked key", keyBody(revoked.Secret), nil, want{status: 401}},
 		{"user route: suspended person's key", keyBody(frankKey), nil, want{status: 401}},
 		{"user route: service account that belongs to a deleted node", keyBody(oldSAKey), nil, want{status: 401}},
-		{"user route: service account", keyBody(saKey), nil, want{status: 403, principal: "service_account", keyID: saKeyID}},
-		{"user route: scoped JWT", admitBody(`"idp": {"issuer": "https://idp.test", "subject": "alice", "scopes": ["project:read"]}`, false), nil, want{status: 403, principal: "person"}},
-		{"user route: empty-scoped JWT", admitBody(`"idp": {"issuer": "https://idp.test", "subject": "alice", "scopes": []}`, false), nil, want{status: 403, principal: "person"}},
-		{"user route: person", idpBody("alice"), nil, want{status: 200, principal: "person", user: alice}},
+		{"user route: service account", keyBody(saKey), nil, want{status: 403, keyID: saKeyID}},
+		{"user route: scoped JWT", admitBody(`"idp": {"issuer": "https://idp.test", "subject": "alice", "scopes": ["project:read"]}`, false), nil, want{status: 403}},
+		{"user route: empty-scoped JWT", admitBody(`"idp": {"issuer": "https://idp.test", "subject": "alice", "scopes": []}`, false), nil, want{status: 403}},
+		{"user route: user", idpBody("alice"), nil, want{status: 200, user: alice}},
 
 		// member_id: null, nodes empty → 403
 		{"missing slug", keyBody(aliceKey, project("gruow", "apps", "nope")...), read, want{status: 403}},
@@ -218,7 +217,7 @@ func TestAdmit(t *testing.T) {
 		// no permission in common → 403
 		{"permissions miss the route", idpBody("bob", webChain...), []string{"project:delete"},
 			want{status: 403, nodes: []string{gruow.ID, apps.ID, web.ID}, member: bobM, permissions: []string{"organization:read", "project:read", "project:write"}}},
-		{"guest at the root", idpBody("carol", org("gruow")...), []string{"organization:read"}, want{status: 403, nodes: []string{gruow.ID}, anyMember: true, permissions: []string{}}},
+		{"member without root binding at the root", idpBody("carol", org("gruow")...), []string{"organization:read"}, want{status: 403, nodes: []string{gruow.ID}, anyMember: true, permissions: []string{}}},
 		{"service account's binding doesn't reach up", keyBody(saKey, org("gruow")...), read, want{status: 403, member: saM, nodes: []string{gruow.ID}, permissions: []string{}}},
 
 		// forwarded
@@ -229,13 +228,13 @@ func TestAdmit(t *testing.T) {
 		{"* matches any permission", keyBody(aliceKey, webChain...), write,
 			want{status: 200, nodes: []string{gruow.ID, apps.ID, web.ID}, member: aliceM, permissions: []string{"*"}, keyID: aliceKeyID}},
 		{"any_member admits a member with no permissions", keyBody(saKey, org("gruow")...), "any_member", want{status: 200, member: saM, nodes: []string{gruow.ID}, permissions: []string{}}},
-		{"any_member admits a guest", idpBody("carol", org("gruow")...), "any_member", want{status: 200, anyMember: true, nodes: []string{gruow.ID}, permissions: []string{}}},
-		{"guest below the root", idpBody("carol", webChain...), read, want{status: 200, anyMember: true, nodes: []string{gruow.ID, apps.ID, web.ID}, permissions: []string{"project:read"}}},
+		{"any_member admits a member with only child binding", idpBody("carol", org("gruow")...), "any_member", want{status: 200, anyMember: true, nodes: []string{gruow.ID}, permissions: []string{}}},
+		{"member with child binding below the root", idpBody("carol", webChain...), read, want{status: 200, anyMember: true, nodes: []string{gruow.ID, apps.ID, web.ID}, permissions: []string{"project:read"}}},
 		{"service account in its tree", keyBody(saKey, webChain...), write,
 			want{status: 200, member: saM, nodes: []string{gruow.ID, apps.ID, web.ID}, permissions: []string{"organization:read", "project:read", "project:write"}}},
 		{"deleted node, allow_deleted: its own bindings count", admitBody(`"idp": {"issuer": "https://idp.test", "subject": "bob"}`, true, project("gruow", "apps", "old")...), []string{"project:read"},
 			want{status: 200, nodes: []string{gruow.ID, apps.ID, old.ID}, member: bobM, permissions: []string{"organization:read", "project:read", "project:write"}}},
-		{"user route with a personal key", keyBody(aliceKey), nil, want{status: 200, principal: "person", user: alice, keyID: aliceKeyID}},
+		{"user route with a personal key", keyBody(aliceKey), nil, want{status: 200, user: alice, keyID: aliceKeyID}},
 		{"user route for a person in no tree", idpBody("dave"), nil, want{status: 200, user: dave}},
 
 		// non-2xx → 503
@@ -258,7 +257,7 @@ func TestAdmit(t *testing.T) {
 			}
 			if r.body["valid"] != true {
 				// Every field is still there, empty (gatewayStatus checked presence).
-				if r.body["principal"] != nil || r.body["key_id"] != nil || r.body["member_id"] != nil || r.body["user_id"] != nil ||
+				if r.body["key_id"] != nil || r.body["member_id"] != nil || r.body["user_id"] != nil ||
 					len(permissionsOf(r)) != 0 || len(nodeIDsOf(r)) != 0 {
 					t.Fatalf("invalid answer not empty: %v", r.body)
 				}
@@ -276,9 +275,6 @@ func TestAdmit(t *testing.T) {
 			}
 			if user, _ := r.body["user_id"].(string); user != c.want.user {
 				t.Fatalf("user_id %q, want %q", user, c.want.user)
-			}
-			if c.want.principal != "" && r.body["principal"] != c.want.principal {
-				t.Fatalf("principal %v, want %s", r.body["principal"], c.want.principal)
 			}
 			if c.want.keyID != "" && r.body["key_id"] != c.want.keyID {
 				t.Fatalf("key_id %v, want %s", r.body["key_id"], c.want.keyID)

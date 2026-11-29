@@ -233,7 +233,7 @@
           "path": "/orgs/{organization}/membership",
           "method": "DELETE",
           "scope": "organization",
-          "upstream": "/nodes/{organization.id}/memberships/{member.id}",
+          "upstream": "/nodes/{organization.id}/members/{member.id}",
           "permissions": "any_member",
           "rate_limit": [
             "standard"
@@ -490,48 +490,6 @@
           "allow_deleted": false
         },
         {
-          "path": "/orgs/{organization}/projects/{project}/envs/{environment}/invites",
-          "method": "GET",
-          "scope": "environment",
-          "upstream": "/nodes/{environment.id}/invites",
-          "permissions": [
-            "guests:write"
-          ],
-          "rate_limit": [
-            "standard"
-          ],
-          "audit": false,
-          "allow_deleted": false
-        },
-        {
-          "path": "/orgs/{organization}/projects/{project}/envs/{environment}/invites",
-          "method": "POST",
-          "scope": "environment",
-          "upstream": "/nodes/{environment.id}/invites",
-          "permissions": [
-            "guests:write"
-          ],
-          "rate_limit": [
-            "standard"
-          ],
-          "audit": true,
-          "allow_deleted": false
-        },
-        {
-          "path": "/orgs/{organization}/projects/{project}/envs/{environment}/invites/{invite_id}",
-          "method": "DELETE",
-          "scope": "environment",
-          "upstream": "/nodes/{environment.id}/invites/{invite_id}",
-          "permissions": [
-            "guests:write"
-          ],
-          "rate_limit": [
-            "standard"
-          ],
-          "audit": true,
-          "allow_deleted": false
-        },
-        {
           "path": "/orgs/{organization}/projects/{project}/envs/{environment}/membership",
           "method": "GET",
           "scope": "environment",
@@ -674,48 +632,6 @@
           "upstream": "/nodes/{environment.id}/service-accounts/{service_account_id}/keys/{key_id}",
           "permissions": [
             "environment:bindings:write"
-          ],
-          "rate_limit": [
-            "standard"
-          ],
-          "audit": true,
-          "allow_deleted": false
-        },
-        {
-          "path": "/orgs/{organization}/projects/{project}/invites",
-          "method": "GET",
-          "scope": "project",
-          "upstream": "/nodes/{project.id}/invites",
-          "permissions": [
-            "guests:write"
-          ],
-          "rate_limit": [
-            "standard"
-          ],
-          "audit": false,
-          "allow_deleted": false
-        },
-        {
-          "path": "/orgs/{organization}/projects/{project}/invites",
-          "method": "POST",
-          "scope": "project",
-          "upstream": "/nodes/{project.id}/invites",
-          "permissions": [
-            "guests:write"
-          ],
-          "rate_limit": [
-            "standard"
-          ],
-          "audit": true,
-          "allow_deleted": false
-        },
-        {
-          "path": "/orgs/{organization}/projects/{project}/invites/{invite_id}",
-          "method": "DELETE",
-          "scope": "project",
-          "upstream": "/nodes/{project.id}/invites/{invite_id}",
-          "permissions": [
-            "guests:write"
           ],
           "rate_limit": [
             "standard"

@@ -18,10 +18,9 @@ POST /internal/admit
 → 200
 {
   "valid": true,
-  "principal": "service_account",
   "key_id": "01jbz…",
   "allowed_cidrs": ["203.0.113.0/24"],
-  "org_allowed_cidrs": ["198.51.100.0/24"],
+  "root_allowed_cidrs": ["198.51.100.0/24"],
   "nodes": [ { "kind": "organization", "id": "01jbw…" }, { "kind": "project", "id": "01jbx…" } ],
   "member_id": "01jby…",
   "user_id": null,
@@ -34,14 +33,14 @@ POST /internal/admit
 }
 ```
 
-1. **Principal.** Hash the key or look up the IdP link. A new IdP subject creates the person. `name`, the first non-empty claim of `AUTH_NAME_CLAIMS`, sets the person's name if it is currently empty ([a person's name](../idp.md#a-persons-name)). `valid` means only that the credential is good: a known, unrevoked, unexpired key, or an IdP subject of an active principal. A suspended person, an unknown, revoked or expired key, a key identity can't read, or a service account whose node is deleted is `valid: false`, on any chain.
+1. **Credential.** Hash the key or look up the IdP link. A new IdP subject creates the user. `name`, the first non-empty claim of `AUTH_NAME_CLAIMS`, sets the user's name if it is currently empty ([a user's name](../idp.md#a-persons-name)). `valid` means only that the credential is good: a known, unrevoked, unexpired key, or an IdP subject of an active user. A suspended user, an unknown, revoked or expired key, a key identity can't read, or a service account whose node is deleted is `valid: false`, on any chain.
 2. **Nodes.** Resolve each `ref` (slug or id) under the previous node, by kind. A missing, purged or deleted node ends here. With `allow_deleted`, the last node may be deleted (not purged), and its own bindings still count. Nothing else ever counts a deleted node's bindings.
-3. **Root security policy & member.** Load the resolved root's security policy (`org_allowed_cidrs`, `allow_personal_keys`, `required_idp_claims`). For a personal key when `allow_personal_keys` is `false`, or a JWT whose forwarded `idp.claims` fail `required_idp_claims`, admit refuses access in this tree (`member_id: null`, empty `nodes` and `permissions`). Otherwise find the principal's active, unsuspended member in the chain's tree (or if `allowed_roots` on a key excludes the root, `member_id: null`).
-4. **Permissions.** In built-in RBAC mode, the union of the roles (predefined and, when `custom_roles: true`, custom) of that member's unexpired direct bindings and group bindings on any node in the chain, includes resolved ([`concepts/access.md`](../../concepts/access.md#resolution)), intersected with the key's `scopes` (when non-empty) or the JWT's `scopes` (when sent). In external `authorizer` mode, `permissions` is empty (the gateway consults the external PDP). `rate_limit_tier` is the resolved root's tier (`null` when unset or on a user route). `expires_at` is the earliest RFC 3339 UTC expiration among the key and the counting bindings (`null` when none expire), used by the gateway to cap its admit cache TTL.
+3. **Root security policy & member.** Load the resolved root's security policy (`root_allowed_cidrs`, `allow_personal_keys`, `required_idp_claims`). For a personal key when `allow_personal_keys` is `false`, or a JWT whose forwarded `idp.claims` fail `required_idp_claims`, admit refuses access in this tree (`member_id: null`, empty `nodes` and `permissions`). Otherwise find the caller's active, unsuspended member in the chain's tree (or if `allowed_roots` on a key excludes the root, `member_id: null`).
+4. **Permissions.** In built-in RBAC mode, the union of the roles (predefined and, when `custom_roles` is enabled, custom) of that member's unexpired direct bindings and group bindings on any node in the chain, includes resolved ([`concepts/access.md`](../../concepts/access.md#resolution)), intersected with the key's `scopes` (when non-empty) or the JWT's `scopes` (when sent). In external `authorizer` mode, `permissions` is empty (the gateway consults the external PDP). `rate_limit_tier` is the resolved root's tier (`null` when unset or on a user route). `expires_at` is the earliest RFC 3339 UTC expiration among the key and the counting bindings (`null` when none expire), used by the gateway to cap its admit cache TTL.
 
-An empty `chain` is a user route: `nodes`, `member_id` and `permissions` are empty, and `rate_limit_tier` is `null`. For a person with an unrestricted credential, `user_id` is the person's. A valid service account, a personal key narrowed by `scopes` or `allowed_roots`, or a JWT carrying the configured scope claim answers `valid: true` with `user_id: null`, and the gateway refuses it with **403** on a user route. On a tree route `user_id` is always `null`.
+An empty `chain` is a user route: `nodes`, `member_id` and `permissions` are empty, and `rate_limit_tier` is `null`. For a user with an unrestricted credential, `user_id` is the user's. A valid service account, a personal key narrowed by `scopes` or `allowed_roots`, or a JWT carrying the configured scope claim answers `valid: true` with `user_id: null`, and the gateway refuses it with **403** on a user route. On a tree route `user_id` is always `null`.
 
-Every field is in every answer, so the gateway never sees a missing one. With `valid: false`, `principal`, `key_id`, `member_id`, `user_id`, and `credential_scopes` are `null`, and `allowed_cidrs`, `org_allowed_cidrs`, `nodes`, and `permissions` are empty. A missing node and a caller outside the tree both answer `member_id: null` with empty `nodes` and `permissions`. `key_id` is the key's id for a key, `null` for a JWT. `allowed_cidrs` is the key's IP allowlist (`[]` for a JWT or an unrestricted key). `credential_scopes` is the credential's scope list when narrowed by key `scopes` or JWT `AUTH_SCOPE_CLAIM` (`null` when unscoped), used by the gateway to keep outbound authorizer decisions within the credential's scope. `permissions` is sorted, with `*` as the role wrote it. `invalidation_seq` is the commit-ordered head of identity's invalidation log as of this read, and `config_revision` is the control-plane revision identity used to resolve permissions.
+Every field is in every answer, so the gateway never sees a missing one. With `valid: false`, `key_id`, `member_id`, `user_id`, and `credential_scopes` are `null`, and `allowed_cidrs`, `root_allowed_cidrs`, `nodes`, and `permissions` are empty. A missing node and a caller outside the tree both answer `member_id: null` with empty `nodes` and `permissions`. `key_id` is the key's id for a key, `null` for a JWT. `allowed_cidrs` is the key's IP allowlist (`[]` for a JWT or an unrestricted key). `credential_scopes` is the credential's scope list when narrowed by key `scopes` or JWT `AUTH_SCOPE_CLAIM` (`null` when unscoped), used by the gateway to keep outbound authorizer decisions within the credential's scope. `permissions` is sorted, with `*` as the role wrote it. `invalidation_seq` is the commit-ordered head of identity's invalidation log as of this read, and `config_revision` is the control-plane revision identity used to resolve permissions.
 
 Identity resolves `chain` by kind name only and doesn't check it against its kinds: a gateway a revision ahead or behind gets `member_id: null`, not an error. A body identity can't read is **422**: neither or both of `credential` and `idp`, or an `idp` without `issuer` or `subject`.
 
@@ -51,7 +50,7 @@ Identity resolves `chain` by kind name only and doesn't check it against its kin
 |--------------|--------|
 | `valid: false`, or `allowed_cidrs` non-empty and doesn't contain the [client IP](../gateway.md#client-ip) | **401** |
 | `user_id: null` on a user route (a service account, a personal key narrowed by `scopes` or `allowed_roots`, or a scoped JWT) | **403** |
-| `org_allowed_cidrs` non-empty and doesn't contain the [client IP](../gateway.md#client-ip) | **403** |
+| `root_allowed_cidrs` non-empty and doesn't contain the [client IP](../gateway.md#client-ip) | **403** |
 | `member_id: null` on a kind route | **403** |
 | Built-in `permissions` share none with the route (or external `authorizer` denies), and the route isn't `any_member` | **403** |
 | Otherwise | Forwarded |
@@ -108,7 +107,7 @@ GET /internal/events?after=812&limit=50&types=node.purged,member.removed,user.de
 {
   "events": [
     { "id": "813", "type": "node.purged", "kind": "project", "node_id": "01jbx…", "root_id": "01jbw…", "occurred_at": "2026-10-27T09:14:03Z" },
-    { "id": "815", "type": "member.removed", "member_id": "01jby…", "root_id": "01jbw…", "principal": "person", "occurred_at": "2026-10-27T09:15:40Z" },
+    { "id": "815", "type": "member.removed", "member_id": "01jby…", "root_id": "01jbw…", "occurred_at": "2026-10-27T09:15:40Z" },
     { "id": "816", "type": "user.deleted", "user_id": "01jbz…", "occurred_at": "2026-10-27T09:15:40Z" }
   ],
   "has_more": false
@@ -120,12 +119,12 @@ GET /internal/events?after=812&limit=50&types=node.purged,member.removed,user.de
 | `id` | A decimal string from the log's one sequence |
 | `type` | `node.created`, `node.deleted`, `node.restored`, `node.purged`, `member.created`, `member.removed`, `user.created` or `user.deleted` |
 | `kind`, `node_id` | Node events only: the node's kind and id |
-| `member_id`, `principal` | Member events only: the member, and `person` or `service_account` |
+| `member_id` | Member events only: the member id |
 | `root_id` | Node and member events: the root of the event's tree |
-| `user_id` | User events only: the person's user id |
+| `user_id` | User events only: the user's id |
 | `occurred_at` | The time of the transaction that wrote the event, RFC 3339 in UTC |
 
-A field an event doesn't carry is absent, not `null`. A node or member event never carries a user id, and a user event carries no tree. No event carries a principal id, a name or a role.
+A field an event doesn't carry is absent, not `null`. A node or member event never carries a user id, and a user event carries no tree. No event carries a name or a role.
 
 | Param | |
 |-------|--|
@@ -161,7 +160,7 @@ POST /access/v1/evaluation
 
 | Field | |
 |-------|--|
-| `subject` | `type` is `member`, `id` a member id. Never a user or principal id |
+| `subject` | `type` is `member`, `id` a member id. Never a user id |
 | `resource` | `type` is a kind name, `id` a node id |
 | `action` | `name` is a permission, as roles grant it |
 | `context` | Optional. Accepted and ignored |
@@ -171,8 +170,8 @@ POST /access/v1/evaluation
 `decision` is `true` only when every step holds. Admit's resolution decides each one ([admit](#admit)):
 
 1. **Node.** The node exists, its kind is `resource.type`, and it and every node above it are live.
-2. **Member.** The member is active and unsuspended in the node's tree, and admit would accept its principal: a person who isn't suspended, or a service account whose node is live.
-3. **Permission.** In built-in RBAC mode, the union of the roles (predefined and, when `custom_roles: true`, custom) of the member's unexpired direct bindings and group bindings on the node and its ancestors grants `action.name`: `includes` resolved, `*` granting every permission ([resolution](../../concepts/access.md#resolution)). When top-level `authorizer` is configured ([authorizer](../config/authorizer.md)), identity evaluates `(member, action.name, resource)` against the external AuthZEN PDP instead of built-in bindings, batching multiple items.
+2. **Member.** The member is active and unsuspended in the node's tree, and admit would accept its owner: a user who isn't suspended, or a service account whose node is live.
+3. **Permission.** In built-in RBAC mode, the union of the roles (predefined and, when `custom_roles` is enabled, custom) of the member's unexpired direct bindings and group bindings on the node and its ancestors grants `action.name`: `includes` resolved, `*` granting every permission ([resolution](../../concepts/access.md#resolution)). When top-level `authorizer` is configured ([authorizer](../config/authorizer.md)), identity evaluates `(member, action.name, resource)` against the external AuthZEN PDP instead of built-in bindings, batching multiple items.
 
 Anything else is `false`, never an error: a deleted, purged or unknown node, a `resource.type` that isn't the node's kind, a removed, suspended or unknown member, a member of another tree, or no binding/authorizer grant. Identity keeps no cache for these answers: each one reads the bindings as they are, and roles as identity has them ([config](../../concepts/config.md#how-a-change-reaches-readers)). An unavailable external authorizer answers **503** `SERVICE_UNAVAILABLE`.
 
@@ -263,7 +262,7 @@ On `INTERNAL_PORT`. Each is one read, at one head, in one Postgres snapshot. Eac
 | Path | Reader | `200` body |
 |------|--------|------------|
 | `GET /internal/gateway` | gateway | `{ "revision", "kinds", "services", "rate_limits", "defaults", "policy_claims"?, "authorizer"? }`. **404** before the first apply. `kinds` carries the configured kind fields (gateway reads `parent`, `path`, and `host`). `defaults` is `{ "rate_limit" }` (empty array when `defaults.rate_limit` is unset), used to rate-limit `POST /access/routes`. `policy_claims` is included when non-empty; `authorizer` is included when top-level `authorizer` is configured |
-| `GET /internal/identity` | identity | `{ "revision", "deletion_grace", "reserved_slugs", "policy_claims"?, "kinds", "roles"?, "creator_role"?, "custom_roles"?, "permissions"?, "authorizer"? }`. **404** before the first apply. `kinds` carries the configured kind fields (identity reads `parent`, `list_permission`, and `bind_creator`). `policy_claims` is included when non-empty. In built-in RBAC mode, includes `roles`, `creator_role`, optional `custom_roles`, and `permissions` catalog; in external `authorizer` mode, includes `authorizer` (`{ "url", "timeout", "token_env"? }`) instead |
+| `GET /internal/identity` | identity | `{ "revision", "deletion_grace", "reserved_slugs", "policy_claims"?, "kinds", "roles"?, "creator_role"?, "custom_roles"?, "permission_catalog"?, "authorizer"? }`. **404** before the first apply. `kinds` carries the configured kind fields (identity reads `parent`, `list_permission`, and `bind_creator`). `policy_claims` is included when non-empty. In built-in RBAC mode, includes `roles`, `creator_role`, optional `custom_roles`, and `permission_catalog`; in external `authorizer` mode, includes `authorizer` (`{ "url", "timeout", "token_env"? }`) instead |
 
 The gateway's `services` are expanded: each service's `url`, and its own `timeouts` and `max_body_bytes` with the config's `defaults` filled in, and its `routes` as the gateway matches them, one per method:
 
@@ -298,7 +297,7 @@ How readers boot and keep state: [config](../../concepts/config.md#how-a-change-
 PUT /internal/events/{request_id}
 {
   "occurred_at": "…", "nodes": [ … ],
-  "actor": { "member_id": "…", "user_id": null, "principal": "…", "auth_type": "…", "key_id": "…" },
+  "actor": { "member_id": "…", "user_id": null, "auth_type": "…", "key_id": "…" },
   "service": "…", "method": "…", "route": "…", "params": { … },
   "ip": "…", "user_agent": "…"
 }

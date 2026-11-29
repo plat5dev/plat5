@@ -14,11 +14,8 @@ const (
 	OutcomeNoResponse = "no_response"
 )
 
-// Who acted, and with which credential.
+// Credential type used on an audited request.
 const (
-	PrincipalPerson         = "person"
-	PrincipalServiceAccount = "service_account"
-
 	AuthJWT    = "jwt"
 	AuthAPIKey = "apikey"
 )
@@ -26,11 +23,10 @@ const (
 // Actor is who the gateway admitted. On a kind route MemberID is set; on a
 // user route UserID is. KeyID is nil for a JWT.
 type Actor struct {
-	MemberID  *string `json:"member_id"`
-	UserID    *string `json:"user_id"`
-	Principal *string `json:"principal"`
-	AuthType  *string `json:"auth_type"`
-	KeyID     *string `json:"key_id"`
+	MemberID *string `json:"member_id"`
+	UserID   *string `json:"user_id"`
+	AuthType *string `json:"auth_type"`
+	KeyID    *string `json:"key_id"`
 }
 
 // Node is one node of the chain a route addressed.

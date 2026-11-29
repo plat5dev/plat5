@@ -69,8 +69,9 @@ No cycles. Test-only modules (`api_tests`, `docgen`, `fixtures`, `plan/tests`) a
 
 ```mermaid
 flowchart TD
-  main[identity main] --> access & members & nodes & lifecycle & feed & infra
-  members --> access & nodes & lifecycle & feed & internal & infra
+  main[identity main] --> members & rbac & access & nodes & lifecycle & feed & infra
+  members --> rbac & access & nodes & lifecycle & feed & internal & infra
+  rbac --> access & nodes & lifecycle & feed & internal & infra
   access --> nodes & feed & internal & infra
   nodes --> lifecycle & feed & internal & infra
   lifecycle --> internal & infra
@@ -102,7 +103,7 @@ No cycles. `events` is the only domain package.
 | gw `authorizer` | Outbound OpenID AuthZEN 1.0 client and TTL response cache | internal_http, route_map, net, metrics | gateway, pipeline |
 | gw `net`, `time` | Shared SSRF-safe DNS resolver (`PeerResolver`) and RFC 3339 parsing/formatting | none | gateway, authorizer, auth, audit |
 | gw `control_plane` | Follows the control-plane feed, swaps snapshots atomically | route_map, cors, kinds, duration, metrics | gateway, pipeline |
-| gw `cors` | CORS policy compiled from the control plane's `cors` document | none | gateway, control_plane |
+| gw `cors` | CORS policy compiled from gateway env (`CORS_ALLOWED_ORIGINS`, `CORS_ALLOWED_HEADERS`) | none | gateway, config |
 | gw `client_ip` | Trusted proxies, CIDR parsing, client IP and scheme extraction | none | gateway, auth, config |
 | gw `duration` | Duration format shared by env and config documents | none | config, route_map, control_plane |
 | gw `audit` | Sends audited intent and outcome writes to audit | auth, error, internal_http, time, metrics | gateway |
@@ -115,13 +116,14 @@ No cycles. `events` is the only domain package.
 | cp `rules`, `expand`, `schema`, `config` | Config validation and expansion | schema, config, expand | apply, plan |
 | cp `store` | Postgres storage of revisions and replica status | served | api, apply, feed, main |
 | cp `feed`, `counts` | Long-poll feeds; HTTP client for identity's plan counts | store / none | main, api, apply, plan |
-| **identity** (service) | Tree of nodes, principals, members, groups, custom roles, security policies, bindings, keys, lifecycle log, access decisions | control-plane (feed), Postgres, optional AuthZEN PDP | gateway, control-plane |
-| id `access` | Read/decision plane: gateway admit, AuthZEN evaluation and resource search, outbound AuthZEN PDP client (`pdp.go`), role-to-permission resolution | nodes, feed, internal/*, errors, metrics | main, members |
-| id `members` | Users, people, service accounts, groups, custom roles, security policies, invites, bindings, keys | access, nodes, lifecycle, feed, internal/*, errors, metrics | main |
-| id `nodes` | Node tree, slugs, purge sweeper, plan counts | lifecycle, feed, internal/*, errors, metrics | main, members |
-| id `lifecycle` | Commit-ordered lifecycle event log and admit invalidations feed | errors, internal/dbx, internal/httpx | main, members, nodes |
-| id `feed` | Follows the control plane's identity feed | none | main, members, nodes |
-| id `internal/*` | HTTP and DB helpers, ids, audit details, secrets | errors, metrics | members, nodes, lifecycle |
+| **identity** (service) | Tree of nodes, users, service accounts, members, security policies, keys, invites, built-in RBAC (bindings, groups, custom roles), lifecycle log, access decisions | control-plane (feed), Postgres, optional AuthZEN PDP | gateway, control-plane |
+| id `access` | Read/decision plane: gateway admit, AuthZEN evaluation and resource search, outbound AuthZEN PDP client (`pdp.go`), role-to-permission resolution | nodes, feed, internal/*, errors, metrics | main, members, rbac |
+| id `rbac` | Layer B built-in RBAC: bindings, groups, custom roles, permission catalog, membership view (returns 404 on RBAC routes in external `authorizer` mode) | access, nodes, lifecycle, feed, internal/*, errors, metrics | main, members |
+| id `members` | Layer A tenancy: users, members, service accounts, security policies, invites, keys, node creation orchestration | rbac, access, nodes, lifecycle, feed, internal/*, errors, metrics | main |
+| id `nodes` | Node tree, slugs, root rate-limit tier sub-resource, purge sweeper, plan counts | lifecycle, feed, internal/*, errors, metrics | main, members, rbac, access |
+| id `lifecycle` | Commit-ordered lifecycle event log and admit invalidations feed | errors, internal/dbx, internal/httpx | main, members, rbac, nodes |
+| id `feed` | Follows the control plane's identity feed | none | main, members, rbac, access, nodes |
+| id `internal/*` | HTTP and DB helpers, ids, audit details, secrets | errors, metrics | members, rbac, access, nodes, lifecycle |
 | id infra | config, db, errors, metrics, middleware, telemetry | none (middleware → errors, metrics, telemetry) | everything |
 | **audit** (service) | Month-partitioned append-only audit log | Postgres | gateway |
 | au `events` | Write and list audit events | errors, metrics, internal/* | main |

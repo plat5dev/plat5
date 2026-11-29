@@ -67,8 +67,6 @@ const BACKGROUND_BACKOFF: &[Duration] = &[
 pub struct Actor {
     pub member_id: Option<String>,
     pub user_id: Option<String>,
-    /// `person` or `service_account`.
-    pub principal: String,
     pub auth_type: &'static str,
     pub key_id: Option<String>,
 }
@@ -737,7 +735,7 @@ mod tests {
             serde_json::json!({
                 "occurred_at": tree.occurred_at,
                 "nodes": [{ "kind": "organization", "id": "01o" }, { "kind": "project", "id": "01p" }],
-                "actor": { "member_id": "01m", "user_id": null, "principal": "service_account",
+                "actor": { "member_id": "01m", "user_id": null,
                            "auth_type": "apikey", "key_id": "01k" },
                 "service": "s", "method": "PATCH",
                 "route": "/orgs/{organization}/projects/{project}/bindings/{binding_id}",
@@ -746,22 +744,21 @@ mod tests {
             "request_id is in the URL"
         );
 
-        let person = Intent {
+        let user_intent = Intent {
             nodes: vec![],
             actor: Actor {
                 member_id: None,
                 user_id: Some("01u".into()),
-                principal: "person".into(),
                 auth_type: "jwt",
                 key_id: None,
             },
             ..intent()
         };
-        let v = serde_json::to_value(&person).unwrap();
+        let v = serde_json::to_value(&user_intent).unwrap();
         assert_eq!(v["nodes"], serde_json::json!([]));
         assert_eq!(
             v["actor"],
-            serde_json::json!({ "member_id": null, "user_id": "01u", "principal": "person",
+            serde_json::json!({ "member_id": null, "user_id": "01u",
                                 "auth_type": "jwt", "key_id": null })
         );
 
@@ -843,7 +840,6 @@ mod tests {
             actor: Actor {
                 member_id: Some("01m".into()),
                 user_id: None,
-                principal: "service_account".into(),
                 auth_type: "apikey",
                 key_id: Some("01k".into()),
             },

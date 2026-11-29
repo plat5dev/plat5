@@ -403,13 +403,6 @@ fn settings(s: &Served) -> BTreeMap<String, Value> {
                 .cloned()
                 .unwrap_or_else(|| json!(false)),
         ),
-        (
-            "permissions".into(),
-            s.identity
-                .get("permissions")
-                .cloned()
-                .unwrap_or_else(|| json!({})),
-        ),
     ]);
     if let Some(creator_role) = s.identity.get("creator_role") {
         map.insert("creator_role".into(), creator_role.clone());
@@ -426,7 +419,6 @@ fn default_settings() -> BTreeMap<String, Value> {
         ("policy_claims".into(), json!([])),
         ("defaults".into(), json!({ "rate_limit": [] })),
         ("custom_roles".into(), json!(false)),
-        ("permissions".into(), json!({})),
     ])
 }
 

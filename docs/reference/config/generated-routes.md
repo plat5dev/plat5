@@ -34,6 +34,9 @@ identity:
           upstream: /nodes/{organization.id}/memberships/{member.id}
           methods:
             GET: { permissions: any_member }
+        - path: /membership
+          upstream: /nodes/{organization.id}/members/{member.id}
+          methods:
             DELETE: { permissions: any_member }
         # …
     user:
@@ -72,31 +75,27 @@ The generator sets no `rate_limit` or `audit`, so the [defaults](services.md#rou
 
 For a kind `K` with parent `P`. `<p>` is `K`'s permission prefix (`K`'s name, or its `list_permission` without `<sep>read` when it ends in `<sep>read`). `<sep>` is the generator's `permission_separator` (`:` by default, `_` for Topaz, configurable via `routes.permission_separator` in `plat5.local.yml` or `--permission-separator`). `<collection>` is the literal in `K`'s `path` (`/projects` for `/projects/{project}`). Paths are relative to the scope's node.
 
+### Core routes (all modes)
+
+Tenancy, tree, members, service accounts, invites, security policy, and user routes work in both built-in RBAC mode and external `authorizer` mode:
+
 | Scope | Path | Methods and permissions | Upstream on identity |
 |---|---|---|---|
 | `K` | `/` | `GET` `<p>:read`; `PATCH` `<p>:write`; `DELETE` `<p>:delete` | `/nodes/{K.id}` |
 | `K` | `/restore` | `POST` `<p>:delete`, with `allow_deleted: true` | `/nodes/{K.id}/restore` |
 | `P`, for a `K` that isn't a root | `<collection>` | `GET` `any_member`, [filtered](../../concepts/access.md#lists); `POST` `<p>:create` | `/nodes/{P.id}/children/K` |
-| `K` | `/membership` | `GET` `any_member`; on a root, `DELETE` `any_member` to leave the tree | `/nodes/{K.id}/memberships/{member.id}` |
-| `K` | `/bindings` | `GET` `<p>:bindings:read`; `POST` `<p>:bindings:write` | `/nodes/{K.id}/bindings` |
-| `K` | `/bindings/{binding_id}` | `PATCH`, `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/bindings/{binding_id}` |
+| `K` | `/membership` | `GET` `any_member` | `/nodes/{K.id}/memberships/{member.id}` |
+| `K`, a root | `/membership` | `DELETE` `any_member` (leave the tree) | `/nodes/{K.id}/members/{member.id}` |
 | `K` | `/service-accounts` | `GET` `<p>:bindings:read`; `POST` `<p>:bindings:write` | `/nodes/{K.id}/service-accounts` |
 | `K` | `/service-accounts/{service_account_id}` | `GET` `<p>:bindings:read`; `PATCH`, `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/service-accounts/{service_account_id}` |
 | `K` | `/service-accounts/{service_account_id}/keys` | `GET`, `POST` `<p>:bindings:write` | `/nodes/{K.id}/service-accounts/{service_account_id}/keys` |
 | `K` | `/service-accounts/{service_account_id}/keys/{key_id}` | `PATCH`, `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/service-accounts/{service_account_id}/keys/{key_id}` |
-| `K` | `/invites` | `GET`, `POST`: on a root `<p>:bindings:write`, below one `guests:write` | `/nodes/{K.id}/invites` |
-| `K` | `/invites/{invite_id}` | `DELETE`, as `/invites` | `/nodes/{K.id}/invites/{invite_id}` |
-| `K` | `/roles` | `GET` `any_member`; on a root, `POST` `<p>:bindings:write` | `/nodes/{K.id}/roles` |
-| `K`, a root | `/roles/{role_id}` | `GET` `any_member`; `PATCH`, `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/roles/{role_id}` |
-| `K`, a root | `/permissions` | `GET` `<p>:bindings:read` | `/nodes/{K.id}/permissions` |
+| `K`, a root | `/invites` | `GET`, `POST` `<p>:bindings:write` | `/nodes/{K.id}/invites` |
+| `K`, a root | `/invites/{invite_id}` | `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/invites/{invite_id}` |
 | `K`, a root | `/security-policy` | `GET` `<p>:bindings:read`; `PATCH` `<p>:bindings:write` | `/nodes/{K.id}/security-policy` |
 | `K`, a root | `/members` | `GET` `<p>:bindings:read` | `/nodes/{K.id}/members` |
 | `K`, a root | `/members/{member_id}` | `GET` `any_member`; `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/members/{member_id}` |
 | `K`, a root | `/members/{member_id}/status` | `PATCH` `<p>:bindings:write` | `/nodes/{K.id}/members/{member_id}/status` |
-| `K`, a root | `/groups` | `GET` `<p>:bindings:read`; `POST` `<p>:bindings:write` | `/nodes/{K.id}/groups` |
-| `K`, a root | `/groups/{group_id}` | `GET` `<p>:bindings:read`; `PATCH`, `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/groups/{group_id}` |
-| `K`, a root | `/groups/{group_id}/members` | `GET` `<p>:bindings:read`; `POST` `<p>:bindings:write` | `/nodes/{K.id}/groups/{group_id}/members` |
-| `K`, a root | `/groups/{group_id}/members/{member_id}` | `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/groups/{group_id}/members/{member_id}` |
 | `user`, for a root `K` | `<collection>` | `POST` | `/roots/K` |
 | `user` | `/user` | `GET`, `PATCH`, `DELETE` | `/users/{user.id}` |
 | `user` | `/user/nodes` | `GET` | `/users/{user.id}/nodes` |
@@ -104,7 +103,23 @@ For a kind `K` with parent `P`. `<p>` is `K`'s permission prefix (`K`'s name, or
 | `user` | `/user/keys/{key_id}` | `PATCH`, `DELETE` | `/users/{user.id}/keys/{key_id}` |
 | `user` | `/user/invites/redeem` | `POST` | `/users/{user.id}/invites/redeem` |
 
-Adding a member to a root by IdP subject (`POST /nodes/{root_id}/members`) isn't generated: it trusts the caller to name a person by raw IdP subject, which suits an operator plane or provisioning more than a customer. A deployment that wants it at the gateway adds the route to `/members`, with the permission it chooses. What each upstream does: [identity's API](../api/identity.md).
+### Built-in RBAC routes (omitted in external `authorizer` mode)
+
+These routes manage built-in RBAC policy and return **404** on identity when top-level `authorizer` is configured:
+
+| Scope | Path | Methods and permissions | Upstream on identity |
+|---|---|---|---|
+| `K` | `/bindings` | `GET` `<p>:bindings:read`; `POST` `<p>:bindings:write` | `/nodes/{K.id}/bindings` |
+| `K` | `/bindings/{binding_id}` | `PATCH`, `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/bindings/{binding_id}` |
+| `K` | `/roles` | `GET` `any_member`; on a root, `POST` `<p>:bindings:write` | `/nodes/{K.id}/roles` |
+| `K`, a root | `/roles/{role_id}` | `GET` `any_member`; `PATCH`, `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/roles/{role_id}` |
+| `K`, a root | `/permissions` | `GET` `<p>:bindings:read` | `/nodes/{K.id}/permissions` |
+| `K`, a root | `/groups` | `GET` `<p>:bindings:read`; `POST` `<p>:bindings:write` | `/nodes/{K.id}/groups` |
+| `K`, a root | `/groups/{group_id}` | `GET` `<p>:bindings:read`; `PATCH`, `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/groups/{group_id}` |
+| `K`, a root | `/groups/{group_id}/members` | `GET` `<p>:bindings:read`; `POST` `<p>:bindings:write` | `/nodes/{K.id}/groups/{group_id}/members` |
+| `K`, a root | `/groups/{group_id}/members/{member_id}` | `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/groups/{group_id}/members/{member_id}` |
+
+Adding a member to a root by IdP subject (`POST /nodes/{root_id}/members`) and managing root rate-limit tiers (`GET/PATCH /nodes/{root_id}/rate-limit-tier`) aren't generated: they suit an operator plane or internal billing/provisioning service more than a customer. A deployment that wants them at the gateway adds the routes with the permissions it chooses. What each upstream does: [identity's API](../api/identity.md).
 
 Shown for `organization` and `project`:
 
@@ -118,7 +133,6 @@ Shown for `organization` and `project`:
 | `POST /orgs/{organization}/projects/{project}/restore` | `project:delete` |
 | `GET /orgs/{organization}/projects/{project}/membership` | `any_member` |
 | `DELETE /orgs/{organization}/membership` | `any_member`: leave the org |
-| `GET, POST /orgs/{organization}/projects/{project}/invites` | `guests:write` |
 | `GET, POST /orgs/{organization}/invites` | `organization:bindings:write` |
 | `GET /user/nodes?kind=organization` | user route: the org switcher |
 
@@ -140,7 +154,6 @@ A node's events include everything below it ([`reference/api/audit.md`](../api/a
 | `<p>:write` | The node | Changing the display name |
 | `<p>:delete` | The node | Deleting and restoring |
 | `<p>:bindings:read` / `:write` | The node | Listing or changing who has access here, service accounts and their keys included. On a root, also listing and removing members, managing groups, custom roles, security policy, and invites to join |
-| `guests:write` | The invite's node or an ancestor | Invites below the root, which can admit people outside the tree. Granted to no role (counting `*`), guests are off. A role bindable below the root that grants it, or `*`, lets its holders invite guests there |
 | `audit:read` | The node or an ancestor | Reading audit for the node and below |
 
 **These are a starting point, not rules.** The files can rename them, change them or drop routes. Identity's code depends on no permission name: lists use each kind's `list_permission` ([lists](../../concepts/access.md#lists)). Roles grant them like any permission; `*` grants all.

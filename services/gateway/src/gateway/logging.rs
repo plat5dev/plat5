@@ -70,7 +70,6 @@ pub(super) fn log_permission_denied(ctx: &GatewayContext, route: &Route, caller:
         status = 403u16,
         auth_type = cred.auth_type.map(|t| t.as_str()),
         key_id = cred.key_id.as_deref(),
-        principal = cred.principal.as_deref(),
         root_id = cred.root_id.as_deref(),
         node_id = cred.node_id.as_deref(),
         member_id = cred.member_id.as_deref(),
@@ -97,7 +96,6 @@ pub(super) fn log_request_outcome(log: RequestLog<'_>, error: Option<&pingora::E
     } = log;
     let auth_type = credential.auth_type.map(|t| t.as_str());
     let key_id = credential.key_id.as_deref();
-    let principal = credential.principal.as_deref();
     let root_id = credential.root_id.as_deref();
     let node_id = credential.node_id.as_deref();
     let member_id = credential.member_id.as_deref();
@@ -115,7 +113,6 @@ pub(super) fn log_request_outcome(log: RequestLog<'_>, error: Option<&pingora::E
                 duration_ms,
                 auth_type,
                 key_id,
-                principal,
                 root_id,
                 node_id,
                 member_id,
@@ -136,7 +133,6 @@ pub(super) fn log_request_outcome(log: RequestLog<'_>, error: Option<&pingora::E
                 duration_ms,
                 auth_type,
                 key_id,
-                principal,
                 root_id,
                 node_id,
                 member_id,

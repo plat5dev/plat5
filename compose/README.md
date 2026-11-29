@@ -16,7 +16,7 @@ docker compose up --build
 | URL | Service |
 |-----|---------|
 | `http://localhost:5400` | Gateway |
-| `http://localhost:5402` | Control plane admin API (the config: settings, kinds, roles, rate limits, CORS, services) |
+| `http://localhost:5402` | Control plane admin API (the config: settings, kinds, roles, rate limits, services) |
 
 Admin token default: `dev-admin-token` (`ADMIN_TOKEN`).
 
@@ -71,7 +71,7 @@ Local source build instead of pull:
 docker compose -f docker-compose.prod.yml -f docker-compose.prod.build.yml --env-file .env up --build -d
 ```
 
-Required: `POSTGRES_PASSWORD`, `ADMIN_TOKEN`, `AUTH_ISSUER`, `AUTH_JWKS_URI`, `AUTH_ALLOWED_AUDIENCES`. Then apply your config with `plat5 apply`.
+Required: `POSTGRES_PASSWORD`, `AUDIT_OWNER_PASSWORD`, `AUDIT_WRITER_PASSWORD`, `AUTH_CONFIG_FILE` and/or `ADMIN_TOKEN`, `AUTH_ISSUER`, `AUTH_ALLOWED_AUDIENCES` (`AUTH_JWKS_URI` is optional when discovery works from the container). Then apply your config with `plat5 apply`.
 
 `POSTGRES_PASSWORD` is interpolated into `DATABASE_URL` — use a URL-safe value (hex). The control plane's admin port is **not** published in prod by default.
 

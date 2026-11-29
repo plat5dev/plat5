@@ -1,10 +1,8 @@
 package members
 
 import (
-	"encoding/json"
 	stderrors "errors"
 	"strings"
-	"time"
 
 	"github.com/gofiber/fiber/v3"
 
@@ -21,9 +19,9 @@ const (
 	UserHeader   = "X-Plat5-User-Id"
 )
 
-// Handler serves the identity API for members and what they hold
-// (docs/reference/api/identity.md), and the node routes that read the caller:
-// creating nodes and the children list.
+// Handler serves Layer A identity routes: members, users, service accounts,
+// API keys, root invites, security policies, and caller-aware node creation
+// and listing (docs/reference/api/identity.md).
 type Handler struct {
 	store *Store
 	src   *feed.Source
@@ -37,23 +35,8 @@ func (h *Handler) Mount(r fiber.Router) {
 	r.Get("/nodes/:node_id/children/:kind", h.ListChildren)
 	r.Post("/nodes/:node_id/children/:kind", h.CreateChild)
 	r.Post("/roots/:kind", h.CreateRoot)
-	r.Get("/nodes/:node_id/roles", h.Roles)
-	r.Post("/nodes/:node_id/roles", h.CreateRole)
-	r.Get("/nodes/:node_id/roles/:role_id", h.GetRole)
-	r.Patch("/nodes/:node_id/roles/:role_id", h.PatchRole)
-	r.Delete("/nodes/:node_id/roles/:role_id", h.DeleteRole)
-	r.Get("/nodes/:node_id/permissions", h.ListPermissions)
 	r.Get("/nodes/:node_id/security-policy", h.GetSecurityPolicy)
 	r.Patch("/nodes/:node_id/security-policy", h.PatchSecurityPolicy)
-
-	r.Get("/nodes/:node_id/bindings", h.ListBindings)
-	r.Post("/nodes/:node_id/bindings", h.CreateBinding)
-	r.Patch("/nodes/:node_id/bindings/:binding_id", h.PatchBinding)
-	r.Delete("/nodes/:node_id/bindings/:binding_id", h.DeleteBinding)
-	r.Get("/nodes/:node_id/memberships/:member_id", h.Membership)
-	// The same as the members DELETE, so a public membership route reads and
-	// leaves through one upstream. A root only, like it.
-	r.Delete("/nodes/:node_id/memberships/:member_id", h.RemoveMember)
 
 	r.Get("/nodes/:node_id/members", h.ListMembers)
 	r.Post("/nodes/:node_id/members", h.AddMember)
@@ -61,15 +44,6 @@ func (h *Handler) Mount(r fiber.Router) {
 	r.Patch("/nodes/:node_id/members/:member_id/status", h.SetMemberStatus)
 	r.Delete("/nodes/:node_id/members/:member_id", h.RemoveMember)
 	r.Get("/members/:member_id/user", h.MemberUser)
-
-	r.Get("/nodes/:node_id/groups", h.ListGroups)
-	r.Post("/nodes/:node_id/groups", h.CreateGroup)
-	r.Get("/nodes/:node_id/groups/:group_id", h.GetGroup)
-	r.Patch("/nodes/:node_id/groups/:group_id", h.RenameGroup)
-	r.Delete("/nodes/:node_id/groups/:group_id", h.DeleteGroup)
-	r.Get("/nodes/:node_id/groups/:group_id/members", h.ListGroupMembers)
-	r.Post("/nodes/:node_id/groups/:group_id/members", h.AddGroupMember)
-	r.Delete("/nodes/:node_id/groups/:group_id/members/:member_id", h.RemoveGroupMember)
 
 	r.Get("/users", h.LookupUser)
 	r.Get("/users/:user_id", h.GetUser)
@@ -100,42 +74,11 @@ func (h *Handler) Mount(r fiber.Router) {
 
 // --- shapes (docs/reference/api/identity.md#shapes) ---
 
-type BindingResponse struct {
-	ID        string  `json:"id"`
-	MemberID  *string `json:"member_id"`
-	GroupID   *string `json:"group_id"`
-	NodeID    string  `json:"node_id"`
-	Role      string  `json:"role"`
-	Inherited bool    `json:"inherited"`
-	Guest     bool    `json:"guest"`
-	Principal string  `json:"principal"`
-	Name      *string `json:"name"`
-	ExpiresAt *string `json:"expires_at"`
-	CreatedAt string  `json:"created_at"`
-	UpdatedAt string  `json:"updated_at"`
-}
-
-type GroupResponse struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	RootID    string `json:"root_id"`
-	CreatedAt string `json:"created_at"`
-	UpdatedAt string `json:"updated_at"`
-}
-
-type MembershipResponse struct {
-	MemberID    string             `json:"member_id"`
-	Status      string             `json:"status"`
-	Bindings    *[]BindingResponse `json:"bindings,omitempty"`
-	Permissions *[]string          `json:"permissions,omitempty"`
-}
-
 type MemberResponse struct {
-	ID        string  `json:"id"`
-	Principal string  `json:"principal"`
-	Name      *string `json:"name"`
-	Status    string  `json:"status"`
-	Guest     bool    `json:"guest"`
+	ID     string  `json:"id"`
+	Type   string  `json:"type"`
+	Name   *string `json:"name"`
+	Status string  `json:"status"`
 }
 
 type UserResponse struct {
@@ -167,8 +110,8 @@ type KeyResponse struct {
 
 type InviteResponse struct {
 	ID          string  `json:"id"`
-	NodeID      string  `json:"node_id"`
-	Role        string  `json:"role"`
+	RootID      string  `json:"root_id"`
+	Role        *string `json:"role"`
 	Grants      []Grant `json:"grants"`
 	MaxUses     *int    `json:"max_uses"` // null: unlimited
 	UseCount    int     `json:"use_count"`
@@ -177,23 +120,6 @@ type InviteResponse struct {
 	TokenPrefix string  `json:"token_prefix"`
 	CreatedAt   string  `json:"created_at"`
 	Token       string  `json:"token,omitempty"`
-}
-
-type RoleResponse struct {
-	ID          string   `json:"id"`
-	Slug        string   `json:"slug"`
-	DisplayName string   `json:"display_name"`
-	Description string   `json:"description,omitempty"`
-	Source      string   `json:"source"`
-	Permissions []string `json:"permissions"`
-	BindableAt  []string `json:"bindable_at"`
-	CreatedAt   *string  `json:"created_at,omitempty"`
-	UpdatedAt   *string  `json:"updated_at,omitempty"`
-}
-
-type RolesResponse struct {
-	Roles       []RoleResponse `json:"roles"`
-	CreatorRole string         `json:"creator_role"`
 }
 
 type SecurityPolicyResponse struct {
@@ -206,20 +132,6 @@ type SecurityPolicyResponse struct {
 type RedeemResponse struct {
 	MemberID string             `json:"member_id"`
 	Node     nodes.NodeResponse `json:"node"`
-}
-
-func roleResponse(r RoleView) RoleResponse {
-	return RoleResponse{
-		ID:          r.ID,
-		Slug:        r.Slug,
-		DisplayName: r.DisplayName,
-		Description: r.Description,
-		Source:      r.Source,
-		Permissions: r.Permissions,
-		BindableAt:  r.BindableAt,
-		CreatedAt:   httpx.FormatTimePtr(r.CreatedAt),
-		UpdatedAt:   httpx.FormatTimePtr(r.UpdatedAt),
-	}
 }
 
 func securityPolicyResponse(p *RootSecurityPolicy) SecurityPolicyResponse {
@@ -239,31 +151,8 @@ func securityPolicyResponse(p *RootSecurityPolicy) SecurityPolicyResponse {
 	}
 }
 
-func bindingResponse(b *Binding) BindingResponse {
-	return BindingResponse{
-		ID: b.ID, MemberID: b.MemberID, GroupID: b.GroupID, NodeID: b.NodeID, Role: b.Role, Inherited: b.Inherited, Guest: b.Guest,
-		Principal: b.Principal, Name: b.Name, ExpiresAt: httpx.FormatTimePtr(b.ExpiresAt),
-		CreatedAt: httpx.FormatTime(b.CreatedAt), UpdatedAt: httpx.FormatTime(b.UpdatedAt),
-	}
-}
-
-func groupResponse(g *Group) GroupResponse {
-	return GroupResponse{
-		ID: g.ID, Name: g.Name, RootID: g.RootID,
-		CreatedAt: httpx.FormatTime(g.CreatedAt), UpdatedAt: httpx.FormatTime(g.UpdatedAt),
-	}
-}
-
-func bindingResponses(list []*Binding) []BindingResponse {
-	out := make([]BindingResponse, 0, len(list))
-	for _, b := range list {
-		out = append(out, bindingResponse(b))
-	}
-	return out
-}
-
 func memberResponse(m *Member) MemberResponse {
-	return MemberResponse{ID: m.ID, Principal: m.Principal, Name: m.Name, Status: m.Status(), Guest: m.Guest}
+	return MemberResponse{ID: m.ID, Type: m.Type, Name: m.Name, Status: m.Status()}
 }
 
 func userResponse(u *User) UserResponse {
@@ -299,7 +188,7 @@ func keyResponse(k *Key) KeyResponse {
 
 func inviteResponse(inv *Invite) InviteResponse {
 	return InviteResponse{
-		ID: inv.ID, NodeID: inv.NodeID, Role: inv.Role, Grants: inv.Grants,
+		ID: inv.ID, RootID: inv.RootID, Role: inv.Role, Grants: inv.Grants,
 		MaxUses: inv.MaxUses, UseCount: inv.UseCount, Status: inv.Status, ExpiresAt: httpx.FormatTime(inv.ExpiresAt),
 		TokenPrefix: inv.TokenPrefix, CreatedAt: httpx.FormatTime(inv.CreatedAt), Token: inv.Token,
 	}
@@ -319,13 +208,10 @@ func mapErr(c fiber.Ctx, err error, msg, resource, resourceID string) error {
 	return httpx.MapDB(c.Context(), err, msg, httpx.DBErr{NotFound: ErrNotFound, Resource: resource, ResourceID: resourceID})
 }
 
-// header is a caller header, or "" when none was sent.
 func header(c fiber.Ctx, name string) string {
 	return strings.TrimSpace(strings.Clone(c.Get(name)))
 }
 
-// listStatus reads ?status=: active (or none) for live nodes, deleted for
-// deleted ones.
 func listStatus(c fiber.Ctx) (bool, error) {
 	switch c.Query("status") {
 	case "", nodes.StatusActive:
@@ -334,44 +220,4 @@ func listStatus(c fiber.Ctx) (bool, error) {
 		return true, nil
 	}
 	return false, errors.FieldError("status", errors.FallbackValidation)
-}
-
-// parseExpiry reads optional expires_at (RFC 3339 or null) and expires_in
-// (duration string like 7d), mutually exclusive. Returns set=true when either
-// field was sent.
-func parseExpiry(expiresAt, expiresIn httpx.PatchField, now time.Time) (set bool, val *time.Time, err error) {
-	if expiresAt.Set && expiresIn.Set {
-		return false, nil, errors.FieldError("expires_in", "Send either expires_at or expires_in, not both.")
-	}
-	if !expiresAt.Set && !expiresIn.Set {
-		return false, nil, nil
-	}
-	if expiresAt.Set {
-		if expiresAt.IsNull() {
-			return true, nil, nil
-		}
-		var raw string
-		if err := json.Unmarshal(expiresAt.Raw, &raw); err != nil {
-			return false, nil, errors.FieldError("expires_at", "Must be an RFC 3339 timestamp in the future.")
-		}
-		t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(raw))
-		if err != nil || !t.After(now) {
-			return false, nil, errors.FieldError("expires_at", "Must be an RFC 3339 timestamp in the future.")
-		}
-		utc := t.UTC()
-		return true, &utc, nil
-	}
-	if expiresIn.IsNull() {
-		return false, nil, errors.FieldError("expires_in", "Must be a positive duration such as 1h or 7d.")
-	}
-	var raw string
-	if err := json.Unmarshal(expiresIn.Raw, &raw); err != nil || strings.TrimSpace(raw) == "" {
-		return false, nil, errors.FieldError("expires_in", "Must be a positive duration such as 1h or 7d.")
-	}
-	d, err := feed.ParseDuration(strings.TrimSpace(raw))
-	if err != nil || d < time.Second {
-		return false, nil, errors.FieldError("expires_in", "Must be a positive duration such as 1h or 7d.")
-	}
-	utc := now.UTC().Add(d)
-	return true, &utc, nil
 }

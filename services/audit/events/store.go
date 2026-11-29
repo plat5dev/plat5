@@ -39,7 +39,7 @@ func NewStore(pool *pgxpool.Pool) *Store {
 }
 
 const eventColumns = `e.id, e.occurred_at, e.request_id, e.root_id, e.nodes, e.actor_member_id, e.actor_user_id,
-	e.actor_principal, e.actor_auth_type, e.actor_key_id, e.service, e.method, e.route, e.params, e.ip,
+	e.actor_auth_type, e.actor_key_id, e.service, e.method, e.route, e.params, e.ip,
 	e.user_agent, e.outcome, e.status, e.details, e.created_id, e.named_node_ids, e.named_member_id`
 
 // CreateIntent writes the event unless one exists for the request id: pending,
@@ -115,11 +115,11 @@ func (s *Store) CreateIntent(parentCtx context.Context, in *Intent, final *Outco
 		// identical intents racing.
 		tag, err := tx.Exec(insertCtx, `
 			INSERT INTO audit_events (id, occurred_at, request_id, root_id, nodes, actor_member_id, actor_user_id,
-				actor_principal, actor_auth_type, actor_key_id, service, method, route, params, ip, user_agent,
+				actor_auth_type, actor_key_id, service, method, route, params, ip, user_agent,
 				outcome, status, details, created_id, named_node_ids, named_member_id, finalized_seq)
 			SELECT $1::text, $2::timestamptz, $3::text, $4::text, $5::jsonb, $6::text, $7::text, $8::text,
-				$9::text, $10::text, $11::text, $12::text, $13::text, $14::jsonb, $15::text, $16::text,
-				$17::text, $18::integer, $19::jsonb, $20::text, $21::text[], $22::text, `+finalizedExpr+`
+				$9::text, $10::text, $11::text, $12::text, $13::jsonb, $14::text, $15::text,
+				$16::text, $17::integer, $18::jsonb, $19::text, $20::text[], $21::text, `+finalizedExpr+`
 			WHERE NOT EXISTS (
 				SELECT 1 FROM audit_events
 				WHERE request_id = $3::text
@@ -128,7 +128,7 @@ func (s *Store) CreateIntent(parentCtx context.Context, in *Intent, final *Outco
 			)
 			ON CONFLICT DO NOTHING
 		`, eventID, in.OccurredAt, in.RequestID, in.RootID, string(nodes),
-			in.Actor.MemberID, in.Actor.UserID, in.Actor.Principal, in.Actor.AuthType, in.Actor.KeyID,
+			in.Actor.MemberID, in.Actor.UserID, in.Actor.AuthType, in.Actor.KeyID,
 			in.Service, in.Method, in.Route, string(params), in.IP, in.UserAgent,
 			outcome, status, details, createdID, namedNodes, namedMemberID)
 		if err != nil || tag.RowsAffected() == 0 {
@@ -421,7 +421,7 @@ func scanExportEvent(row dbx.Scannable) (*Event, error) {
 	var seq int64
 	var nodes, params, details []byte
 	if err := row.Scan(&seq, &e.ID, &e.OccurredAt, &e.RequestID, &e.RootID, &nodes, &e.Actor.MemberID, &e.Actor.UserID,
-		&e.Actor.Principal, &e.Actor.AuthType, &e.Actor.KeyID, &e.Service, &e.Method, &e.Route, &params, &e.IP,
+		&e.Actor.AuthType, &e.Actor.KeyID, &e.Service, &e.Method, &e.Route, &params, &e.IP,
 		&e.UserAgent, &e.Outcome.Outcome, &e.Status, &details, &e.CreatedID, &e.NamedNodeIDs, &e.NamedMemberID); err != nil {
 		return nil, err
 	}
@@ -443,7 +443,7 @@ func scanEvent(row dbx.Scannable) (*Event, error) {
 	var e Event
 	var nodes, params, details []byte
 	if err := row.Scan(&e.ID, &e.OccurredAt, &e.RequestID, &e.RootID, &nodes, &e.Actor.MemberID, &e.Actor.UserID,
-		&e.Actor.Principal, &e.Actor.AuthType, &e.Actor.KeyID, &e.Service, &e.Method, &e.Route, &params, &e.IP,
+		&e.Actor.AuthType, &e.Actor.KeyID, &e.Service, &e.Method, &e.Route, &params, &e.IP,
 		&e.UserAgent, &e.Outcome.Outcome, &e.Status, &details, &e.CreatedID, &e.NamedNodeIDs, &e.NamedMemberID); err != nil {
 		return nil, err
 	}

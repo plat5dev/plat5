@@ -20,7 +20,7 @@ Every credential is `Authorization: Bearer`. Three dot-separated segments is a J
 ```
 POST {IDENTITY_INTERNAL_URL}/internal/admit
 { "credential" | "idp", "chain": [{ "kind", "ref" }], "allow_deleted" }
-→ { "valid", "principal", "key_id", "allowed_cidrs", "org_allowed_cidrs", "credential_scopes",
+→ { "valid", "key_id", "allowed_cidrs", "root_allowed_cidrs", "credential_scopes",
     "nodes": [{ "kind", "id" }], "member_id", "user_id", "permissions", "rate_limit_tier",
     "expires_at", "invalidation_seq", "config_revision" }
 ```
@@ -38,7 +38,7 @@ In-process per replica, backed by identity's invalidation feed (`GET {IDENTITY_I
 | TTL | `ADMIT_CACHE_TTL` (default `5m`), capped at `expires_at - now` when admit returns a key or binding expiry — fallback upper bound if the invalidation feed is disconnected |
 | Negative entries | For invalid credentials and `member_id: null`, for `ADMIT_NEGATIVE_CACHE_TTL` (default `10s`). Authenticated tree refusals (`valid: true`, `member_id: null`) and JWT refusals are invalidated immediately via the invalidation feed; invalid API keys live until TTL or DB reset. Never cached for identity errors |
 | Singleflight | Concurrent misses for one key share a single identity call |
-| JWT verification | Each request; the token's `exp` is checked every time |
+| JWT cache | Validated JWT claims are cached in memory (keyed by BLAKE3 hash of the token) with per-entry TTL derived from `exp` minus a safety buffer, so expired tokens are evicted before expiry |
 
 ## Control plane
 
@@ -115,12 +115,12 @@ Each `allowed` runs the gateway's own route match, admit (using the admit cache)
 |-----------|-----------|
 | None matches the path and method | `false` |
 | `public` | `true` |
-| `user` | `true` for a person, `false` for a service account |
+| `user` | `true` when admit returns a `user_id` (an unrestricted user credential), `false` otherwise (service account, narrowed personal key, or scoped JWT) |
 | A kind | `true` when admit accepts the caller on the chain (a deleted node only on an `allow_deleted` route), the root's `allowed_cidrs` permits the client IP, and either built-in permissions or the configured top-level `authorizer` (batched) allows the route |
 
 - **Credential.** Missing, malformed, or locally refused JWT → **401**. Any admit answering `valid: false` makes the whole call **401** (counted once by the failed-auth limiter when enabled). A batch that needs no admit (all `public` or unmatched) never calls identity.
 - **Rate limit.** When rate limiting is enabled and `defaults.rate_limit` is set, counted once per call against `defaults.rate_limit` per admitted credential (or by client IP when the batch needs no admit), with `X-RateLimit-*` on 200 and 429.
-- **Not audited**, and nothing is forwarded. A new person's first check that hits admit creates them, like any first request.
+- **Not audited**, and nothing is forwarded. A new user's first check that hits admit creates them, like any first request.
 - **Validation.** Bad JSON, `checks` outside 1–100, or bad `method`/`path` → **422** `VALIDATION_ERROR`. Body over 256 KiB → **413** `PAYLOAD_TOO_LARGE`. Other methods on `/access/routes` → **404**.
 
 ## TLS termination
@@ -157,7 +157,7 @@ On public proxy responses (errors included, not `/health` or `/metrics`), each a
 
 ## JWKS
 
-`AUTH_JWKS_URI` is required to boot. An empty cache retries every 2s until loaded; a loaded cache refreshes every 15 minutes. `AUTH_ALLOWED_AUDIENCES` is required: a token's `aud` must hold one of them, or `*` accepts any audience ([`reference/idp.md`](idp.md)).
+`AUTH_JWKS_URI` is optional: when omitted, the gateway discovers `jwks_uri` from `{AUTH_ISSUER}/.well-known/openid-configuration`, falling back to `{AUTH_ISSUER}/.well-known/oauth-authorization-server`. Set `AUTH_JWKS_URI` explicitly when the issuer doesn't serve discovery metadata or when the gateway reaches JWKS over a container-internal URL that differs from `AUTH_ISSUER`. An empty cache retries every 2s until loaded; a loaded cache refreshes every 15 minutes (and on demand on an unknown `kid`, with a 30s cooldown). Tokens must use an allowed asymmetric algorithm (`RS256/384/512`, `PS256/384/512`, `ES256/384`, `EdDSA`), carry valid `exp`, `nbf` (if present), and `iss` claims (zero clock-skew leeway), and match `AUTH_ALLOWED_AUDIENCES` (required; `*` accepts any audience) ([`reference/idp.md`](idp.md)).
 
 ## Boot and ready
 

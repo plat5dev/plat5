@@ -31,7 +31,7 @@ pub struct GatewayConfig {
     pub valkey_key_prefix: String,
 
     pub auth_issuer: String,
-    pub auth_jwks_uri: String,
+    pub auth_jwks_uri: Option<String>,
     pub auth_allowed_audiences: Audiences,
     /// Dotted claim path segments for the person's IdP subject (`AUTH_SUBJECT_CLAIM`).
     pub auth_subject_claim: Vec<String>,
@@ -89,7 +89,10 @@ impl std::error::Error for GatewayConfigError {}
 impl GatewayConfig {
     pub fn from_env() -> Result<Self, GatewayConfigError> {
         let auth_issuer = require_env("AUTH_ISSUER")?;
-        let auth_jwks_uri = require_env("AUTH_JWKS_URI")?;
+        let auth_jwks_uri = env::var("AUTH_JWKS_URI")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
         let auth_allowed_audiences = parse_audiences(&require_env("AUTH_ALLOWED_AUDIENCES")?)
             .ok_or(GatewayConfigError::Invalid {
                 key: "AUTH_ALLOWED_AUDIENCES",

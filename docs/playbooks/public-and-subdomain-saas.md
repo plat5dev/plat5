@@ -1,6 +1,6 @@
-# Playbook: Public endpoints, guests, and subdomain routing
+# Playbook: Public endpoints, scoped invites, and subdomain routing
 
-How to build products with unauthenticated public endpoints (public status pages, docs, webhooks), external single-project collaborators (guests), and tenant subdomains (`acme.api.example.com`) — all through the same Plat5 gateway.
+How to build products with unauthenticated public endpoints (public status pages, docs, webhooks), external single-project collaborators, and tenant subdomains (`acme.api.example.com`) — all through the same Plat5 gateway.
 
 ## 1. Config (`plat5.yml` & `services/portal.yml`)
 
@@ -26,7 +26,6 @@ roles:
     permissions: [organization:read]
     bindable_at: [organization]
   editor:
-    includes: [member]
     permissions: [project:read, project:write]
     bindable_at: [organization, project]
 creator_role: admin
@@ -61,13 +60,16 @@ With `host: "{organization}.api.example.com"` on the root kind:
 - Point a wildcard TLS cert (`*.api.example.com`) at your edge proxy (Caddy, nginx, Cloudflare) and preserve the `Host` header when forwarding to the gateway.
 - For fully custom white-label domains (`roadmap.acme.com`), map `Host: roadmap.acme.com` → `Host: acme.api.example.com` (or prefix `/orgs/acme`) at your edge proxy.
 
-## 3. Adding external collaborators (guests)
+## 3. Adding single-project external collaborators
 
-When an org wants to invite an outside contractor to **only one project**:
-1. Grant `guests:write` to the role allowed to send project invites (e.g., `admin`, or a `project_manager` role).
-2. Create an invite at the project node:
-   ```bash
-   POST /orgs/acme/projects/roadmap/invites
-   { "role": "editor", "expires_in": "7d" }
-   ```
-3. The invitee redeems the token via `POST /user/invites/redeem` and gets a `member_id` in `acme` marked `guest: true` (visible on `GET /orgs/acme/members`), able to reach only `/projects/roadmap` and nothing else in `acme`.
+When an org wants to invite an outside contractor to **only one project**, create a root invite with `grants` and omit the root `role`:
+
+```bash
+POST /orgs/acme/invites
+{
+  "grants": [{ "node_id": "<roadmap_project_id>", "role": "editor" }],
+  "expires_in": "7d"
+}
+```
+
+The invitee redeems the token via `POST /user/invites/redeem` and gets a `member_id` in `acme` (visible on `GET /orgs/acme/members`) with the `editor` binding on `roadmap` and no root-level permissions — able to reach only `/projects/roadmap` (and see it in `GET /orgs/acme/projects`) and nothing else in `acme`.

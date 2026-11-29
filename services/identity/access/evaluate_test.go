@@ -41,9 +41,9 @@ func evalSetup(t *testing.T) (*env, evalTree) {
 	tr.bob = e.join(tr.gruow, "bob", "developer")
 	e.bind(tr.old, tr.bob, "admin")
 	e.bind(tr.gone, tr.bob, "admin")
-	// carol: a guest, viewer on web only.
+	// carol: viewer on web only, via root invite with child grant.
 	carol := e.person("carol")
-	if _, err := e.members.Redeem(e.ctx, carol, e.invite(tr.web, "viewer").Token); err != nil {
+	if _, err := e.members.Redeem(e.ctx, e.snap(), carol, e.invite(tr.gruow, "", members.Grant{NodeID: tr.web.ID, Role: "viewer"}).Token); err != nil {
 		t.Fatal(err)
 	}
 	tr.carol = e.memberOf(tr.gruow, "carol")
@@ -203,7 +203,7 @@ func TestEvaluationChanges(t *testing.T) {
 	if !e.decide(body) {
 		t.Fatal("dana reaches web")
 	}
-	if _, err := e.members.DeleteBinding(e.ctx, e.snap(), tr.web.ID, e.bindingOf(tr.dana, tr.web.ID)); err != nil {
+	if _, err := e.rbac.DeleteBinding(e.ctx, e.snap(), tr.web.ID, e.bindingOf(tr.dana, tr.web.ID)); err != nil {
 		t.Fatal(err)
 	}
 	if e.decide(body) || e.removed(tr.dana) {

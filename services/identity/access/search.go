@@ -67,7 +67,7 @@ func (s *Store) SearchResources(ctx context.Context, snap *feed.Snapshot, in Res
 	if err != nil {
 		return nil, op.Fail(err)
 	}
-	member, ok := members[in.MemberID]
+	rootID, ok := members[in.MemberID]
 	if !ok {
 		op.OK("no member")
 		return &ResourceSearchResult{}, nil
@@ -75,14 +75,14 @@ func (s *Store) SearchResources(ctx context.Context, snap *feed.Snapshot, in Res
 
 	scopeID := in.ScopeNodeID
 	if scopeID == "" {
-		scopeID = member.rootID
+		scopeID = rootID
 	}
 	chains, err := liveChains(ctx, tx, []string{scopeID})
 	if err != nil {
 		return nil, op.Fail(err)
 	}
 	chain := chains[scopeID]
-	if len(chain) == 0 || chain[0].ID != member.rootID {
+	if len(chain) == 0 || chain[0].ID != rootID {
 		op.OK("no scope")
 		return &ResourceSearchResult{}, nil
 	}
@@ -96,7 +96,7 @@ func (s *Store) SearchResources(ctx context.Context, snap *feed.Snapshot, in Res
 	if snap.ExternalAuthz() {
 		// Release the repeatable-read transaction before making outbound PDP calls.
 		_ = tx.Rollback(ctx)
-		res, err := s.searchWithAuthorizer(ctx, snap, in, scopeID, member, limit)
+		res, err := s.searchWithAuthorizer(ctx, snap, in, scopeID, rootID, limit)
 		if err != nil {
 			return nil, op.Reject(err)
 		}
@@ -138,7 +138,7 @@ func (s *Store) SearchResources(ctx context.Context, snap *feed.Snapshot, in Res
 			  AND (
 				(bn.kind, b.role) IN (SELECT * FROM unnest($5::text[], $6::text[]))
 				OR ($10 AND EXISTS (
-					SELECT 1 FROM org_roles cr
+					SELECT 1 FROM custom_roles cr
 					WHERE cr.id = b.role AND cr.root_id = bn.root_id
 					  AND bn.kind = ANY(cr.bindable_at)
 					  AND $9 <> '*' AND $9 = ANY(cr.permissions)
@@ -183,7 +183,7 @@ func (s *Store) searchWithAuthorizer(
 	snap *feed.Snapshot,
 	in ResourceSearch,
 	scopeID string,
-	member memberInfo,
+	rootID string,
 	limit int,
 ) (*ResourceSearchResult, error) {
 	after := in.After
@@ -228,7 +228,7 @@ func (s *Store) searchWithAuthorizer(
 				continue
 			}
 			liveIDs = append(liveIDs, cid)
-			reqs = append(reqs, BuildNodeAuthzenRequest(in.MemberID, member.principal, member.rootID, in.Permission, in.Kind, cid, chain))
+			reqs = append(reqs, BuildNodeAuthzenRequest(in.MemberID, rootID, in.Permission, in.Kind, cid, chain))
 		}
 		if len(reqs) > 0 {
 			decisions, err := EvaluateAuthorizerBatch(ctx, snap, s.pdp, reqs)

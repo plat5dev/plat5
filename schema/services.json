@@ -106,7 +106,7 @@
         },
         "permissions": {
           "title": "permissions",
-          "description": "Any one of these permissions admits (single permission string or list), or `any_member` for any member of the tree, guests included. Required for every verb in a kind scope, from the route or the verb. Not in `user` or `public`.",
+          "description": "Any one of these permissions admits (single permission string or list), or `any_member` for any active member of the tree (tenancy check; authorizer not consulted). Required for every verb in a kind scope, from the route or the verb. Not in `user` or `public`.",
           "$ref": "#/$defs/permissions"
         },
         "rate_limit": {

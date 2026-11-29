@@ -60,7 +60,8 @@ services:
     environment:
       PORT: 5002
       INTERNAL_PORT: 5003
-      ADMIN_TOKEN: ${ADMIN_TOKEN}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      AUTH_CONFIG_FILE: ${AUTH_CONFIG_FILE:-}
       DATABASE_URL: postgres://${POSTGRES_USER:-plat5}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable
       IDENTITY_INTERNAL_URL: http://identity:3001
       RUST_LOG: info
@@ -92,7 +93,7 @@ services:
       PORT: 5001
       INTERNAL_PORT: 8000
       AUTH_ISSUER: ${AUTH_ISSUER}
-      AUTH_JWKS_URI: ${AUTH_JWKS_URI}
+      AUTH_JWKS_URI: ${AUTH_JWKS_URI:-}
       AUTH_ALLOWED_AUDIENCES: ${AUTH_ALLOWED_AUDIENCES:?set AUTH_ALLOWED_AUDIENCES}
       AUTH_SUBJECT_CLAIM: ${AUTH_SUBJECT_CLAIM:-sub}
       AUTH_NAME_CLAIMS: ${AUTH_NAME_CLAIMS:-name,preferred_username}

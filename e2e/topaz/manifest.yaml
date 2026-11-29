@@ -32,7 +32,6 @@ types:
       project_delete: admin | organization->admin
       project_bindings_read: admin | organization->admin
       project_bindings_write: admin | organization->admin
-      guests_write: admin | organization->admin
       audit_read: viewer | editor | admin | organization->admin
 
   document:

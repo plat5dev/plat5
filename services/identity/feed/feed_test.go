@@ -291,14 +291,51 @@ func TestSnapshotRoleIndicesConcurrentWithEmptyBindableAt(t *testing.T) {
 	wg.Wait()
 }
 
-func TestParseRejectsAuthorizerWithPermissions(t *testing.T) {
-	_, err := Parse([]byte(`{
+func TestParseRejectsAuthorizerWithCustomRolesOrCatalog(t *testing.T) {
+	for name, body := range map[string]string{
+		"custom_roles": `{
+			"revision": 1, "deletion_grace": "30d",
+			"kinds": { "organization": { "list_permission": "organization:read" } },
+			"authorizer": { "url": "http://topaz:8383", "timeout": "2s" },
+			"custom_roles": {}
+		}`,
+		"permission_catalog": `{
+			"revision": 1, "deletion_grace": "30d",
+			"kinds": { "organization": { "list_permission": "organization:read" } },
+			"authorizer": { "url": "http://topaz:8383", "timeout": "2s" },
+			"permission_catalog": { "organization:read": { "description": "Read org", "assignable": true } }
+		}`,
+	} {
+		if _, err := Parse([]byte(body)); err == nil {
+			t.Fatalf("%s: expected error when authorizer is combined with RBAC fields", name)
+		}
+	}
+}
+
+func TestParseCustomRolesAndPermissionCatalog(t *testing.T) {
+	s, err := Parse([]byte(`{
 		"revision": 1, "deletion_grace": "30d",
 		"kinds": { "organization": { "list_permission": "organization:read" } },
-		"authorizer": { "url": "http://topaz:8383", "timeout": "2s" },
-		"permissions": { "organization:read": { "description": "Read org" } }
+		"roles": { "admin": { "permissions": ["*"], "bindable_at": ["organization"] } },
+		"creator_role": "admin",
+		"custom_roles": {
+			"permissions": {
+				"billing:write": { "description": "Billing", "bindable_at": ["organization"], "assignable": false }
+			}
+		},
+		"permission_catalog": {
+			"billing:write": { "description": "Billing", "bindable_at": ["organization"], "assignable": false },
+			"organization:read": { "bindable_at": [], "assignable": true }
+		}
 	}`))
-	if err == nil {
-		t.Fatal("expected error when authorizer is combined with permissions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.CustomRoles {
+		t.Fatal("expected CustomRoles to be true")
+	}
+	cat := s.PermissionCatalog()
+	if len(cat) != 2 || cat["billing:write"].Assignable || !cat["organization:read"].Assignable {
+		t.Fatalf("unexpected catalog: %+v", cat)
 	}
 }
