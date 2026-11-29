@@ -137,7 +137,7 @@ func serve(runCtx context.Context, stop context.CancelFunc, cfg config.Config) e
 	if err := store.EnsureAround(runCtx, time.Now()); err != nil {
 		return fmt.Errorf("failed to create audit partitions: %w", err)
 	}
-	handler := events.NewHandler(store)
+	handler := events.NewHandler(store, events.LongPollWait)
 
 	app := newPublicApp(telem, handler)
 	internalApp := newInternalApp(telem, pool, handler)
@@ -156,6 +156,11 @@ func serve(runCtx context.Context, stop context.CancelFunc, cfg config.Config) e
 		store.MaintainPartitions(runCtx, partitionInterval, func(err error) {
 			baseLogger.Error().Str("error_type", apierrors.KindDB.String()).Err(err).Msg("audit partition maintenance failed")
 		})
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		handler.Follow(runCtx, events.PollInterval, baseLogger)
 	}()
 
 	errCh := make(chan error, 2)
@@ -236,6 +241,9 @@ func newInternalApp(
 		return c.JSON(fiber.Map{"status": "healthy"})
 	})
 	app.Get("/metrics", adaptor.HTTPHandler(metrics.Handler()))
+	// The export feed is long-polled: off traces and request metrics, like
+	// health, with only a 5xx logged. Mounted before /internal's traced group.
+	app.Get(events.ExportPath, middleware.FailureLogger(telem), handler.Export)
 
 	// Health and /metrics stay off traces and HTTP RED (docs/reference/health.md).
 	// The internal port takes no token: it's reachable only inside the

@@ -33,13 +33,17 @@ fn main() {
         .build()
         .expect("failed to create tokio runtime");
 
-    // Routes and rate limits: wait for the first snapshot, then follow the
-    // control plane.
-    let snapshot = rt.block_on(async {
-        ControlPlane::connect(&cfg.control_plane_url, telemetry::service_instance_id())
-            .await
-            .snapshot()
-    });
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    // Routes and rate limits: start loading and following the control plane in
+    // the background so /health/live and /health/ready bind immediately.
+    let snapshot = ControlPlane::start(
+        &cfg.control_plane_url,
+        telemetry::service_instance_id(),
+        rt.handle(),
+        shutdown_rx.clone(),
+    )
+    .snapshot();
 
     let opt = Opt::parse_args();
     let mut my_server = Server::new(Some(opt)).unwrap();
@@ -50,12 +54,7 @@ fn main() {
         cfg.auth_jwks_uri.clone(),
         cfg.auth_allowed_audiences.clone(),
     );
-
-    // Eagerly fetch JWKS on startup. If it fails we start degraded; the
-    // background task retries every 2s until loaded, then every 15 minutes.
-    if let Err(err) = rt.block_on(jwt_validator.initialize()) {
-        tracing::warn!(error = %err, "failed to fetch JWKS on startup; will retry in background");
-    }
+    jwt_validator.spawn_refresh_loop(rt.handle(), shutdown_rx.clone());
 
     let limiter = if let Some(ref url) = cfg.valkey_url {
         info!(key_prefix = %cfg.valkey_key_prefix, "rate limiting on (fail-open when Valkey unavailable)");
@@ -63,6 +62,7 @@ fn main() {
             url,
             cfg.valkey_key_prefix.clone(),
             rt.handle(),
+            shutdown_rx.clone(),
         ))
         .unwrap_or_else(|e| panic!("invalid VALKEY_URL: {e}"))
     } else {
@@ -82,19 +82,24 @@ fn main() {
         tracing::warn!("AUDIT_MODE=off: audit is off and no audit log is recorded");
     }
 
-    let audit_drain =
-        pingora::services::background::background_service("Audit Drain", AuditDrain(audit.clone()));
-    my_server.add_service(audit_drain);
+    let shutdown_coordinator = pingora::services::background::background_service(
+        "Shutdown Coordinator",
+        ShutdownCoordinator {
+            shutdown_tx,
+            audit: audit.clone(),
+        },
+    );
+    my_server.add_service(shutdown_coordinator);
 
     let invalidations = auth::invalidations::InvalidationTracker::new(cfg.admit_cache_ttl);
-    invalidations.spawn_follower(cfg.identity_internal_url.clone(), rt.handle());
+    invalidations.spawn_follower(cfg.identity_internal_url.clone(), rt.handle(), shutdown_rx);
 
     let mut my_proxy = pingora::proxy::http_proxy_service(
         &my_server.configuration,
         Gateway::new(
             &cfg,
             jwt_validator.clone(),
-            snapshot,
+            snapshot.clone(),
             limiter.clone(),
             audit,
             invalidations,
@@ -103,7 +108,7 @@ fn main() {
     my_proxy.add_tcp(&format!("0.0.0.0:{}", cfg.port));
     my_server.add_service(my_proxy);
 
-    let health_state = Arc::new(health::HealthState::new(jwt_validator, limiter));
+    let health_state = Arc::new(health::HealthState::new(snapshot, jwt_validator, limiter));
     let health_server = health::new_health_server(health_state);
     let mut health_service =
         pingora::services::listening::Service::new("Health and Metrics".to_string(), health_server);
@@ -113,12 +118,16 @@ fn main() {
     my_server.run_forever();
 }
 
-struct AuditDrain(gateway::audit::Audit);
+struct ShutdownCoordinator {
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    audit: gateway::audit::Audit,
+}
 
 #[async_trait::async_trait]
-impl pingora::services::background::BackgroundService for AuditDrain {
+impl pingora::services::background::BackgroundService for ShutdownCoordinator {
     async fn start(&self, mut shutdown: pingora::server::ShutdownWatch) {
         let _ = shutdown.changed().await;
-        self.0.drain(std::time::Duration::from_secs(5)).await;
+        let _ = self.shutdown_tx.send(true);
+        self.audit.drain(std::time::Duration::from_secs(5)).await;
     }
 }

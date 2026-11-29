@@ -59,7 +59,7 @@ pub fn check(config: &Config) -> Result<Checked, Vec<FieldError>> {
             }
         }
         routes::check_shapes(&valid, &mut errs);
-        routes::check_route_checks(config, &valid, &mut errs);
+        routes::check_route_checks(&valid, &mut errs);
         check_authz_mode(config, &mut errs);
     }
     if errs.is_empty() {
@@ -177,9 +177,8 @@ fn check_kinds_tree(config: &Config, errs: &mut Vec<FieldError>) {
     }
 }
 
-/// Non-structural kind checks (`host`, sibling collection uniqueness).
+/// Non-structural kind checks (sibling collection uniqueness).
 fn check_kinds_extras(config: &Config, errs: &mut Vec<FieldError>) {
-    let mut host_suffixes: BTreeMap<String, String> = BTreeMap::new();
     let mut collections: BTreeMap<(Option<&str>, &str), &str> = BTreeMap::new();
     for (name, kind) in &config.kinds {
         let key = (kind.parent.as_deref(), kind.collection());
@@ -191,24 +190,6 @@ fn check_kinds_extras(config: &Config, errs: &mut Vec<FieldError>) {
                     kind.collection()
                 ),
             ));
-        }
-        if let Some((param, suffix)) = kind.host_parts() {
-            if kind.parent.is_some() {
-                errs.push(FieldError::new(
-                    format!("kinds.{name}.host"),
-                    "host is only allowed on root kinds",
-                ));
-            } else if param != name {
-                errs.push(FieldError::new(
-                    format!("kinds.{name}.host"),
-                    format!("the host param must be the kind's name: {{{name}}}{suffix}"),
-                ));
-            } else if let Some(other) = host_suffixes.insert(suffix.to_string(), name.clone()) {
-                errs.push(FieldError::new(
-                    format!("kinds.{name}.host"),
-                    format!("host suffix {suffix:?} is already used by kind {other:?}"),
-                ));
-            }
         }
     }
 }

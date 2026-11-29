@@ -166,7 +166,9 @@ fn shape_errors() {
         ),
         (
             "custom_roles.permissions.x.bindable_at",
-            Box::new(|c| c["custom_roles"] = json!({ "permissions": { "x": { "bindable_at": [] } } })),
+            Box::new(|c| {
+                c["custom_roles"] = json!({ "permissions": { "x": { "bindable_at": [] } } })
+            }),
         ),
         (
             "policy_claims[0]",
@@ -252,7 +254,7 @@ fn route_shapes() {
     assert!(has_error_at(bad, &format!("{}.permissions", at("project"))));
     for rl in [
         json!(true),
-        json!("p"),
+        json!(""),
         json!([]),
         json!({ "requests": 1, "window": "1s" }),
     ] {
@@ -397,13 +399,36 @@ fn a_service_file_holds_one_service() {
 }
 
 #[test]
-fn plat5_yml_lists_service_files() {
-    let file = compile_file("plat5.json");
+fn rate_limit_accepts_single_string_shorthand() {
     let mut c = base();
-    c["services"] = json!(["services/identity.yml", "services/e10s.yml"]);
-    assert!(file.is_valid(&c));
-    c["services"] = json!({ "e10s": { "url": "http://e10s:3000" } });
-    assert!(!file.is_valid(&c));
+    c["rate_limits"] = json!({ "standard": { "requests": 60, "window": "60s" } });
+    c["defaults"] = json!({ "rate_limit": "standard" });
+    c["services"] = json!({
+        "api": {
+            "url": "http://api:3000",
+            "scopes": {
+                "public": {
+                    "routes": [{ "path": "/health", "methods": ["GET"], "rate_limit": "standard" }]
+                }
+            }
+        }
+    });
+    check_config(&c).unwrap();
+    let cfg: crate::config::Config = serde_json::from_value(c).unwrap();
+    assert_eq!(cfg.defaults.rate_limit, vec!["standard"]);
+}
+
+#[test]
+fn schema_bundle_strips_relative_markdown_links() {
+    let bundle = bundle();
+    assert!(bundle.get("plat5.json").is_none());
+    let serialized = bundle.to_string();
+    assert!(
+        !serialized.contains("](../../")
+            && !serialized.contains("](../")
+            && !serialized.contains(".md#"),
+        "bundle still contains repo-relative markdown links"
+    );
 }
 
 fn fixtures() -> PathBuf {

@@ -339,3 +339,34 @@ func TestParseCustomRolesAndPermissionCatalog(t *testing.T) {
 		t.Fatalf("unexpected catalog: %+v", cat)
 	}
 }
+
+func TestFollowerQueryReportsReplicaLoadedAndRefused(t *testing.T) {
+	f := NewFollower("http://cp:3004", &Source{}, zerolog.Nop()).WithReplica("id-1")
+	q := f.queryValues(nil)
+	if q.Get("replica") != "id-1" || q.Get("loaded") != "0" || q.Get("refused") != "" || q.Get("after") != "" {
+		t.Fatalf("initial query: %v", q)
+	}
+	f.markLoaded(7)
+	after := f.revision
+	q = f.queryValues(&after)
+	if q.Get("after") != "7" || q.Get("loaded") != "7" || q.Get("refused") != "" {
+		t.Fatalf("loaded query: %v", q)
+	}
+	if !f.markRefused(8, strings.Repeat("x", maxReasonChars+20)) {
+		t.Fatal("first refusal should return true")
+	}
+	if f.markRefused(8, "duplicate") {
+		t.Fatal("duplicate refusal should return false")
+	}
+	after = f.revision
+	q = f.queryValues(&after)
+	if q.Get("after") != "8" || q.Get("loaded") != "7" || q.Get("refused") != "8" || len([]rune(q.Get("reason"))) != maxReasonChars {
+		t.Fatalf("refused query: %v", q)
+	}
+	f.markLoaded(9)
+	after = f.revision
+	q = f.queryValues(&after)
+	if q.Get("loaded") != "9" || q.Get("refused") != "" || q.Get("reason") != "" {
+		t.Fatalf("recovered query: %v", q)
+	}
+}

@@ -326,7 +326,7 @@ fn parse_audit_config(
     let mode = match mode_raw.map(str::trim) {
         None | Some("") | Some("sync") => crate::audit::AuditMode::Sync,
         Some("async") => crate::audit::AuditMode::Async,
-        Some("off") => return Ok((crate::audit::AuditMode::Sync, None)),
+        Some("off") => return Ok((crate::audit::AuditMode::Off, None)),
         Some(other) => {
             return Err(GatewayConfigError::Invalid {
                 key: "AUDIT_MODE",
@@ -676,7 +676,10 @@ mod tests {
             parse_audit_config(Some("async"), Some("http://audit:3003")).unwrap(),
             (AuditMode::Async, Some("http://audit:3003".into()))
         );
-        assert_eq!(parse_audit_config(Some("off"), None).unwrap().1, None);
+        assert_eq!(
+            parse_audit_config(Some("off"), None).unwrap(),
+            (AuditMode::Off, None)
+        );
         assert!(matches!(
             parse_audit_config(None, None),
             Err(GatewayConfigError::Missing("AUDIT_URL"))

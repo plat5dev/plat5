@@ -22,13 +22,13 @@ import (
 )
 
 var (
-	ErrNotFound    = stderrors.New("not found")
-	ErrCursorAhead = stderrors.New("cursor ahead")
+	ErrNotFound = stderrors.New("not found")
 )
 
 type Store struct {
-	pool   *pgxpool.Pool
-	tracer trace.Tracer
+	pool           *pgxpool.Pool
+	tracer         trace.Tracer
+	exportNotifier func(int64)
 }
 
 func NewStore(pool *pgxpool.Pool) *Store {
@@ -36,6 +36,11 @@ func NewStore(pool *pgxpool.Pool) *Store {
 		pool:   pool,
 		tracer: otel.Tracer("audit.store"),
 	}
+}
+
+// WithExportNotifier registers a callback invoked after a finalized event commits.
+func (s *Store) WithExportNotifier(fn func(int64)) {
+	s.exportNotifier = fn
 }
 
 const eventColumns = `e.id, e.occurred_at, e.request_id, e.root_id, e.nodes, e.actor_member_id, e.actor_user_id,
@@ -94,10 +99,10 @@ func (s *Store) CreateIntent(parentCtx context.Context, in *Intent, final *Outco
 	}
 	eventID := id.NewAt(in.OccurredAt)
 
-	insert := func(insertCtx context.Context) (bool, error) {
+	insert := func(insertCtx context.Context) (bool, int64, error) {
 		tx, err := s.pool.Begin(insertCtx)
 		if err != nil {
-			return false, err
+			return false, 0, err
 		}
 		defer tx.Rollback(insertCtx)
 		// Single-write final events (gateway refusals, async mode) serialize on
@@ -105,7 +110,7 @@ func (s *Store) CreateIntent(parentCtx context.Context, in *Intent, final *Outco
 		finalizedExpr := "NULL"
 		if final != nil {
 			if _, err := tx.Exec(insertCtx, `SELECT pg_advisory_xact_lock(hashtext('audit.export_seq'))`); err != nil {
-				return false, err
+				return false, 0, err
 			}
 			finalizedExpr = "nextval('export_seq')"
 		}
@@ -113,7 +118,8 @@ func (s *Store) CreateIntent(parentCtx context.Context, in *Intent, final *Outco
 		// too (the partition key), so check request_id within a 1-day window
 		// (pruning to 1-2 monthly partitions) and let the index catch two
 		// identical intents racing.
-		tag, err := tx.Exec(insertCtx, `
+		var seq *int64
+		err = tx.QueryRow(insertCtx, `
 			INSERT INTO audit_events (id, occurred_at, request_id, root_id, nodes, actor_member_id, actor_user_id,
 				actor_auth_type, actor_key_id, service, method, route, params, ip, user_agent,
 				outcome, status, details, created_id, named_node_ids, named_member_id, finalized_seq)
@@ -127,20 +133,32 @@ func (s *Store) CreateIntent(parentCtx context.Context, in *Intent, final *Outco
 				  AND occurred_at <= $2::timestamptz + interval '1 day'
 			)
 			ON CONFLICT DO NOTHING
+			RETURNING finalized_seq
 		`, eventID, in.OccurredAt, in.RequestID, in.RootID, string(nodes),
 			in.Actor.MemberID, in.Actor.UserID, in.Actor.AuthType, in.Actor.KeyID,
 			in.Service, in.Method, in.Route, string(params), in.IP, in.UserAgent,
-			outcome, status, details, createdID, namedNodes, namedMemberID)
-		if err != nil || tag.RowsAffected() == 0 {
-			return false, err
+			outcome, status, details, createdID, namedNodes, namedMemberID).Scan(&seq)
+		if dbx.IsNoRows(err) {
+			return false, 0, nil
+		}
+		if err != nil {
+			return false, 0, err
 		}
 		if err := addLogs(insertCtx, tx, logs, eventID, in.OccurredAt); err != nil {
-			return false, err
+			return false, 0, err
 		}
-		return true, tx.Commit(insertCtx)
+		if err := tx.Commit(insertCtx); err != nil {
+			return false, 0, err
+		}
+		var finalized int64
+		if seq != nil {
+			finalized = *seq
+		}
+		return true, finalized, nil
 	}
 
-	created, err = insert(ctx)
+	var finalized int64
+	created, finalized, err = insert(ctx)
 	if isNoPartition(err) {
 		// Maintenance runs ahead of the clock; this is a boot or skew race.
 		// Detach from CreateIntent's 5s deadline so EnsurePartitions gets its full partitionTimeout,
@@ -150,10 +168,13 @@ func (s *Store) CreateIntent(parentCtx context.Context, in *Intent, final *Outco
 		}
 		retryCtx, retryCancel := context.WithTimeout(parentCtx, dbx.DefaultTimeout)
 		defer retryCancel()
-		created, err = insert(retryCtx)
+		created, finalized, err = insert(retryCtx)
 	}
 	if err != nil {
 		return false, op.Fail(err)
+	}
+	if created && finalized > 0 && s.exportNotifier != nil {
+		s.exportNotifier(finalized)
 	}
 	op.OK("")
 	return created, nil
@@ -213,6 +234,7 @@ func (s *Store) ApplyOutcome(ctx context.Context, requestID string, out *Outcome
 	var eventID string
 	var at time.Time
 	var stored []string
+	var finalizedSeq int64
 	updateArgs := []any{requestID, out.Outcome, out.Status, details, out.CreatedID, named, out.NamedMemberID}
 	occurredCond := ""
 	if out.EventOccurredAt != nil {
@@ -226,8 +248,8 @@ func (s *Store) ApplyOutcome(ctx context.Context, requestID string, out *Outcome
 			named_member_id = CASE WHEN root_id IS NULL THEN $7::text END,
 			finalized_seq = nextval('export_seq')
 		WHERE request_id = $1`+occurredCond+` AND outcome = 'pending'
-		RETURNING id, occurred_at, named_node_ids
-	`, updateArgs...).Scan(&eventID, &at, &stored)
+		RETURNING id, occurred_at, named_node_ids, finalized_seq
+	`, updateArgs...).Scan(&eventID, &at, &stored, &finalizedSeq)
 	if dbx.IsNoRows(err) {
 		var exists bool
 		existsArgs := []any{requestID}
@@ -262,6 +284,9 @@ func (s *Store) ApplyOutcome(ctx context.Context, requestID string, out *Outcome
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return "", op.Fail(err)
+	}
+	if finalizedSeq > 0 && s.exportNotifier != nil {
+		s.exportNotifier(finalizedSeq)
 	}
 	op.OK("")
 	return metrics.OutcomeApplied, nil
@@ -367,21 +392,21 @@ func (s *Store) List(ctx context.Context, f Filter) ([]*Event, bool, error) {
 	return out, hasMore, nil
 }
 
+// ExportHead returns the newest finalized_seq (0 when nothing has finalized).
+func (s *Store) ExportHead(ctx context.Context) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, dbx.DefaultTimeout)
+	defer cancel()
+	var head int64
+	err := s.pool.QueryRow(ctx, `SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM export_seq`).Scan(&head)
+	return head, err
+}
+
 // Export returns one page of finalized events past after, ascending by
 // finalized_seq, for deployment-wide SIEM / WORM export (GET /internal/events).
-// Returns ErrCursorAhead when after is past export_seq's head (DB reset).
-func (s *Store) Export(ctx context.Context, after int64, limit int) ([]*Event, int64, bool, error) {
+func (s *Store) Export(ctx context.Context, after int64, limit int) ([]*Event, bool, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "export_events", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
-
-	var head int64
-	if err := s.pool.QueryRow(ctx, `SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM export_seq`).Scan(&head); err != nil {
-		return nil, 0, false, op.Fail(err)
-	}
-	if after > head {
-		return nil, 0, false, op.Expected("cursor ahead", ErrCursorAhead)
-	}
 
 	rows, err := s.pool.Query(ctx, `SELECT e.finalized_seq, `+eventColumns+`
 		FROM audit_events e
@@ -389,7 +414,7 @@ func (s *Store) Export(ctx context.Context, after int64, limit int) ([]*Event, i
 		ORDER BY e.finalized_seq ASC
 		LIMIT $2`, after, limit+1)
 	if err != nil {
-		return nil, 0, false, op.Fail(err)
+		return nil, false, op.Fail(err)
 	}
 	defer rows.Close()
 
@@ -397,23 +422,19 @@ func (s *Store) Export(ctx context.Context, after int64, limit int) ([]*Event, i
 	for rows.Next() {
 		e, err := scanExportEvent(rows)
 		if err != nil {
-			return nil, 0, false, op.Fail(err)
+			return nil, false, op.Fail(err)
 		}
 		out = append(out, e)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, 0, false, op.Fail(err)
+		return nil, false, op.Fail(err)
 	}
 	hasMore := len(out) > limit
 	if hasMore {
 		out = out[:limit]
 	}
-	cursor := after
-	if len(out) > 0 && out[len(out)-1].FinalizedSeq != nil {
-		cursor = *out[len(out)-1].FinalizedSeq
-	}
 	op.OK("")
-	return out, cursor, hasMore, nil
+	return out, hasMore, nil
 }
 
 func scanExportEvent(row dbx.Scannable) (*Event, error) {

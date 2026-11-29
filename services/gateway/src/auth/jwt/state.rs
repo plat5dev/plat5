@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwapOption;
 use jsonwebtoken::jwk::JwkSet;
 use serde::Deserialize;
-use tokio::sync::{broadcast, Mutex, RwLock};
+use tokio::sync::{broadcast, watch, Mutex, RwLock};
 use tracing::{info, warn};
 
 use super::Audiences;
@@ -224,13 +224,15 @@ impl JwtValidatorState {
         let oauth_url = format!("{base}/.well-known/oauth-authorization-server");
         let uri = match discover_jwks_uri(&self.client, &oidc_url).await {
             Ok(uri) => uri,
-            Err(oidc_err) => discover_jwks_uri(&self.client, &oauth_url)
-                .await
-                .map_err(|oauth_err| {
-                    format!(
+            Err(oidc_err) => {
+                discover_jwks_uri(&self.client, &oauth_url)
+                    .await
+                    .map_err(|oauth_err| {
+                        format!(
                         "jwks discovery failed: {oidc_url} ({oidc_err}); {oauth_url} ({oauth_err})"
                     )
-                })?,
+                    })?
+            }
         };
         *self.discovered_jwks_uri.write().await = Some(uri.clone());
         Ok(uri)
@@ -286,6 +288,75 @@ impl JwtValidatorState {
 
         self.try_start_refresh_task();
         Ok(())
+    }
+
+    /// Starts fetching JWKS immediately in the background on `runtime` and
+    /// refreshes every 15m (or retries every 2s until loaded), stopping when
+    /// `shutdown` becomes `true`.
+    pub fn spawn_refresh_loop(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        mut shutdown: watch::Receiver<bool>,
+    ) {
+        if self
+            .refresh_started
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let state = self.clone();
+        runtime.spawn(async move {
+            let mut first = true;
+            loop {
+                if !first {
+                    let delay = if state.is_ready() {
+                        Duration::from_secs(REFRESH_INTERVAL_SECS)
+                    } else {
+                        Duration::from_secs(RETRY_INTERVAL_SECS)
+                    };
+                    let stopped = tokio::select! {
+                        biased;
+                        _ = async {
+                            if !*shutdown.borrow() {
+                                let _ = shutdown.wait_for(|&s| s).await;
+                            }
+                        } => true,
+                        _ = tokio::time::sleep(delay) => false,
+                    };
+                    if stopped {
+                        return;
+                    }
+                }
+                first = false;
+                let res = tokio::select! {
+                    biased;
+                    _ = async {
+                        if !*shutdown.borrow() {
+                            let _ = shutdown.wait_for(|&s| s).await;
+                        }
+                    } => return,
+                    res = state.refresh_jwks() => res,
+                };
+                if let Err(err) = res {
+                    if state.is_ready() {
+                        warn!(
+                            issuer = %state.issuer,
+                            error_type = crate::error::ErrorKind::Network.as_str(),
+                            error_message = %err,
+                            "jwks background refresh failed"
+                        );
+                    } else {
+                        warn!(
+                            issuer = %state.issuer,
+                            error_type = crate::error::ErrorKind::Network.as_str(),
+                            error_message = %err,
+                            "jwks fetch failed; will retry in background"
+                        );
+                    }
+                }
+            }
+        });
     }
 
     fn try_start_refresh_task(&self) {

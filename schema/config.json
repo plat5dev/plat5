@@ -2,10 +2,25 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://plat5.com/schema/config.json",
   "title": "Config",
-  "description": "The deployment config accepted by the control plane's POST /apply and stored per revision.",
+  "description": "The deployment config object submitted to POST /apply (alongside optional expect) and stored per revision.",
   "type": "object",
   "additionalProperties": false,
   "required": ["kinds"],
+  "allOf": [
+    {
+      "if": { "required": ["authorizer"] },
+      "then": {
+        "properties": {
+          "roles": false,
+          "creator_role": false,
+          "custom_roles": false
+        }
+      },
+      "else": {
+        "required": ["roles", "creator_role"]
+      }
+    }
+  ],
   "properties": {
     "deletion_grace": { "$ref": "settings.json#/properties/deletion_grace" },
     "reserved_slugs": { "$ref": "settings.json#/properties/reserved_slugs" },

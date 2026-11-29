@@ -55,8 +55,7 @@ fn validate_token_sync(
     if matches!(jwk.common.public_key_use, Some(PublicKeyUse::Encryption)) {
         return Err(JwtError::from(ErrorKind::InvalidAlgorithm));
     }
-    if matches!(jwk.algorithm, AlgorithmParameters::OctetKey(_))
-        || !is_allowed_asymmetric_alg(alg)
+    if matches!(jwk.algorithm, AlgorithmParameters::OctetKey(_)) || !is_allowed_asymmetric_alg(alg)
     {
         return Err(JwtError::from(ErrorKind::InvalidAlgorithm));
     }
@@ -292,7 +291,12 @@ mod tests {
         let sign = |payload: Value| {
             let mut header = Header::new(Algorithm::EdDSA);
             header.kid = Some("k1".into());
-            encode(&header, &payload, &EncodingKey::from_ed_der(ED25519_PRIVATE_DER)).unwrap()
+            encode(
+                &header,
+                &payload,
+                &EncodingKey::from_ed_der(ED25519_PRIVATE_DER),
+            )
+            .unwrap()
         };
         let one_of = Audiences::OneOf(vec!["api".into()]);
 

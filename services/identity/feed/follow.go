@@ -17,20 +17,25 @@ import (
 const (
 	// pollTimeout is longer than the control plane's long-poll wait, so an idle
 	// poll ends with 204, not a client timeout.
-	pollTimeout   = 40 * time.Second
-	maxRetryDelay = 10 * time.Second
-	maxBody       = 8 << 20
+	pollTimeout    = 40 * time.Second
+	maxRetryDelay  = 10 * time.Second
+	maxBody        = 8 << 20
+	maxReasonChars = 512
 )
 
 // Follower keeps a Source current from the control plane:
 // GET {CONTROL_PLANE_URL}/internal/identity?after={revision}.
 type Follower struct {
-	client     *http.Client
-	url        string
-	src        *Source
-	log        zerolog.Logger
-	revision   int64
-	retryDelay time.Duration
+	client        *http.Client
+	url           string
+	replica       string
+	src           *Source
+	log           zerolog.Logger
+	revision      int64
+	loaded        int64
+	refused       int64
+	refusedReason string
+	retryDelay    time.Duration
 }
 
 func NewFollower(baseURL string, src *Source, log zerolog.Logger) *Follower {
@@ -41,6 +46,53 @@ func NewFollower(baseURL string, src *Source, log zerolog.Logger) *Follower {
 		log:        log,
 		retryDelay: time.Second,
 	}
+}
+
+// WithReplica sets the replica id reported on every control-plane poll for GET /status.
+func (f *Follower) WithReplica(replica string) *Follower {
+	f.replica = strings.TrimSpace(replica)
+	return f
+}
+
+func (f *Follower) markLoaded(rev int64) {
+	f.loaded = rev
+	f.revision = rev
+	f.refused = 0
+	f.refusedReason = ""
+}
+
+func (f *Follower) markRefused(rev int64, reason string) bool {
+	if f.refused == rev {
+		return false
+	}
+	runes := []rune(reason)
+	if len(runes) > maxReasonChars {
+		reason = string(runes[:maxReasonChars])
+	}
+	f.refused = rev
+	f.refusedReason = reason
+	if rev > f.revision {
+		f.revision = rev
+	}
+	return true
+}
+
+func (f *Follower) queryValues(after *int64) url.Values {
+	q := url.Values{}
+	if after != nil {
+		q.Set("after", strconv.FormatInt(*after, 10))
+	}
+	if f.replica != "" {
+		q.Set("replica", f.replica)
+		q.Set("loaded", strconv.FormatInt(f.loaded, 10))
+		if f.refused > 0 {
+			q.Set("refused", strconv.FormatInt(f.refused, 10))
+			if f.refusedReason != "" {
+				q.Set("reason", f.refusedReason)
+			}
+		}
+	}
+	return q
 }
 
 func (f *Follower) baseDelay() time.Duration {
@@ -62,21 +114,35 @@ func (f *Follower) sleep(ctx context.Context, d time.Duration) bool {
 }
 
 // Load waits until the first snapshot is stored, retrying while the control
-// plane is down or has no config. Identity doesn't listen before this returns.
+// plane is down or has no config.
 func (f *Follower) Load(ctx context.Context) error {
-	delay := f.baseDelay()
+	base := f.baseDelay()
+	delay := base
 	for {
-		res, err := f.fetch(ctx, nil)
+		var after *int64
+		if f.refused > 0 {
+			r := f.refused
+			after = &r
+		}
+		res, err := f.fetch(ctx, after)
 		switch {
 		case err != nil:
 			f.log.Warn().Err(err).Msg("waiting for the control plane's config")
+		case res.unchanged:
+			delay = base
+			continue
 		case res.missing:
 			f.log.Warn().Msg("waiting for a config: the control plane has none yet; apply plat5.yml to it")
 		case res.snap != nil:
 			f.src.Store(res.snap)
-			f.revision = res.revision
+			f.markLoaded(res.revision)
 			f.log.Info().Int64("revision", res.revision).Int("kinds", len(res.snap.Kinds)).Msg("config loaded")
 			return nil
+		case res.revision > 0:
+			if f.markRefused(res.revision, res.refuseReason) {
+				delay = base
+				continue
+			}
 		}
 		if !f.sleep(ctx, delay) {
 			return ctx.Err()
@@ -123,7 +189,7 @@ func (f *Follower) Follow(ctx context.Context) {
 			}
 		case res.snap != nil:
 			delay = base
-			f.revision = res.revision
+			f.markLoaded(res.revision)
 			f.src.Store(res.snap)
 			f.log.Info().Int64("revision", res.revision).Int("kinds", len(res.snap.Kinds)).Msg("config reloaded")
 		case res.revision == 0:
@@ -131,23 +197,27 @@ func (f *Follower) Follow(ctx context.Context) {
 				return
 			}
 		default:
-			delay = base
-			f.revision = res.revision
+			if f.markRefused(res.revision, res.refuseReason) {
+				delay = base
+			} else if !backoff() {
+				return
+			}
 		}
 	}
 }
 
 type fetched struct {
-	revision  int64
-	snap      *Snapshot
-	missing   bool
-	unchanged bool
+	revision     int64
+	snap         *Snapshot
+	missing      bool
+	unchanged    bool
+	refuseReason string
 }
 
 func (f *Follower) fetch(ctx context.Context, after *int64) (fetched, error) {
 	u := f.url
-	if after != nil {
-		u += "?" + url.Values{"after": {strconv.FormatInt(*after, 10)}}.Encode()
+	if q := f.queryValues(after); len(q) > 0 {
+		u += "?" + q.Encode()
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -181,7 +251,7 @@ func (f *Follower) fetch(ctx context.Context, after *int64) (fetched, error) {
 		}
 		_ = json.Unmarshal(body, &head)
 		f.log.Error().Err(err).Int64("revision", head.Revision).Msg("config refused; keeping current config")
-		return fetched{revision: head.Revision}, nil
+		return fetched{revision: head.Revision, refuseReason: err.Error()}, nil
 	}
 	return fetched{revision: snap.Revision, snap: snap}, nil
 }

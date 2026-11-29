@@ -1,3 +1,4 @@
+use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use http::Response;
 use pingora::apps::http_app::{HttpServer, ServeHttp};
@@ -8,19 +9,26 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::auth::jwt::JwtValidatorState;
+use crate::control_plane::Snapshot;
 use crate::rate_limit::RateLimiter;
 
 /// Shared state for health checks and metrics endpoints.
 pub struct HealthState {
     start_time: Instant,
+    snapshot: Arc<ArcSwapOption<Snapshot>>,
     jwt_validator: JwtValidatorState,
     limiter: RateLimiter,
 }
 
 impl HealthState {
-    pub fn new(jwt_validator: JwtValidatorState, limiter: RateLimiter) -> Self {
+    pub fn new(
+        snapshot: Arc<ArcSwapOption<Snapshot>>,
+        jwt_validator: JwtValidatorState,
+        limiter: RateLimiter,
+    ) -> Self {
         Self {
             start_time: Instant::now(),
+            snapshot,
             jwt_validator,
             limiter,
         }
@@ -71,12 +79,13 @@ impl HealthHttpApp {
 
     async fn ready_response(&self) -> Response<Vec<u8>> {
         let uptime_ms = self.state.start_time.elapsed().as_millis() as u64;
+        let config_ready = self.state.snapshot.load_full().is_some();
         let jwks_ready = self.state.jwt_validator.is_ready();
         let valkey_ready =
             !self.state.limiter.is_enabled() || self.state.limiter.ping().await.is_ok();
 
-        // Rate limiting fails open when Valkey is down, so only JWKS gates readiness.
-        let (status, http_status) = if jwks_ready {
+        // Rate limiting fails open when Valkey is down, so config and JWKS gate readiness.
+        let (status, http_status) = if config_ready && jwks_ready {
             ("healthy", 200)
         } else {
             ("unhealthy", 503)
@@ -86,6 +95,7 @@ impl HealthHttpApp {
             "status": status,
             "uptime_ms": uptime_ms,
             "checks": {
+                "config_ready": config_ready,
                 "jwks_ready": jwks_ready,
                 "valkey_ready": valkey_ready
             }

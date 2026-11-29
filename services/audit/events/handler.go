@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/rs/zerolog"
 
 	"github.com/plat5dev/plat5/audit/errors"
 	"github.com/plat5dev/plat5/audit/internal/dbx"
@@ -27,21 +28,41 @@ type store interface {
 	CreateIntent(ctx context.Context, in *Intent, final *Outcome) (bool, error)
 	ApplyOutcome(ctx context.Context, requestID string, out *Outcome) (string, error)
 	List(ctx context.Context, f Filter) ([]*Event, bool, error)
-	Export(ctx context.Context, after int64, limit int) ([]*Event, int64, bool, error)
+	ExportHead(ctx context.Context) (int64, error)
+	Export(ctx context.Context, after int64, limit int) ([]*Event, bool, error)
 }
 
 type Handler struct {
 	store store
+	head  *Head
+	wait  time.Duration
 }
 
-func NewHandler(s *Store) *Handler {
-	return &Handler{store: s}
+func NewHandler(s *Store, wait time.Duration) *Handler {
+	h := &Handler{store: s, head: NewHead(), wait: wait}
+	if s != nil {
+		s.WithExportNotifier(h.Notify)
+	}
+	return h
 }
 
-// MountInternal registers the gateway's writes and the deployment-wide export
-// feed on a router scoped under /internal.
+// Follow polls export_seq's head every interval until ctx ends, waking waiting
+// long-poll readers on multi-replica writes and releasing them on shutdown.
+func (h *Handler) Follow(ctx context.Context, interval time.Duration, log zerolog.Logger) {
+	h.head.Follow(ctx, h.store.ExportHead, interval, log)
+}
+
+// Notify wakes local long-poll readers immediately when a finalized event commits.
+func (h *Handler) Notify(seq int64) {
+	if seq > 0 {
+		h.head.Advance(seq)
+	}
+}
+
+// MountInternal registers the gateway's write routes on a router scoped under
+// /internal. The deployment-wide export feed (ExportPath) is mounted separately
+// off traces and request metrics.
 func (h *Handler) MountInternal(router fiber.Router) {
-	router.Get("/events", h.Export)
 	router.Put("/events/:request_id", h.PutIntent)
 	router.Patch("/events/:request_id", h.PatchOutcome)
 }
@@ -104,7 +125,6 @@ type exportEventResponse struct {
 
 type exportResponse struct {
 	AuditEvents []exportEventResponse `json:"audit_events"`
-	Cursor      string                `json:"cursor"`
 	HasMore     bool                  `json:"has_more"`
 }
 
@@ -205,35 +225,50 @@ func (h *Handler) list(c fiber.Ctx, f Filter) error {
 
 // Export is GET /internal/events: deployment-wide finalized audit events in
 // commit order for SIEM / WORM archival (docs/reference/api/internal.md#export).
+// Long-polls up to h.wait and answers 204 when no newer event commits.
 func (h *Handler) Export(c fiber.Ctx) error {
+	ctx := c.Context()
 	after, limit, err := parseExportQuery(c)
 	if err != nil {
 		return err
 	}
-	list, cursor, hasMore, err := h.store.Export(c.Context(), after, limit)
-	if stderrors.Is(err, ErrCursorAhead) {
-		return errors.CursorAheadError()
-	}
-	if err != nil {
-		return dbError(c.Context(), "export audit events", err)
-	}
-	resp := exportResponse{
-		AuditEvents: make([]exportEventResponse, 0, len(list)),
-		Cursor:      strconv.FormatInt(cursor, 10),
-		HasMore:     hasMore,
-	}
-	for _, e := range list {
-		seq := ""
-		if e.FinalizedSeq != nil {
-			seq = strconv.FormatInt(*e.FinalizedSeq, 10)
+	wait, cancel := context.WithTimeout(ctx, h.wait)
+	defer cancel()
+	for {
+		head, err := h.store.ExportHead(ctx)
+		if err != nil {
+			return dbError(ctx, "read audit export head", err)
 		}
-		resp.AuditEvents = append(resp.AuditEvents, exportEventResponse{
-			Seq:           seq,
-			eventResponse: toResponse(e),
-		})
+		h.head.Sync(head)
+		if after > head {
+			return errors.CursorAheadError()
+		}
+		list, hasMore, err := h.store.Export(ctx, after, limit)
+		if err != nil {
+			return dbError(ctx, "export audit events", err)
+		}
+		if len(list) > 0 {
+			resp := exportResponse{
+				AuditEvents: make([]exportEventResponse, 0, len(list)),
+				HasMore:     hasMore,
+			}
+			for _, e := range list {
+				seq := ""
+				if e.FinalizedSeq != nil {
+					seq = strconv.FormatInt(*e.FinalizedSeq, 10)
+				}
+				resp.AuditEvents = append(resp.AuditEvents, exportEventResponse{
+					Seq:           seq,
+					eventResponse: toResponse(e),
+				})
+			}
+			c.Set("Cache-Control", "no-store")
+			return c.JSON(resp)
+		}
+		if !h.head.WaitPast(wait, head) {
+			return c.SendStatus(fiber.StatusNoContent)
+		}
 	}
-	c.Set("Cache-Control", "no-store")
-	return c.JSON(resp)
 }
 
 func parseExportQuery(c fiber.Ctx) (int64, int, error) {

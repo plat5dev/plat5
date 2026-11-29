@@ -44,7 +44,7 @@ In-process per replica, backed by identity's invalidation feed (`GET {IDENTITY_I
 
 Routes, kinds, rate limits and defaults come from the control plane (`CONTROL_PLANE_URL`, required to boot). The gateway reads `GET {CONTROL_PLANE_URL}/internal/gateway`.
 
-- **Boot.** Waits for its first snapshot, retrying while the control plane is down, and doesn't listen until it has one.
+- **Boot.** Binds `/health/live`, `/health/ready`, and `/metrics` on `INTERNAL_PORT` right away and loads the first snapshot in the background (`/health/ready` returns **503** with `checks.config_ready: false`, and public routes answer **503**, until the first snapshot arrives).
 - **Running.** Long-polls with `?after={revision}` and swaps them whole on each change.
 - **Control plane down.** Keeps serving the last snapshot.
 - **Invalid snapshot.** Refused whole: keeps the current snapshot, logs an error, counts it, and reports the revision and reason on its next poll.
@@ -123,9 +123,9 @@ Each `allowed` runs the gateway's own route match, admit (using the admit cache)
 - **Not audited**, and nothing is forwarded. A new user's first check that hits admit creates them, like any first request.
 - **Validation.** Bad JSON, `checks` outside 1–100, or bad `method`/`path` → **422** `VALIDATION_ERROR`. Body over 256 KiB → **413** `PAYLOAD_TOO_LARGE`. Other methods on `/access/routes` → **404**.
 
-## TLS termination
+## TLS termination and upstream Host
 
-TLS terminates at the edge or load balancer, not the gateway. Services behind the gateway receive plaintext HTTP (or HTTPS when their `url` is `https://…`).
+TLS terminates at the edge or load balancer, not the gateway. Services behind the gateway receive plaintext HTTP (or HTTPS when their `url` is `https://…`). On every forwarded request — both `http://` and `https://` — the gateway rewrites the `Host` header to the upstream's authority (`host` or `host:port`), so virtual-hosted upstreams and proxies always see their own host.
 
 ## Upstream security
 
@@ -144,7 +144,7 @@ Configured on the gateway process via `CORS_ALLOWED_ORIGINS` and `CORS_ALLOWED_H
 |--------|-------|
 | `Access-Control-Allow-Origin` | With `CORS_ALLOWED_ORIGINS=*`, `*`. Otherwise an `Origin` in the comma-separated list, echoed, with `Vary: Origin`; otherwise omitted |
 | `Access-Control-Allow-Methods` | `GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS` |
-| `Access-Control-Allow-Headers` | `Authorization`, `Content-Type`, `X-Request-ID`, `traceparent`, `tracestate`, plus `CORS_ALLOWED_HEADERS` |
+| `Access-Control-Allow-Headers` | `Authorization`, `Content-Type`, plus `CORS_ALLOWED_HEADERS` |
 | `Access-Control-Expose-Headers` | `X-Request-ID`, `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` |
 
 ## Security headers
@@ -161,7 +161,7 @@ On public proxy responses (errors included, not `/health` or `/metrics`), each a
 
 ## Boot and ready
 
-The gateway listens only once it has a control-plane snapshot. `/health/ready` is **200** when JWKS is loaded, otherwise **503**. The JSON body still reports `checks.valkey_ready` for visibility when `RATE_LIMIT_ENABLED=true`, but a Valkey outage does not fail readiness (rate limiting fails open). The control plane and audit aren't part of ready: while the control plane is down, the gateway serves its last snapshot; while audit is down, audited routes return **503** in `sync` mode (or queue in `async` mode) and unaudited routes keep working.
+The gateway binds its internal health/metrics port immediately at boot so orchestrators can probe `/health/live` (**200**) while it waits for its first control-plane snapshot and JWKS. `/health/ready` is **200** when both `checks.config_ready` and `checks.jwks_ready` are `true`, otherwise **503** (and public requests before the first snapshot return **503**). The JSON body still reports `checks.valkey_ready` for visibility when `RATE_LIMIT_ENABLED=true`, but a Valkey outage does not fail readiness (rate limiting fails open). The control plane and audit aren't part of ready after initial load: while the control plane is down, the gateway serves its last snapshot; while audit is down, audited routes return **503** in `sync` mode (or queue in `async` mode) and unaudited routes keep working.
 
 ## Errors
 

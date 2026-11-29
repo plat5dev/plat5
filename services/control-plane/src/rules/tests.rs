@@ -76,37 +76,6 @@ fn kinds() {
     c["kinds"]["project"]["path"] = json!("/projects/{id}");
     errors_at(c, "kinds.project.path");
 
-    // host template on root kind passes; child kind, wrong param, and duplicate suffix fail.
-    let mut c = base();
-    c["kinds"]["organization"]["host"] = json!("{organization}.api.example.com");
-    run(c).unwrap();
-
-    let mut c = base();
-    c["kinds"]["project"]["host"] = json!("{project}.api.example.com");
-    errors_at(c, "kinds.project.host");
-
-    let mut c = base();
-    c["kinds"]["organization"]["host"] = json!("{org}.api.example.com");
-    errors_at(c, "kinds.organization.host");
-
-    let mut c = base();
-    c["kinds"]["organization"]["host"] = json!("{organization}.api.example.com");
-    c["kinds"]["workspace"] = json!({
-        "path": "/workspaces/{workspace}",
-        "list_permission": "workspace:read",
-        "host": "{workspace}.api.example.com"
-    });
-    c["roles"]["admin"]["bindable_at"] = json!(["organization", "project", "workspace"]);
-    errors_at(c, "kinds.workspace.host");
-
-    // Non-tree kind errors (host) do not suppress downstream rule errors.
-    let mut c = base();
-    c["kinds"]["project"]["host"] = json!("{project}.api.example.com");
-    c["creator_role"] = json!("ghost");
-    let errs = run(c).unwrap_err();
-    assert!(errs.iter().any(|e| e.path == "kinds.project.host"));
-    assert!(errs.iter().any(|e| e.path == "creator_role"));
-
     // Sibling kinds cannot share the same collection path.
     let mut c = base();
     c["kinds"]["workspace"] = json!({
@@ -115,6 +84,17 @@ fn kinds() {
     });
     c["roles"]["admin"]["bindable_at"] = json!(["organization", "project", "workspace"]);
     errors_at(c, "kinds.workspace.path");
+
+    // Non-tree kind errors (sibling collection) do not suppress downstream rule errors.
+    let mut c = base();
+    c["kinds"]["workspace"] = json!({
+        "path": "/orgs/{workspace}",
+        "list_permission": "workspace:read"
+    });
+    c["creator_role"] = json!("ghost");
+    let errs = run(c).unwrap_err();
+    assert!(errs.iter().any(|e| e.path == "kinds.workspace.path"));
+    assert!(errs.iter().any(|e| e.path == "creator_role"));
 
     // Duration overflow (exceeding 36500d) is refused.
     let mut c = base();
@@ -222,28 +202,51 @@ fn authorizer_all_or_nothing() {
         .unwrap();
     assert_eq!(del_doc.resource.as_ref().unwrap().id, "{doc_id}");
 
-    // Mixing authorizer with roles / creator_role / custom_roles is refused.
+    // Mixing authorizer with roles / creator_role / custom_roles is refused at
+    // both schema and rule layers.
     let mut bad = c.clone();
     bad["roles"] = json!({ "admin": { "permissions": ["*"], "bindable_at": ["organization"] } });
-    errors_at(bad, "roles");
+    assert!(crate::schema::check_config(&bad).is_err());
+    let cfg: Config = serde_json::from_value(bad).unwrap();
+    assert!(super::check(&cfg)
+        .unwrap_err()
+        .iter()
+        .any(|e| e.path == "roles"));
 
     let mut bad = c.clone();
     bad["creator_role"] = json!("admin");
-    errors_at(bad, "creator_role");
+    assert!(crate::schema::check_config(&bad).is_err());
+    let cfg: Config = serde_json::from_value(bad).unwrap();
+    assert!(super::check(&cfg)
+        .unwrap_err()
+        .iter()
+        .any(|e| e.path == "creator_role"));
 
     let mut bad = c.clone();
     bad["custom_roles"] = json!(true);
-    errors_at(bad, "custom_roles");
+    assert!(crate::schema::check_config(&bad).is_err());
+    let cfg: Config = serde_json::from_value(bad).unwrap();
+    assert!(super::check(&cfg)
+        .unwrap_err()
+        .iter()
+        .any(|e| e.path == "custom_roles"));
 
     let mut bad = c.clone();
     bad["custom_roles"] = json!({ "permissions": { "docs:read": { "description": "Read" } } });
-    errors_at(bad, "custom_roles");
+    assert!(crate::schema::check_config(&bad).is_err());
+    let cfg: Config = serde_json::from_value(bad).unwrap();
+    assert!(super::check(&cfg)
+        .unwrap_err()
+        .iter()
+        .any(|e| e.path == "custom_roles"));
 
     // Neither roles nor authorizer is refused.
     let mut bad = base();
     bad.as_object_mut().unwrap().remove("roles");
     bad.as_object_mut().unwrap().remove("creator_role");
-    let errs = run(bad).unwrap_err();
+    assert!(crate::schema::check_config(&bad).is_err());
+    let cfg: Config = serde_json::from_value(bad).unwrap();
+    let errs = super::check(&cfg).unwrap_err();
     assert!(errs.iter().any(|e| e.path == "roles"));
     assert!(errs.iter().any(|e| e.path == "creator_role"));
 

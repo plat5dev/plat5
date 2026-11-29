@@ -4,14 +4,13 @@ How to build products with unauthenticated public endpoints (public status pages
 
 ## 1. Config (`plat5.yml` & `services/portal.yml`)
 
-Enable `host` on the root kind in `plat5.yml`:
+Declare your kinds and roles in `plat5.yml`:
 
 ```yaml
 kinds:
   organization:
     path: /orgs/{organization}
     list_permission: organization:read
-    host: "{organization}.api.example.com"
   project:
     parent: organization
     path: /projects/{project}
@@ -54,11 +53,13 @@ Kind-scoped routes always require an authenticated member of the tree (`X-Plat5-
 
 ## 2. Subdomain routing at your TLS edge
 
-With `host: "{organization}.api.example.com"` on the root kind:
-- Clients can call either `GET https://acme.api.example.com/projects/roadmap/roadmap` **or** `GET https://api.example.com/orgs/acme/projects/roadmap/roadmap`.
-- Both resolve `acme` to its ULID and enforce cross-tenant isolation: sending `Host: acme.api.example.com` with `/orgs/other-org/...` is rejected so a subdomain can never address another tenant's path.
-- Point a wildcard TLS cert (`*.api.example.com`) at your edge proxy (Caddy, nginx, Cloudflare) and preserve the `Host` header when forwarding to the gateway.
-- For fully custom white-label domains (`roadmap.acme.com`), map `Host: roadmap.acme.com` → `Host: acme.api.example.com` (or prefix `/orgs/acme`) at your edge proxy.
+Plat5 routes strictly by path (`/orgs/{organization}/…`). When you want tenant subdomains (`acme.api.example.com`) or custom white-label domains (`roadmap.acme.com`), terminate TLS and rewrite the path at your edge proxy (Caddy, nginx, or Cloudflare Workers) before forwarding to the gateway:
+
+- For wildcard subdomains (`*.api.example.com`): extract the single-label subdomain `{tenant}` and prepend `/orgs/{tenant}` to non-`/public` and non-`/user` paths (for example, `GET https://acme.api.example.com/projects/roadmap/roadmap` → `GET /orgs/acme/projects/roadmap/roadmap`), rejecting any request whose path already starts with `/orgs/` so a tenant subdomain can never address another tenant.
+- For custom white-label domains (`roadmap.acme.com`): map the verified custom domain to its tenant slug at the edge and prepend `/orgs/acme` the same way.
+- Leave `/user/*`, `/public/*`, and `/access/routes` unprefixed (or serve them on your base `api.example.com` host).
+
+Because Plat5 sees a single canonical path format, route matching, audit `route` names, and `POST /access/routes` behave identically whether traffic arrived via subdomain or path.
 
 ## 3. Adding single-project external collaborators
 

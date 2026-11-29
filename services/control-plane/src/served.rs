@@ -281,7 +281,9 @@ mod tests {
             identity["permission_catalog"]["internal:secret"],
             json!({ "bindable_at": [], "assignable": false })
         );
-        assert!(identity["permission_catalog"].get("organization:read").is_some());
+        assert!(identity["permission_catalog"]
+            .get("organization:read")
+            .is_some());
         assert!(identity["permission_catalog"].get("*").is_none());
 
         // External authorizer mode replaces roles/creator_role and sends

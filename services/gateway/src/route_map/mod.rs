@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::authorizer::{AuthorizerSpec, RouteResource, RouteResourceDoc};
 use crate::duration::parse_duration;
-use crate::kinds::{resolve_host, Kinds, RootHost};
+use crate::kinds::Kinds;
 
 mod upstream;
 
@@ -216,8 +216,6 @@ struct CompiledRoute {
 pub struct RouteMap {
     /// Per method, in match order: a literal segment beats a param, from the left.
     by_method: HashMap<String, Vec<CompiledRoute>>,
-    /// Host templates on root kinds for subdomain-based root resolution.
-    host_routes: Vec<RootHost>,
 }
 
 impl RouteMap {
@@ -287,10 +285,7 @@ impl RouteMap {
                     .then_with(|| a.route.service.cmp(&b.route.service))
             });
         }
-        Ok(Self {
-            by_method,
-            host_routes: kinds.host_routes().to_vec(),
-        })
+        Ok(Self { by_method })
     }
 
     pub fn find_route(&self, path: &str, method: &str) -> Option<Matched> {
@@ -299,38 +294,6 @@ impl RouteMap {
             .get(method)?
             .iter()
             .find_map(|compiled| match_segments(compiled, &request))
-    }
-
-    /// Match a request using the `Host` header when it matches a root kind's
-    /// subdomain template. On a tenant subdomain, kind routes are matched only
-    /// under that tenant's resolved root prefix; `public` and `user` routes
-    /// remain reachable as normal, while cross-tenant kind paths return `None`.
-    pub fn find_route_with_host(
-        &self,
-        path: &str,
-        method: &str,
-        host: Option<&str>,
-    ) -> Option<Matched> {
-        if let Some((root_host, root_ref)) = host.and_then(|h| resolve_host(&self.host_routes, h)) {
-            let synthetic = if path == "/" {
-                format!("{}/{root_ref}", root_host.prefix)
-            } else {
-                format!("{}/{root_ref}{path}", root_host.prefix)
-            };
-            if let Some(matched) = self.find_route(&synthetic, method) {
-                if matched.route.chain.first().map(String::as_str) == Some(root_host.kind.as_str())
-                {
-                    return Some(matched);
-                }
-            }
-            if let Some(matched) = self.find_route(path, method) {
-                if matches!(matched.route.scope, Scope::Public | Scope::User) {
-                    return Some(matched);
-                }
-            }
-            return None;
-        }
-        self.find_route(path, method)
     }
 
     pub fn route_count(&self) -> usize {
@@ -734,81 +697,6 @@ mod tests {
         .err()
         .unwrap();
         assert!(err.contains("invalid window"), "{err}");
-    }
-
-    #[test]
-    fn host_based_routing_resolves_root_and_blocks_cross_tenant_paths() {
-        let kinds = Kinds::from_feed(
-            &serde_json::from_value(json!({
-                "organization": {
-                    "path": "/orgs/{organization}",
-                    "host": "{organization}.api.example.com"
-                },
-                "project": {
-                    "parent": "organization",
-                    "path": "/projects/{project}"
-                }
-            }))
-            .unwrap(),
-        );
-        let services: BTreeMap<String, ServiceDoc> = serde_json::from_value(json!({
-            "svc": service(vec![
-                route("/orgs/{organization}", "GET", "organization", "/nodes/{organization.id}"),
-                route("/orgs/{organization}/projects/{project}", "GET", "project", "/projects/{project.id}"),
-                route("/user", "GET", "user", "/users/{user.id}"),
-                route("/health", "GET", "public", "/health"),
-            ])
-        }))
-        .unwrap();
-        let map = RouteMap::from_feed(&services, &BTreeMap::new(), &kinds).unwrap();
-
-        // Subdomain `/` resolves to the root route.
-        let m = map
-            .find_route_with_host("/", "GET", Some("acme.api.example.com"))
-            .unwrap();
-        assert_eq!(m.route.path, "/orgs/{organization}");
-        assert_eq!(m.refs, vec!["acme"]);
-
-        // Subdomain `/projects/web` resolves to the child route with `acme` as root ref.
-        let m = map
-            .find_route_with_host("/projects/web", "GET", Some("ACME.api.example.com:443"))
-            .unwrap();
-        assert_eq!(m.route.path, "/orgs/{organization}/projects/{project}");
-        assert_eq!(m.refs, vec!["acme", "web"]);
-
-        // Public and user routes remain accessible on tenant subdomains.
-        assert_eq!(
-            map.find_route_with_host("/user", "GET", Some("acme.api.example.com"))
-                .unwrap()
-                .route
-                .path,
-            "/user"
-        );
-        assert_eq!(
-            map.find_route_with_host("/health", "GET", Some("acme.api.example.com"))
-                .unwrap()
-                .route
-                .path,
-            "/health"
-        );
-
-        // Cross-tenant path on a tenant subdomain MUST NOT match another org.
-        assert!(map
-            .find_route_with_host("/orgs/other", "GET", Some("acme.api.example.com"))
-            .is_none());
-        assert!(map
-            .find_route_with_host(
-                "/orgs/other/projects/web",
-                "GET",
-                Some("acme.api.example.com")
-            )
-            .is_none());
-
-        // Path-based routing still works on the base API host.
-        let m = map
-            .find_route_with_host("/orgs/other", "GET", Some("api.example.com"))
-            .unwrap();
-        assert_eq!(m.refs, vec!["other"]);
     }
 
     #[test]

@@ -81,14 +81,14 @@ async fn main() {
     }
     let auth = Authenticator::new(admin_token, auth_config);
 
-    let port: u16 = std::env::var("PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(5002);
-    let internal_port: u16 = std::env::var("INTERNAL_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(5003);
+    let port = parse_port_env("PORT", 5002).unwrap_or_else(|e| {
+        error!(error = %e, "invalid PORT");
+        std::process::exit(1);
+    });
+    let internal_port = parse_port_env("INTERNAL_PORT", 5003).unwrap_or_else(|e| {
+        error!(error = %e, "invalid INTERNAL_PORT");
+        std::process::exit(1);
+    });
 
     let identity_url = nonempty_env("IDENTITY_INTERNAL_URL").unwrap_or_else(|| {
         error!("IDENTITY_INTERNAL_URL is required");
@@ -183,6 +183,20 @@ async fn main() {
 
 fn nonempty_env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn parse_port_env(key: &str, default: u16) -> Result<u16, String> {
+    match std::env::var(key) {
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(e) => Err(format!("{key}: {e}")),
+        Ok(raw) if raw.trim().is_empty() => Ok(default),
+        Ok(raw) => raw
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| format!("{key}={raw:?} must be a port between 1 and 65535")),
+    }
 }
 
 async fn wait_for_shutdown_signal() {

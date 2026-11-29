@@ -111,7 +111,7 @@
         },
         "rate_limit": {
           "title": "rate_limit",
-          "description": "Policies from `rate_limits` ([rate limits](rate-limits.md)). Omitted: `defaults.rate_limit` if set, else unlimited. `false`: unlimited.",
+          "description": "Policies from `rate_limits` (single policy name or list; [rate limits](rate-limits.md)). Omitted: `defaults.rate_limit` if set, else unlimited. `false`: unlimited.",
           "$ref": "#/$defs/rate_limit"
         },
         "audit": {
@@ -170,6 +170,7 @@
     },
     "rate_limit": {
       "anyOf": [
+        { "$ref": "rate_limits.json#/$defs/policy_name" },
         {
           "type": "array",
           "minItems": 1,

@@ -90,7 +90,7 @@ So the permissions that reach binding routes are as strong as the strongest role
 
 Every credential is `Authorization: Bearer`. A value of three dot-separated segments is a JWT; anything else is sent to identity as a key, so identity alone owns the key format ([secrets](../reference/api/identity.md#secrets)).
 
-Any credential works on any route in a kind scope unless restricted: a user's JWT or personal key reaches every tree they're in (subject to key `allowed_roots` and each root's security policy), and admit picks the member for the tree in the path or root host. A service account key works only in its own tree, and never on user routes (it has no `user_id`). A personal key narrowed by `scopes` or `allowed_roots` also cannot call user routes (**403**).
+Any credential works on any route in a kind scope unless restricted: a user's JWT or personal key reaches every tree they're in (subject to key `allowed_roots` and each root's security policy), and admit picks the member for the tree in the path. A service account key works only in its own tree, and never on user routes (it has no `user_id`). A personal key narrowed by `scopes` or `allowed_roots` also cannot call user routes (**403**).
 
 **JWT.** A signed JWT access token from the configured issuer, verified against its JWKS ([`reference/idp.md`](../reference/idp.md)). The gateway reads the issuer, the subject claim (`AUTH_SUBJECT_CLAIM`), the first non-empty name claim of `AUTH_NAME_CLAIMS`, optional permission scopes (`AUTH_SCOPE_CLAIM`), and any policy claims listed in top-level `policy_claims` in config, and sends them to admit as `idp`.
 
@@ -100,7 +100,7 @@ Any credential works on any route in a kind scope unless restricted: a user's JW
 
 Every route, in order:
 
-1. **Match.** Unmatched → **404**. Take the chain params from the path (and, when the root kind sets `host`, resolve the root from the matching subdomain), root first (`{organization}`, `{project}`).
+1. **Match.** Unmatched → **404**. Take the chain params from the path, root first (`{organization}`, `{project}`).
 2. **Authenticate and admit.** Verify the JWT, or take the key, then admit from cache when possible ([admit](../reference/api/internal.md#what-the-gateway-answers)). A missing or locally refused JWT → **401**. `valid: false` (the credential itself is bad) → **401**. On a user route, a service account or narrowed personal key → **403**. On a kind route, if the root's `allowed_cidrs` excludes the client IP, or admit finds no active member (the node doesn't exist, the caller isn't in the tree, or the root's security policy rejected the credential) → **403** "permission denied, or it may not exist".
 3. **Permissions / authorizer.** On a kind route, `any_member` passes once admitted. Otherwise, narrow by credential scopes (if any), and check either built-in RBAC permissions (`*` matches any permission) or the configured top-level `authorizer` (using the route's `resource` template when set, or the route's target node). Denied → **403** "permission denied, or it may not exist", with `permissions` in `details`. Authorizer error/timeout → **503**.
 4. **Rate limit.** When rate limiting is enabled and the route has policies, every policy on the route is checked at once (using the root's `rate_limit_tier` override when present) and counted only if all pass ([rate limits](../reference/config/rate-limits.md)). Otherwise **429**.

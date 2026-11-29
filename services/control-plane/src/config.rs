@@ -55,13 +55,29 @@ fn default_deletion_grace() -> String {
 #[serde(deny_unknown_fields)]
 pub struct Defaults {
     /// The policies of every route that names none, and what the gateway
-    /// counts `/access/routes` against.
-    #[serde(default)]
+    /// counts `/access/routes` against. Accepts a single policy name or list.
+    #[serde(default, deserialize_with = "deserialize_policy_list")]
     pub rate_limit: Vec<String>,
     #[serde(default)]
     pub timeouts: Timeouts,
     #[serde(default)]
     pub max_body_bytes: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StringOrList {
+    Single(String),
+    List(Vec<String>),
+}
+
+fn deserialize_policy_list<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<String>, D::Error> {
+    match StringOrList::deserialize(d)? {
+        StringOrList::Single(s) => Ok(vec![s]),
+        StringOrList::List(list) => Ok(list),
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -121,9 +137,6 @@ pub struct Kind {
     /// Sent only when off, so a reader takes a missing value as on.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub bind_creator: bool,
-    /// Optional hostname template on a root kind: `{<kind>}.<domain>`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host: Option<String>,
 }
 
 fn yes() -> bool {
@@ -149,14 +162,6 @@ impl Kind {
             .rsplit_once('{')
             .map(|(_, p)| p.trim_end_matches('}'))
             .unwrap_or_default()
-    }
-
-    /// For `host: "{organization}.api.example.com"`, returns `("organization", ".api.example.com")`.
-    pub fn host_parts(&self) -> Option<(&str, &str)> {
-        let host = self.host.as_deref()?;
-        let rest = host.strip_prefix('{')?;
-        let (param, suffix) = rest.split_once('}')?;
-        Some((param, suffix))
     }
 }
 
@@ -360,7 +365,7 @@ pub enum Keyword {
     AnyMember,
 }
 
-/// `rate_limit`: policy names, or `false` for none.
+/// `rate_limit`: a policy name, list of policy names, or `false` for none.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(untagged)]
 pub enum RateLimit {
@@ -372,6 +377,7 @@ pub enum RateLimit {
 #[serde(untagged)]
 enum RateLimitRaw {
     Flag(bool),
+    Single(String),
     Policies(Vec<String>),
 }
 
@@ -380,8 +386,9 @@ impl<'de> serde::Deserialize<'de> for RateLimit {
         match RateLimitRaw::deserialize(d)? {
             RateLimitRaw::Flag(false) => Ok(RateLimit::Off(false)),
             RateLimitRaw::Flag(true) => Err(serde::de::Error::custom(
-                "rate_limit must be a list of policies or false",
+                "rate_limit must be a policy name, list of policies, or false",
             )),
+            RateLimitRaw::Single(s) => Ok(RateLimit::Policies(vec![s])),
             RateLimitRaw::Policies(p) => Ok(RateLimit::Policies(p)),
         }
     }

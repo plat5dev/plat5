@@ -6,7 +6,7 @@ use arc_swap::ArcSwap;
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::{Client, RedisError, Script};
 use std::sync::LazyLock;
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 use tracing::{info, warn};
 
 use crate::metrics;
@@ -102,17 +102,19 @@ impl RateLimiter {
             reconnect: Arc::new(Notify::new()),
             key_prefix,
         });
-        spawn_reconnect_loop(&inner, &tokio::runtime::Handle::current());
+        let (_tx, rx) = watch::channel(false);
+        spawn_reconnect_loop(&inner, &tokio::runtime::Handle::current(), rx);
         Ok(Self { inner: Some(inner) })
     }
 
     /// Validate `url` eagerly and attempt an initial connect. If Valkey is
     /// unreachable at boot, starts degraded (failing open) and reconnects in
-    /// the background on `runtime`.
+    /// the background on `runtime` until `shutdown` becomes `true`.
     pub async fn connect_or_start(
         url: &str,
         key_prefix: String,
         runtime: &tokio::runtime::Handle,
+        shutdown: watch::Receiver<bool>,
     ) -> Result<Self, RedisError> {
         ensure_rustls_provider();
         let client = Client::open(url)?;
@@ -137,7 +139,7 @@ impl RateLimiter {
             reconnect: Arc::new(Notify::new()),
             key_prefix,
         });
-        spawn_reconnect_loop(&inner, runtime);
+        spawn_reconnect_loop(&inner, runtime, shutdown);
         if !up {
             inner.reconnect.notify_one();
         }
@@ -234,7 +236,18 @@ fn note_disconnect(inner: &Arc<Inner>, err: &RedisError) {
     }
 }
 
-fn spawn_reconnect_loop(inner: &Arc<Inner>, runtime: &tokio::runtime::Handle) {
+async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
+    }
+    let _ = shutdown.wait_for(|&stopped| stopped).await;
+}
+
+fn spawn_reconnect_loop(
+    inner: &Arc<Inner>,
+    runtime: &tokio::runtime::Handle,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let weak = Arc::downgrade(inner);
     let reconnect = Arc::clone(&inner.reconnect);
     runtime.spawn(async move {
@@ -244,21 +257,37 @@ fn spawn_reconnect_loop(inner: &Arc<Inner>, runtime: &tokio::runtime::Handle) {
                 None => return,
             };
             if is_up {
-                reconnect.notified().await;
+                tokio::select! {
+                    biased;
+                    _ = wait_shutdown(&mut shutdown) => return,
+                    _ = reconnect.notified() => {}
+                }
                 continue;
             }
             let mut attempt = 0usize;
             loop {
                 let delay = RECONNECT_BACKOFF[attempt.min(RECONNECT_BACKOFF.len() - 1)];
                 attempt = attempt.saturating_add(1);
-                tokio::time::sleep(delay).await;
+                let stopped = tokio::select! {
+                    biased;
+                    _ = wait_shutdown(&mut shutdown) => true,
+                    _ = tokio::time::sleep(delay) => false,
+                };
+                if stopped {
+                    return;
+                }
                 let Some(inner) = weak.upgrade() else {
                     return;
                 };
                 if inner.up.load(Ordering::Acquire) {
                     break;
                 }
-                match open_manager(inner.client.clone()).await {
+                let opened = tokio::select! {
+                    biased;
+                    _ = wait_shutdown(&mut shutdown) => return,
+                    res = open_manager(inner.client.clone()) => res,
+                };
+                match opened {
                     Ok(mut conn) => {
                         if redis::cmd("PING")
                             .query_async::<String>(&mut conn)
@@ -461,10 +490,12 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         drop(listener);
 
+        let (_tx, rx) = watch::channel(false);
         let limiter = RateLimiter::connect_or_start(
             &format!("rediss://{addr}"),
             DEFAULT_KEY_PREFIX.to_string(),
             &tokio::runtime::Handle::current(),
+            rx,
         )
         .await
         .expect("rediss:// URL should be accepted by redis client");
@@ -546,10 +577,12 @@ mod tests {
             }
         });
 
+        let (_tx, rx) = watch::channel(false);
         let limiter = RateLimiter::connect_or_start(
             &format!("redis://{addr}"),
             DEFAULT_KEY_PREFIX.to_string(),
             &tokio::runtime::Handle::current(),
+            rx,
         )
         .await
         .expect("connect_or_start succeeds even when valkey is down");

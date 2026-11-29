@@ -12,8 +12,7 @@ use serde_json::{json, Value};
 
 use super::*;
 use crate::auth::admit::tests::{
-    admitted, invalid, not_in_tree, user, user_route_forbidden, FakeAdmit,
-    KEY_ID, MEMBER, USER,
+    admitted, invalid, not_in_tree, user, user_route_forbidden, FakeAdmit, KEY_ID, MEMBER, USER,
 };
 use crate::auth::admit::AdmitAnswer;
 use crate::control_plane::{build, Snapshot};
@@ -1029,7 +1028,6 @@ async fn run_checks(
             credential,
             &checks(list),
             IP,
-            None,
         )
         .await
         .map(|c| c.allowed)
@@ -1391,7 +1389,6 @@ async fn route_checks_count_the_defaults_once_a_call_per_credential() {
                 &credential,
                 &checks(&three),
                 IP,
-                None,
             )
             .await
         }
@@ -1575,7 +1572,6 @@ async fn rate_limiting_fails_open_when_valkey_is_unavailable() {
                 path: "/health".into(),
             }],
             "198.51.100.1",
-            None,
         )
         .await
         .expect("route checks fail open");
@@ -1595,11 +1591,7 @@ async fn a_scoped_personal_key_on_a_user_route_is_403_and_false_in_route_checks(
     let body = rejection.body(&me.route);
     assert_eq!(
         (body.code.as_str(), body.message.as_str(), body.details),
-        (
-            "FORBIDDEN",
-            "This credential can't use user routes.",
-            None
-        )
+        ("FORBIDDEN", "This credential can't use user routes.", None)
     );
     assert!(h.counter.buckets().is_empty());
 
@@ -1641,11 +1633,7 @@ async fn a_scoped_jwt_on_a_user_route_is_403_and_false_in_route_checks() {
     let body = rejection.body(&me.route);
     assert_eq!(
         (body.code.as_str(), body.message.as_str(), body.details),
-        (
-            "FORBIDDEN",
-            "This credential can't use user routes.",
-            None
-        )
+        ("FORBIDDEN", "This credential can't use user routes.", None)
     );
     assert!(h.counter.buckets().is_empty());
 
@@ -1769,36 +1757,6 @@ async fn rate_limit_tiers_apply_per_root_tier() {
             reset_epoch: 10
         })
     );
-}
-
-#[tokio::test]
-async fn host_based_route_checks_resolve_against_request_host() {
-    let mut feed = fixture("catalog/gateway-feed.json");
-    feed["kinds"]["organization"]["host"] = json!("{organization}.api.example.com");
-    let snapshot = build(feed).unwrap();
-    let identity = ByChain::with(&[
-        ("acme", org(&["organization:read"])),
-        ("acme/web", project(&["project:read"])),
-        ("", user()),
-    ]);
-    let (p, _) = checks_pipeline(identity, AUTH_FAILURE);
-    let checked = p
-        .check_routes(
-            &snapshot.routes,
-            &snapshot.default_policies,
-            &jwt_credential(),
-            &checks(&[
-                ("GET", "/"),
-                ("GET", "/projects/web"),
-                ("GET", "/user"),
-                ("GET", "/orgs/other"),
-            ]),
-            IP,
-            Some("acme.api.example.com"),
-        )
-        .await
-        .unwrap();
-    assert_eq!(checked.allowed, vec![true, true, true, false]);
 }
 
 #[derive(Default)]
@@ -2093,7 +2051,6 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
                 ("DELETE", "/orgs/acme/projects/web/docs/doc-2"),
             ]),
             IP,
-            None,
             "r6",
             &mut key_id,
         )
@@ -2125,7 +2082,6 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
             &AdmitCredential::Credential("bogus-attacker-token".into()),
             &checks(&[("GET", "/orgs/acme/projects/web/docs/doc-1")]),
             IP,
-            None,
             "r7",
             &mut invalid_key_id,
         )
@@ -2168,7 +2124,6 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
             &jwt_credential(),
             &checks(&[("GET", "/orgs/acme/projects/web/docs/doc-1")]),
             IP,
-            None,
             "r8a",
             &mut jwt_kid,
         )
@@ -2186,7 +2141,6 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
                 ("GET", "/orgs/other/projects/p2/docs/doc-2"),
             ]),
             IP,
-            None,
             "r8b",
             &mut jwt_kid,
         )
@@ -2220,7 +2174,6 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
             &key_credential(),
             &checks(&[("GET", "/orgs/acme/projects/web/docs/doc-1")]),
             IP,
-            None,
             "r9a",
             &mut k1,
         )
@@ -2239,7 +2192,6 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
                 ("GET", "/orgs/other/projects/p2/docs/doc-2"),
             ]),
             IP,
-            None,
             "r9b",
             &mut k2,
         )

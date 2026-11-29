@@ -11,9 +11,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
+use arc_swap::ArcSwapOption;
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::watch;
 use tokio::time::sleep;
 use tracing::{error, info, warn};
 
@@ -145,77 +146,133 @@ impl Report {
 }
 
 pub struct ControlPlane {
-    snapshot: Arc<ArcSwap<Snapshot>>,
+    snapshot: Arc<ArcSwapOption<Snapshot>>,
 }
 
 impl ControlPlane {
-    /// Waits until the first snapshot loads, retrying while the control plane
-    /// is down, then follows changes in the background.
-    pub async fn connect(base_url: &str, replica: String) -> Self {
+    /// Starts loading the first snapshot and following changes in the background.
+    /// Until the first snapshot arrives, `snapshot()` holds `None` so health
+    /// probes can bind immediately (`/health/live` 200, `/health/ready` 503).
+    pub fn start(
+        base_url: &str,
+        replica: String,
+        runtime: &tokio::runtime::Handle,
+        shutdown: watch::Receiver<bool>,
+    ) -> Self {
         let client = Client::new(base_url);
-        let mut report = Report::new(replica);
-        let mut retry = Duration::from_secs(1);
-        let first = loop {
-            // After a refusal, wait for a newer revision.
-            let after = report.refused.as_ref().map(|(r, _)| *r);
-            match client.fetch(&report.query(after)).await {
-                Ok(Some(feed)) => match revision_of(&feed) {
-                    Some(revision) => match build(feed) {
-                        Ok(snapshot) => break snapshot,
-                        Err(e) => {
-                            if !report.refused(revision, e) {
-                                sleep(retry).await;
-                                retry = (retry * 2).min(MAX_RETRY_DELAY);
-                            }
-                        }
-                    },
-                    None => {
-                        error!("control-plane answer has no revision; retrying");
-                        sleep(retry).await;
-                        retry = (retry * 2).min(MAX_RETRY_DELAY);
-                    }
-                },
-                Ok(None) => {
-                    retry = Duration::from_secs(1);
-                }
-                Err(e) => {
-                    warn!(error = %e, "waiting for the control plane");
-                    sleep(retry).await;
-                    retry = (retry * 2).min(MAX_RETRY_DELAY);
-                }
-            }
-        };
-        report.loaded(first.revision);
-        info!(
-            revision = first.revision,
-            routes = first.routes.route_count(),
-            "control-plane snapshot loaded"
-        );
-
-        let snapshot = Arc::new(ArcSwap::from_pointee(first));
+        let report = Report::new(replica);
+        let snapshot = Arc::new(ArcSwapOption::empty());
         let follower = snapshot.clone();
-        tokio::spawn(async move { follow(client, report, follower).await });
+        runtime.spawn(async move { run(client, report, follower, shutdown).await });
         Self { snapshot }
     }
 
-    pub fn snapshot(&self) -> Arc<ArcSwap<Snapshot>> {
+    pub fn snapshot(&self) -> Arc<ArcSwapOption<Snapshot>> {
         self.snapshot.clone()
     }
 }
 
+async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
+    }
+    let _ = shutdown.wait_for(|&stopped| stopped).await;
+}
+
+async fn sleep_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        biased;
+        _ = wait_shutdown(shutdown) => true,
+        _ = sleep(delay) => false,
+    }
+}
+
+async fn run(
+    client: Client,
+    mut report: Report,
+    snapshot: Arc<ArcSwapOption<Snapshot>>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut retry = Duration::from_secs(1);
+    let first = loop {
+        // After a refusal, wait for a newer revision.
+        let after = report.refused.as_ref().map(|(r, _)| *r);
+        let query = report.query(after);
+        let fetched = tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut shutdown) => return,
+            res = client.fetch(&query) => res,
+        };
+        match fetched {
+            Ok(Some(feed)) => match revision_of(&feed) {
+                Some(revision) => match build(feed) {
+                    Ok(snapshot) => break snapshot,
+                    Err(e) => {
+                        if !report.refused(revision, e) {
+                            if sleep_or_shutdown(retry, &mut shutdown).await {
+                                return;
+                            }
+                            retry = (retry * 2).min(MAX_RETRY_DELAY);
+                        }
+                    }
+                },
+                None => {
+                    error!("control-plane answer has no revision; retrying");
+                    if sleep_or_shutdown(retry, &mut shutdown).await {
+                        return;
+                    }
+                    retry = (retry * 2).min(MAX_RETRY_DELAY);
+                }
+            },
+            Ok(None) => {
+                retry = Duration::from_secs(1);
+            }
+            Err(e) => {
+                warn!(error = %e, "waiting for the control plane");
+                if sleep_or_shutdown(retry, &mut shutdown).await {
+                    return;
+                }
+                retry = (retry * 2).min(MAX_RETRY_DELAY);
+            }
+        }
+    };
+    report.loaded(first.revision);
+    info!(
+        revision = first.revision,
+        routes = first.routes.route_count(),
+        "control-plane snapshot loaded"
+    );
+    snapshot.store(Some(Arc::new(first)));
+
+    follow(client, report, snapshot, shutdown).await;
+}
+
 /// Long-polls for each newer revision. A refused snapshot is skipped (the current
 /// one stays) and the cursor moves past it, so the next change is still picked up.
-async fn follow(client: Client, mut report: Report, snapshot: Arc<ArcSwap<Snapshot>>) {
+async fn follow(
+    client: Client,
+    mut report: Report,
+    snapshot: Arc<ArcSwapOption<Snapshot>>,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let mut retry = Duration::from_secs(1);
     loop {
-        match client.fetch(&report.query(Some(report.cursor()))).await {
+        let query = report.query(Some(report.cursor()));
+        let fetched = tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut shutdown) => return,
+            res = client.fetch(&query) => res,
+        };
+        match fetched {
             Ok(None) => {
                 retry = Duration::from_secs(1);
             }
             Ok(Some(feed)) => {
                 let Some(revision) = revision_of(&feed) else {
                     error!("control-plane answer has no revision; keeping current routes");
-                    sleep(retry).await;
+                    if sleep_or_shutdown(retry, &mut shutdown).await {
+                        return;
+                    }
                     retry = (retry * 2).min(MAX_RETRY_DELAY);
                     continue;
                 };
@@ -223,13 +280,15 @@ async fn follow(client: Client, mut report: Report, snapshot: Arc<ArcSwap<Snapsh
                     Ok(next) => {
                         retry = Duration::from_secs(1);
                         let routes = next.routes.route_count();
-                        snapshot.store(Arc::new(next));
+                        snapshot.store(Some(Arc::new(next)));
                         report.loaded(revision);
                         info!(revision, routes, "control-plane snapshot reloaded");
                     }
                     Err(e) => {
                         if !report.refused(revision, e) {
-                            sleep(retry).await;
+                            if sleep_or_shutdown(retry, &mut shutdown).await {
+                                return;
+                            }
                             retry = (retry * 2).min(MAX_RETRY_DELAY);
                         }
                     }
@@ -237,7 +296,9 @@ async fn follow(client: Client, mut report: Report, snapshot: Arc<ArcSwap<Snapsh
             }
             Err(e) => {
                 warn!(error = %e, "control-plane poll failed; keeping current routes");
-                sleep(retry).await;
+                if sleep_or_shutdown(retry, &mut shutdown).await {
+                    return;
+                }
                 retry = (retry * 2).min(MAX_RETRY_DELAY);
             }
         }

@@ -36,7 +36,7 @@ jobs:
               - '.github/workflows/ci.yml'
               - 'services/control-plane/**'
               - 'schema/**'
-              - 'docs/reference/config/**'
+              - 'docs/**'
             identity:
               - '.github/workflows/ci.yml'
               - 'services/identity/**'

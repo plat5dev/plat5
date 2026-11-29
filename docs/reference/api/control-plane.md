@@ -30,10 +30,10 @@ Configure at least one authentication mechanism at boot (both may coexist for br
 |--------|------|--------|-------|
 | `POST` | `/apply?dry_run=true` | `read` | The plan. Writes nothing |
 | `POST` | `/apply` | `apply` | Apply, with `expect`. JSON or YAML. Optional `X-Plat5-Change-Reason` (≤ 512 bytes) and `X-Plat5-Change-Ref` (≤ 256 bytes) headers |
-| `GET` | `/config` | `read` | The head revision's source, `actor`, optional `metadata`, and `revision`. **404** before the first apply |
-| `GET` | `/revisions` | `read` | History, newest first: `revision`, `created_at`, `request_id`, `summary`, verified `actor`, and optional `metadata` |
-| `GET` | `/revisions/{rev}` | `read` | That revision's source, verified `actor`, and optional `metadata` ([revisions](../../concepts/config.md#revisions)) |
-| `GET` | `/status` | `read` | <a id="status"></a>Where each reader replica stands ([below](#reader-status)) |
+| `GET` | `/config` | `read` | The head revision's raw stored source, `actor`, optional `metadata`, and `revision`. **404** before the first apply |
+| `GET` | `/revisions` | `read` | History, newest first: `{ "revisions": [...], "has_more": bool }` with `limit` (1–100, default 50) and `starting_after` (exclusive revision number). Each item carries `revision`, `created_at`, `request_id`, `summary`, verified `actor`, and optional `metadata` |
+| `GET` | `/revisions/{rev}` | `read` | That revision's raw stored source, verified `actor`, and optional `metadata` ([revisions](../../concepts/config.md#revisions)) |
+| `GET` | `/status` | `read` | <a id="status"></a>Where each gateway and identity replica stands ([below](#reader-status)) |
 | `GET` | `/auth/whoami` | `read` | Verified caller `actor` (`type`, `issuer`, `issuer_name`, `subject`) and effective `access` (`read` or `apply`) |
 | `GET` | `/auth/info` | public | Non-secret auth discovery (`methods` and configured issuers' public `cli` OAuth metadata for `plat5 login`; never exposes rules) |
 | `GET` | `/schema` | public | The JSON Schema for the config, `control_plane_auth.json`, and each document |
@@ -74,8 +74,11 @@ GET /status
   "gateway": [
     { "replica": "gw-1", "loaded": 42, "refused": null, "seen_at": "…" },
     { "replica": "gw-2", "loaded": 41, "refused": { "revision": 42, "reason": "route /orgs/{organization}/files: …" }, "seen_at": "…" }
+  ],
+  "identity": [
+    { "replica": "id-1", "loaded": 42, "refused": null, "seen_at": "…" }
   ]
 }
 ```
 
-`revision` is the head. Each gateway replica that long-polled in the last 60 seconds is listed, by its replica id ([`reference/api/internal.md`](internal.md#control-plane-feeds)), with the revision it has loaded and the last one it refused, if any, with the reason. Sorted by replica id. A replica that stops polling drops off the list after 60 seconds.
+`revision` is the head. Each gateway and identity replica that long-polled in the last 60 seconds is listed under its reader key, by its replica id ([`reference/api/internal.md`](internal.md#control-plane-feeds)), with the revision it has loaded and the last one it refused, if any, with the reason. Sorted by replica id. A replica that stops polling drops off the list after 60 seconds.

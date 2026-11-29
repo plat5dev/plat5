@@ -13,13 +13,7 @@ use tracing::info;
 use crate::served::Served;
 
 const SCHEMA: &str = "control_plane";
-const MIGRATIONS: &[(&str, &str)] = &[
-    ("001_init", include_str!("../migrations/001_init.sql")),
-    (
-        "002_revision_attribution",
-        include_str!("../migrations/002_revision_attribution.sql"),
-    ),
-];
+const MIGRATIONS: &[(&str, &str)] = &[("001_init", include_str!("../migrations/001_init.sql"))];
 
 #[derive(Clone)]
 pub struct Store {
@@ -316,18 +310,45 @@ impl Store {
         Ok(next)
     }
 
-    /// History, newest first, without the configs.
-    pub async fn revisions(&self) -> Result<Vec<Revision>, StoreError> {
-        let rows: Vec<SummaryRevisionRow> = sqlx::query_as(
-            "SELECT revision, summary, request_id, created_at,
-                    actor_type, actor_issuer, actor_issuer_name, actor_subject,
-                    change_reason, change_ref
-             FROM config_revisions ORDER BY revision DESC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
+    /// History, newest first, without the configs. Cursor pagination via
+    /// `limit` and optional `starting_after` (exclusive upper bound on revision).
+    pub async fn revisions(
+        &self,
+        limit: i64,
+        starting_after: Option<i64>,
+    ) -> Result<(Vec<Revision>, bool), StoreError> {
+        let fetch = limit + 1;
+        let rows: Vec<SummaryRevisionRow> = if let Some(cursor) = starting_after {
+            sqlx::query_as(
+                "SELECT revision, summary, request_id, created_at,
+                        actor_type, actor_issuer, actor_issuer_name, actor_subject,
+                        change_reason, change_ref
+                 FROM config_revisions
+                 WHERE revision < $1
+                 ORDER BY revision DESC
+                 LIMIT $2",
+            )
+            .bind(cursor)
+            .bind(fetch)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query_as(
+                "SELECT revision, summary, request_id, created_at,
+                        actor_type, actor_issuer, actor_issuer_name, actor_subject,
+                        change_reason, change_ref
+                 FROM config_revisions
+                 ORDER BY revision DESC
+                 LIMIT $1",
+            )
+            .bind(fetch)
+            .fetch_all(&self.pool)
+            .await?
+        };
+        let has_more = (rows.len() as i64) > limit;
+        let revisions = rows
             .into_iter()
+            .take(limit as usize)
             .map(
                 |(
                     revision,
@@ -350,7 +371,8 @@ impl Store {
                     metadata: build_metadata(change_reason, change_ref),
                 },
             )
-            .collect())
+            .collect();
+        Ok((revisions, has_more))
     }
 
     pub async fn revision(&self, revision: i64) -> Result<Option<Revision>, StoreError> {
@@ -387,14 +409,15 @@ impl Store {
         ))
     }
 
-    /// Keeps a gateway replica's latest report, seen now.
-    pub async fn report(&self, report: &Report) -> Result<(), StoreError> {
+    /// Keeps a reader replica's latest report, seen now.
+    pub async fn report(&self, reader: Reader, report: &Report) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT INTO gateway_replicas (replica, loaded, refused, reason, seen_at)
-             VALUES ($1, $2, $3, $4, now())
-             ON CONFLICT (replica) DO UPDATE
-             SET loaded = $2, refused = $3, reason = $4, seen_at = now()",
+            "INSERT INTO reader_replicas (reader, replica, loaded, refused, reason, seen_at)
+             VALUES ($1, $2, $3, $4, $5, now())
+             ON CONFLICT (reader, replica) DO UPDATE
+             SET loaded = $3, refused = $4, reason = $5, seen_at = now()",
         )
+        .bind(reader.column())
         .bind(&report.replica)
         .bind(report.loaded)
         .bind(report.refused)
@@ -404,14 +427,19 @@ impl Store {
         Ok(())
     }
 
-    /// The gateway replicas that reported in the last `within_secs` seconds,
-    /// by replica id.
-    pub async fn replicas(&self, within_secs: i64) -> Result<Vec<Replica>, StoreError> {
+    /// Replicas of `reader` that reported in the last `within_secs` seconds,
+    /// ordered by replica id.
+    pub async fn replicas(
+        &self,
+        reader: Reader,
+        within_secs: i64,
+    ) -> Result<Vec<Replica>, StoreError> {
         let rows: Vec<ReplicaRow> = sqlx::query_as(
-            "SELECT replica, loaded, refused, reason, seen_at FROM gateway_replicas
-                 WHERE seen_at > now() - make_interval(secs => $1)
+            "SELECT replica, loaded, refused, reason, seen_at FROM reader_replicas
+                 WHERE reader = $1 AND seen_at > now() - make_interval(secs => $2)
                  ORDER BY replica",
         )
+        .bind(reader.column())
         .bind(within_secs as f64)
         .fetch_all(&self.pool)
         .await?;
@@ -429,10 +457,10 @@ impl Store {
             .collect())
     }
 
-    /// Deletes gateway replica reports older than an hour.
+    /// Deletes reader replica reports older than an hour.
     pub async fn prune_stale_replicas(&self) -> Result<u64, StoreError> {
         let result =
-            sqlx::query("DELETE FROM gateway_replicas WHERE seen_at < now() - interval '1 hour'")
+            sqlx::query("DELETE FROM reader_replicas WHERE seen_at < now() - interval '1 hour'")
                 .execute(&self.pool)
                 .await?;
         Ok(result.rows_affected())

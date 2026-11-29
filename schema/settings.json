@@ -42,11 +42,16 @@
       "properties": {
         "rate_limit": {
           "title": "rate_limit",
-          "description": "One or more policies from `rate_limits`, unique, none with `count_at`: what a route without `rate_limit` uses, and what the gateway counts `/access/routes` against ([rate limits](rate-limits.md#on-a-route)). Omitted: routes without `rate_limit` are unlimited.",
-          "type": "array",
-          "minItems": 1,
-          "uniqueItems": true,
-          "items": { "$ref": "rate_limits.json#/$defs/policy_name" }
+          "description": "One or more policies from `rate_limits` (single policy name or list), unique, none with `count_at`: what a route without `rate_limit` uses, and what the gateway counts `/access/routes` against ([rate limits](rate-limits.md#on-a-route)). Omitted: routes without `rate_limit` are unlimited.",
+          "oneOf": [
+            { "$ref": "rate_limits.json#/$defs/policy_name" },
+            {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "$ref": "rate_limits.json#/$defs/policy_name" }
+            }
+          ]
         },
         "timeouts": {
           "title": "timeouts",

@@ -155,18 +155,16 @@ pub async fn build_and_store_upstream_peer(
         );
         return Err(UpstreamError::BadUpstream);
     };
-    if upstream.tls {
-        if let Err(err) = session
-            .req_header_mut()
-            .insert_header("Host", upstream.host_header())
-        {
-            warn!(
-                error_type = ErrorKind::Internal.as_str(),
-                error_message = %err,
-                "failed to set upstream Host header"
-            );
-            return Err(UpstreamError::Internal);
-        }
+    if let Err(err) = session
+        .req_header_mut()
+        .insert_header("Host", upstream.host_header())
+    {
+        warn!(
+            error_type = ErrorKind::Internal.as_str(),
+            error_message = %err,
+            "failed to set upstream Host header"
+        );
+        return Err(UpstreamError::Internal);
     }
     info!(route = %route.path, upstream = %peer_addr, tls = upstream.tls, "forwarding request to upstream");
     let sni = if upstream.tls {

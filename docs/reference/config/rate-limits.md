@@ -32,7 +32,7 @@ defaults:
 
 ## On a route
 
-A route's `rate_limit` is a list of policy names. Omitted, the route uses `defaults.rate_limit` if set ([settings](settings.md)), or is unlimited when `defaults.rate_limit` is omitted. A route that should be unlimited even when `defaults.rate_limit` is set says `rate_limit: false`.
+A route's `rate_limit` is a single policy name (shorthand for `[name]`) or a list of policy names. Omitted, the route uses `defaults.rate_limit` if set ([settings](settings.md)), or is unlimited when `defaults.rate_limit` is omitted. A route that should be unlimited even when `defaults.rate_limit` is set says `rate_limit: false`.
 
 Each policy `defaults.rate_limit` names must have no `count_at`: defaults apply to routes in every scope, and `user` or `public` routes have no node to count at (**422** otherwise).
 

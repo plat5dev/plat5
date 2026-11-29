@@ -397,6 +397,22 @@ func getEnv(key, fallback string) string {
 	return fallback
 }
 
+// ServiceInstanceID returns this replica's id: service.instance.id from
+// OTEL_RESOURCE_ATTRIBUTES, else HOSTNAME, else "identity-local".
+func ServiceInstanceID() string {
+	if raw := strings.TrimSpace(os.Getenv("OTEL_RESOURCE_ATTRIBUTES")); raw != "" {
+		for _, entry := range strings.Split(raw, ",") {
+			key, val, ok := strings.Cut(entry, "=")
+			if ok && strings.TrimSpace(key) == "service.instance.id" {
+				if v := strings.TrimSpace(val); v != "" {
+					return v
+				}
+			}
+		}
+	}
+	return getEnv("HOSTNAME", serviceName+"-local")
+}
+
 // samplerRatio is OTEL_TRACES_SAMPLER_RATIO: unset is 1, else a number from 0 to 1.
 func samplerRatio() (float64, error) {
 	v := strings.TrimSpace(os.Getenv("OTEL_TRACES_SAMPLER_RATIO"))

@@ -95,6 +95,8 @@ pub enum AuditMode {
     Sync,
     /// Forward immediately; one completed event queued after the response.
     Async,
+    /// No audit writes or waits.
+    Off,
 }
 
 impl AuditMode {
@@ -102,6 +104,7 @@ impl AuditMode {
         match self {
             AuditMode::Sync => "sync",
             AuditMode::Async => "async",
+            AuditMode::Off => "off",
         }
     }
 }
@@ -287,12 +290,15 @@ impl Audit {
         Self { inner: None }
     }
 
-    /// On when `base_url` is set. Background writes run on `runtime`, with their own client.
+    /// On when `mode != Off` and `base_url` is set. Background writes run on `runtime`, with their own client.
     pub fn new(
         base_url: Option<String>,
         mode: AuditMode,
         runtime: &tokio::runtime::Handle,
     ) -> Self {
+        if mode == AuditMode::Off {
+            return Self::off();
+        }
         let Some(base_url) = base_url else {
             return Self::off();
         };

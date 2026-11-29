@@ -12,7 +12,7 @@ use crate::error::ApiError;
 use crate::pipeline::{parse_checks, GatewayPipeline, Rejection, MAX_CHECKS_BODY};
 
 use super::context::GatewayContext;
-use super::{client_ip, request_host, response, Gateway, ROUTE_CHECKS_PATH};
+use super::{client_ip, response, Gateway, ROUTE_CHECKS_PATH};
 
 impl Gateway {
     /// Route checks (docs/reference/gateway.md#route-checks): the credential as
@@ -89,7 +89,6 @@ impl Gateway {
         };
 
         let ip = client_ip(session, &self.trusted_proxies);
-        let host = request_host(session.req_header()).map(str::to_string);
         let checked = self
             .pipeline
             .check_routes_with_authorizer(
@@ -99,7 +98,6 @@ impl Gateway {
                 &credential,
                 &checks,
                 &ip,
-                host.as_deref(),
                 ctx.request_id.as_deref().unwrap_or(""),
                 &mut ctx.credential.key_id,
             )

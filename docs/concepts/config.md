@@ -53,7 +53,7 @@ services:
 
 **The config is the whole desired state.** Each apply replaces everything: a service missing from `services` is removed, and the plan shows it. There is no per-document or per-service write, because rules tie kinds, roles and routes together.
 
-The config is parsed strictly everywhere: any unknown key is **422** at apply, in a plan, and on readback. A stored source the running version can't read fails loudly rather than silently dropping fields.
+The config is parsed strictly at apply and dry run: any unknown key is **422**. Historical revisions returned by `GET /config` and `GET /revisions/{rev}` are returned as stored so operators can still inspect or roll back revisions written by an older version.
 
 Identity's and audit's public routes are ordinary entries under `services` — the control plane adds no hidden routes to them ([reference routes](../reference/config/generated-routes.md)).
 
@@ -61,7 +61,7 @@ Identity's and audit's public routes are ordinary entries under `services` — t
 
 The control plane is the one validator: it checks the schema, then these rules, on every apply. The gateway and identity trust what it serves and don't check it again. Each error names the field path, such as `services.api.scopes.project.routes[2].path` or `kinds.project.parent`.
 
-1. Every `parent` is a kind, and there are no cycles. Kind names are lowercase identifiers and not `public`, `member` or `user`. `host` is only on root kinds and must be unique across roots.
+1. Every `parent` is a kind, and there are no cycles. Kind names are lowercase identifiers and not `public`, `member` or `user`.
 2. Either `roles` + `creator_role` (built-in RBAC) or `authorizer` (external AuthZEN PDP) is declared, never both (`custom_roles` requires built-in RBAC mode). In built-in RBAC mode, every `bindable_at` kind (on roles and `custom_roles.permissions` metadata) exists, every role in `includes` exists without cycles, and `creator_role` is bindable at every kind.
 3. Every route's scope is a kind, `user` or `public`, and its path, methods, `permissions`, `resource`, and upstream follow the [route rules](../reference/config/services.md#validation).
 4. Route `resource: { type, id }` templates require top-level `authorizer` (and `permissions != "any_member"`), and every `{placeholder}` in `resource.id` must exist in the route's scope/path.
@@ -178,12 +178,12 @@ The gateway and identity long-poll the control plane's feeds ([`reference/api/in
 
 | | Gateway | Identity |
 |--|--|--|
-| Boot | Waits for the first snapshot; retries while the control plane is down. Does not listen until it has one | Same |
+| Boot | Binds `/health/*` immediately (`ready` is **503** until first snapshot and JWKS load); public routes answer **503** until the first snapshot arrives | Binds `/health/*` immediately (`ready` is **503** until Postgres and the first snapshot load); public port binds once the first snapshot arrives |
 | Running | Long-polls; swaps routes, kinds, and rate limits whole on each change | Long-polls; swaps settings, kinds and roles whole on each change |
 | Control plane down | Keeps serving the last snapshot | Keeps serving the last snapshot |
-| A snapshot it can't parse or build | Keeps the current one, logs, counts it, and reports the refusal and its reason on its next poll | Keeps the current one, logs, and moves its cursor past it |
+| A snapshot it can't parse or build | Keeps the current one, logs, counts it, and reports the refusal and its reason on its next poll | Keeps the current one, logs, moves its cursor past it, and reports the refusal and its reason on its next poll |
 
-Each gateway replica reports the revision it loaded, or the one it refused and why, on every long poll, so the control plane knows where each replica stands ([`reference/api/control-plane.md`](../reference/api/control-plane.md#status)).
+Each gateway and identity replica reports the revision it loaded, or the one it refused and why, on every long poll, so the control plane knows where each replica stands ([`reference/api/control-plane.md`](../reference/api/control-plane.md#status)).
 
 A reader never treats "nothing loaded" as an empty state: no routes would answer **404** for everything, and no roles would grant nothing to everyone.
 

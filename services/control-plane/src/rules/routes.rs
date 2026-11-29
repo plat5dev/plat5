@@ -261,11 +261,7 @@ fn matches_reserved(candidate: &str, reserved: &str) -> bool {
 
 /// Rule 4, for the gateway's own path: no route, in any method, matches
 /// `/access/routes` (including host-relative paths under a root with `host`).
-pub(super) fn check_route_checks(
-    config: &Config,
-    routes: &[ExpandedRoute],
-    errs: &mut Vec<FieldError>,
-) {
+pub(super) fn check_route_checks(routes: &[ExpandedRoute], errs: &mut Vec<FieldError>) {
     let path = crate::config::ROUTE_CHECKS_PATH;
     for route in routes {
         if matches_reserved(&route.path, path) {
@@ -276,29 +272,6 @@ pub(super) fn check_route_checks(
                     route.method, route.path
                 ),
             ));
-            continue;
-        }
-        // When the root kind uses subdomain host routing, the gateway strips the
-        // root path prefix and matches the remainder against `/access/routes` first.
-        if config.kinds.contains_key(&route.scope) {
-            let chain = config.chain(&route.scope);
-            if let Some(root_name) = chain.first() {
-                if let Some(root_kind) = config.kinds.get(root_name) {
-                    if root_kind.host.is_some() {
-                        if let Some(rel) = route.path.strip_prefix(&root_kind.path) {
-                            if !rel.is_empty() && matches_reserved(rel, path) {
-                                errs.push(FieldError::new(
-                                    route.at.clone(),
-                                    format!(
-                                        "{} {} matches {path} under host routing for {root_name}, which is reserved for gateway route checks",
-                                        route.method, route.path
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 }

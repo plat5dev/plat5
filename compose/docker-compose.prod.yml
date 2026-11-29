@@ -68,6 +68,7 @@ services:
       OTEL_SERVICE_NAME: control-plane
       OTEL_RESOURCE_ATTRIBUTES: service.namespace=edge,deployment.environment=prod
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_METRIC_EXPORT_INTERVAL: ${OTEL_METRIC_EXPORT_INTERVAL:-}
     networks:
       - plat5
     depends_on:
@@ -121,6 +122,7 @@ services:
       OTEL_SERVICE_NAME: gateway
       OTEL_RESOURCE_ATTRIBUTES: service.namespace=edge,deployment.environment=prod
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_METRIC_EXPORT_INTERVAL: ${OTEL_METRIC_EXPORT_INTERVAL:-}
     networks:
       - plat5
     depends_on:
@@ -155,6 +157,7 @@ services:
       OTEL_SERVICE_NAME: identity
       OTEL_RESOURCE_ATTRIBUTES: service.namespace=identity,deployment.environment=prod
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_METRIC_EXPORT_INTERVAL: ${OTEL_METRIC_EXPORT_INTERVAL:-}
     networks:
       - plat5
     depends_on:
@@ -197,6 +200,7 @@ services:
       OTEL_SERVICE_NAME: audit
       OTEL_RESOURCE_ATTRIBUTES: service.namespace=audit,deployment.environment=prod
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_METRIC_EXPORT_INTERVAL: ${OTEL_METRIC_EXPORT_INTERVAL:-}
     networks:
       - plat5
     depends_on:

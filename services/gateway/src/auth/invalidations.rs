@@ -14,6 +14,7 @@ use std::time::Duration;
 use moka::future::Cache;
 use moka::ops::compute::Op;
 use serde::Deserialize;
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::auth::admit::{AdmitAnswer, AdmitCredential, AdmitRequest};
@@ -280,7 +281,12 @@ impl InvalidationTracker {
     }
 
     /// Spawns the background long-poll follower against identity's internal port.
-    pub fn spawn_follower(&self, identity_internal_url: String, runtime: &tokio::runtime::Handle) {
+    pub fn spawn_follower(
+        &self,
+        identity_internal_url: String,
+        runtime: &tokio::runtime::Handle,
+        shutdown: watch::Receiver<bool>,
+    ) {
         let tracker = self.clone();
         let base_url = format!(
             "{}/internal/admit-invalidations",
@@ -291,8 +297,23 @@ impl InvalidationTracker {
             .build()
             .expect("admit invalidation http client");
         runtime.spawn(async move {
-            follow_loop(tracker, client, base_url).await;
+            follow_loop(tracker, client, base_url, shutdown).await;
         });
+    }
+}
+
+async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
+    }
+    let _ = shutdown.wait_for(|&stopped| stopped).await;
+}
+
+async fn sleep_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        biased;
+        _ = wait_shutdown(shutdown) => true,
+        _ = tokio::time::sleep(delay) => false,
     }
 }
 
@@ -308,13 +329,23 @@ async fn bump_epoch(cache: &Cache<(EpochScope, String), i64>, key: (EpochScope, 
         .await;
 }
 
-async fn follow_loop(tracker: InvalidationTracker, client: reqwest::Client, base_url: String) {
+async fn follow_loop(
+    tracker: InvalidationTracker,
+    client: reqwest::Client,
+    base_url: String,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let mut attempt = 0usize;
     let mut disconnected_logged = false;
 
     // 1. Initial sync (no `after`) to learn current head & config_revision.
     loop {
-        match fetch_page(&client, &base_url).await {
+        let fetched = tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut shutdown) => return,
+            res = fetch_page(&client, &base_url) => res,
+        };
+        match fetched {
             Ok(Some(page)) => {
                 let head = page.head;
                 let rev = page.config_revision;
@@ -338,7 +369,9 @@ async fn follow_loop(tracker: InvalidationTracker, client: reqwest::Client, base
         }
         let delay = RETRY_BACKOFF[attempt.min(RETRY_BACKOFF.len() - 1)];
         attempt = attempt.saturating_add(1);
-        tokio::time::sleep(delay).await;
+        if sleep_or_shutdown(delay, &mut shutdown).await {
+            return;
+        }
     }
 
     // 2. Steady-state long-poll loop.
@@ -346,7 +379,12 @@ async fn follow_loop(tracker: InvalidationTracker, client: reqwest::Client, base
         let after = tracker.cursor();
         let rev = tracker.min_config_revision();
         let url = format!("{base_url}?after={after}&config_revision={rev}");
-        match fetch_page(&client, &url).await {
+        let fetched = tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut shutdown) => return,
+            res = fetch_page(&client, &url) => res,
+        };
+        match fetched {
             Ok(Some(page)) => {
                 if disconnected_logged {
                     info!(
@@ -373,7 +411,9 @@ async fn follow_loop(tracker: InvalidationTracker, client: reqwest::Client, base
                 }
                 let delay = RETRY_BACKOFF[attempt.min(RETRY_BACKOFF.len() - 1)];
                 attempt = attempt.saturating_add(1);
-                tokio::time::sleep(delay).await;
+                if sleep_or_shutdown(delay, &mut shutdown).await {
+                    return;
+                }
             }
         }
     }

@@ -25,7 +25,6 @@ kinds:
 | `path` | Required. The kind's piece of every public path: `/<collection>/{<kind name>}`, such as `/projects/{project}`. The collection has the slug shape. Plat5 joins the pieces root first, so a project's routes sit under `/orgs/{organization}/projects/{project}` |
 | `list_permission` | Required. The permission that shows a node of this kind in a list, live or deleted ([lists](../../concepts/access.md#lists)) |
 | `bind_creator` | Whether creating a node of this kind binds its creator with `creator_role` in built-in RBAC mode ([assigning](../../concepts/access.md#assigning)). Default `true`. On a root kind, a caller with `X-Plat5-User-Id` always gets a member in the new tree |
-| `host` | Optional, root kinds only. Hostname template resolving the leading subdomain label as this kind's slug or id: `{<kind name>}.<domain>`, such as `{organization}.api.example.com`. Requests to matching hosts resolve routes relative to the root alongside the path form |
 <!-- end generated -->
 
 Plat5 derives no permission names from a kind: routes name theirs literally. A kind reached through another kind's permissions says so in its routes and its `list_permission`, as `environment` does above with `project:*`.

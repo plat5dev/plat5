@@ -164,7 +164,6 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         credential: &AdmitCredential,
         checks: &[Check],
         ip: &str,
-        host: Option<&str>,
     ) -> Result<Checked, Rejection> {
         let mut key_id = None;
         self.check_routes_with_authorizer(
@@ -174,7 +173,6 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
             credential,
             checks,
             ip,
-            host,
             "",
             &mut key_id,
         )
@@ -199,7 +197,6 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         credential: &AdmitCredential,
         checks: &[Check],
         ip: &str,
-        host: Option<&str>,
         request_id: &str,
         key_id_out: &mut Option<String>,
     ) -> Result<Checked, Rejection> {
@@ -224,7 +221,6 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
                     credential,
                     authorizer.is_some(),
                     ip,
-                    host,
                     request_id,
                     key_id_out,
                     &mut credential_verified,
@@ -294,12 +290,11 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         credential: &AdmitCredential,
         external_authz: bool,
         ip: &str,
-        host: Option<&str>,
         request_id: &str,
         key_id: &mut Option<String>,
         credential_verified: &mut bool,
     ) -> Result<CheckOutcome, CheckRefused> {
-        let Some(matched) = routes.find_route_with_host(&check.path, &check.method, host) else {
+        let Some(matched) = routes.find_route(&check.path, &check.method) else {
             return Ok(CheckOutcome::Decided(false));
         };
         if matched.route.scope == Scope::Public {

@@ -1,0 +1,62 @@
+# Hot-reload development override layered onto docker-compose.prod.yml by docker-compose.yml.
+# Builds each service's `local` target, mounts source trees, and publishes dev ports (5400 / 5402).
+services:
+  control-plane:
+    build:
+      context: ../services/control-plane
+      additional_contexts:
+        schema: ../schema
+      target: local
+    # cargo-watch as PID 1 ignores SIGTERM; tini forwards stop signals.
+    init: true
+    ports:
+      - "5402:5002"
+    environment:
+      OTEL_RESOURCE_ATTRIBUTES: service.namespace=edge,deployment.environment=docker
+    volumes:
+      - ../services/control-plane/src:/app/src
+      - ../services/control-plane/migrations:/app/migrations:ro
+      - ../schema:/schema:ro
+    healthcheck:
+      start_period: 90s
+
+  gateway:
+    build:
+      context: ../services/gateway
+      target: local
+    # cargo-watch as PID 1 ignores SIGTERM; tini forwards stop signals.
+    init: true
+    ports: !override
+      - "5400:5001"
+    environment:
+      OTEL_RESOURCE_ATTRIBUTES: service.namespace=edge,deployment.environment=docker
+    volumes:
+      - ../services/gateway/src:/app/src
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      start_period: 30s
+
+  identity:
+    build:
+      context: ../services/identity
+      target: local
+    environment:
+      OTEL_RESOURCE_ATTRIBUTES: service.namespace=identity,deployment.environment=docker
+    volumes:
+      - ../services/identity:/app
+
+  audit-migrate:
+    build:
+      context: ../services/audit
+      target: prod
+
+  audit:
+    build:
+      context: ../services/audit
+      target: local
+    command: !reset []
+    environment:
+      OTEL_RESOURCE_ATTRIBUTES: service.namespace=audit,deployment.environment=docker
+    volumes:
+      - ../services/audit:/app

@@ -261,7 +261,7 @@ On `INTERNAL_PORT`. Each is one read, at one head, in one Postgres snapshot. Eac
 
 | Path | Reader | `200` body |
 |------|--------|------------|
-| `GET /internal/gateway` | gateway | `{ "revision", "kinds", "services", "rate_limits", "defaults", "policy_claims"?, "authorizer"? }`. **404** before the first apply. `kinds` carries the configured kind fields (gateway reads `parent`, `path`, and `host`). `defaults` is `{ "rate_limit" }` (empty array when `defaults.rate_limit` is unset), used to rate-limit `POST /access/routes`. `policy_claims` is included when non-empty; `authorizer` is included when top-level `authorizer` is configured |
+| `GET /internal/gateway` | gateway | `{ "revision", "kinds", "services", "rate_limits", "defaults", "policy_claims"?, "authorizer"? }`. **404** before the first apply. `kinds` carries the configured kind fields (gateway reads `parent`). `defaults` is `{ "rate_limit" }` (empty array when `defaults.rate_limit` is unset), used to rate-limit `POST /access/routes`. `policy_claims` is included when non-empty; `authorizer` is included when top-level `authorizer` is configured |
 | `GET /internal/identity` | identity | `{ "revision", "deletion_grace", "reserved_slugs", "policy_claims"?, "kinds", "roles"?, "creator_role"?, "custom_roles"?, "permission_catalog"?, "authorizer"? }`. **404** before the first apply. `kinds` carries the configured kind fields (identity reads `parent`, `list_permission`, and `bind_creator`). `policy_claims` is included when non-empty. In built-in RBAC mode, includes `roles`, `creator_role`, optional `custom_roles`, and `permission_catalog`; in external `authorizer` mode, includes `authorizer` (`{ "url", "timeout", "token_env"? }`) instead |
 
 The gateway's `services` are expanded: each service's `url`, and its own `timeouts` and `max_body_bytes` with the config's `defaults` filled in, and its `routes` as the gateway matches them, one per method:
@@ -277,13 +277,14 @@ The gateway's `services` are expanded: each service's `url`, and its own `timeou
 
 Without `after`, the answer is immediate. With `?after={revision}`, the control plane waits until the head is past `after`, for up to 25 seconds. Nothing newer in that time is **204**, and the reader asks again. A cursor ahead of the head (the store was reset) is answered at once.
 
-The gateway reports where it stands on each poll:
+Both the gateway and identity report where they stand on each poll:
 
 ```
 GET /internal/gateway?after=42&replica=gw-1&loaded=42&refused=43&reason=…
+GET /internal/identity?after=42&replica=id-1&loaded=42
 ```
 
-`replica` is the replica's id (`service.instance.id` from `OTEL_RESOURCE_ATTRIBUTES`, else the hostname), `loaded` the revision it serves (`0` before its first), and `refused` and `reason`, sent while the newest revision it was served is one it refused, why. The control plane keeps the latest report per replica for [`GET /status`](control-plane.md#reader-status).
+`replica` is the replica's id (`service.instance.id` from `OTEL_RESOURCE_ATTRIBUTES`, else the hostname), `loaded` the revision it serves (`0` before its first), and `refused` and `reason`, sent while the newest revision it was served is one it refused, why. The control plane keeps the latest report per `(reader, replica)` for [`GET /status`](control-plane.md#reader-status).
 
 Feed reads stay off traces and request metrics, like health checks. A 5xx is still logged. Each control-plane process polls the head in Postgres every second, so an apply through any replica reaches readers of every replica within about a second.
 
@@ -334,7 +335,7 @@ A gateway refusal after admit (a permission **403**, a **400** on a param, a **5
 
 ### Export
 
-Deployment-wide pull cursor feed of finalized audit events in strictly monotonic commit order, for external SIEM shipping and WORM archival (`GET {AUDIT_URL}/internal/events`).
+Deployment-wide long-polled cursor feed of finalized audit events in strictly monotonic commit order, for external SIEM shipping and WORM archival (`GET {AUDIT_URL}/internal/events`). Follows the same long-poll contract as identity's [lifecycle events](#lifecycle-events) (off traces and request metrics; only a 5xx is logged).
 
 ```
 GET /internal/events?after=40&limit=100
@@ -343,7 +344,6 @@ GET /internal/events?after=40&limit=100
   "audit_events": [
     { "seq": "41", "id": "01ja2z6q…", "occurred_at": "…", "request_id": "…", "outcome": "responded", ... }
   ],
-  "cursor": "41",
   "has_more": false
 }
 ```
@@ -354,7 +354,7 @@ GET /internal/events?after=40&limit=100
 | `limit` | Optional. Default **100**, max **1000** (over-max clamped). Below 1 or non-integer → **422** |
 
 - Only finalized events (`responded`, `rejected`, `no_response`) are exported; `pending` events appear once finalized, ordered by their finalization `seq` so slow requests that finish after faster ones are never missed.
-- Each item carries all fields of the [audit event](audit.md#event) plus `"seq"` (decimal string).
-- `cursor` is the last returned `seq` (or `after`, or `"0"` when empty). Poll again immediately while `has_more` is `true`.
+- Each item carries all fields of the [audit event](audit.md#event) plus `"seq"` (decimal string). A **200** always has at least one event; use the last item's `seq` as the next `after`.
+- When nothing newer has finalized past `after`, the server waits up to 25 seconds for a new event and answers **204 No Content** if none arrives; poll again with the same `after`.
 - An `after` past the sequence head (e.g., database reset/recreate) answers **409** `CURSOR_AHEAD` (`details: null`); reset the reader's cursor and start from the beginning. Partition pruning does not reset the sequence head.
 - Unknown or repeated query params → **422**. Postgres unavailable → **503**.

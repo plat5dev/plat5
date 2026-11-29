@@ -312,6 +312,7 @@ async fn plan_and_apply_against_postgres() {
     assert_eq!(plan["services"], gateway["services"]);
 
     let (_, revisions) = api.admin("GET", "/revisions", None).await;
+    assert_eq!(revisions["has_more"], json!(false));
     let revs: Vec<&Value> = revisions["revisions"]
         .as_array()
         .unwrap()
@@ -319,6 +320,14 @@ async fn plan_and_apply_against_postgres() {
         .map(|r| &r["revision"])
         .collect();
     assert_eq!(revs, [&json!(2), &json!(1)]);
+    let (_, page1) = api.admin("GET", "/revisions?limit=1", None).await;
+    assert_eq!(page1["has_more"], json!(true));
+    assert_eq!(page1["revisions"][0]["revision"], json!(2));
+    let (_, page2) = api
+        .admin("GET", "/revisions?limit=1&starting_after=2", None)
+        .await;
+    assert_eq!(page2["has_more"], json!(false));
+    assert_eq!(page2["revisions"][0]["revision"], json!(1));
     let (_, one) = api.admin("GET", "/revisions/1", None).await;
     assert_eq!(one["config"], first);
     assert_eq!(
@@ -364,15 +373,19 @@ async fn plan_and_apply_against_postgres() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // Gateway replicas report on their long poll; the status lists them.
+    // Gateway and identity replicas report on their long poll; /status lists both.
     let (_, status) = api.admin("GET", "/status", None).await;
-    assert_eq!(status, json!({ "revision": 2, "gateway": [] }));
+    assert_eq!(
+        status,
+        json!({ "revision": 2, "gateway": [], "identity": [] })
+    );
     let (code, _) = api
         .feed("/internal/gateway?replica=gw-2&loaded=1&refused=2&reason=route%20%2Fx%3A%20bad")
         .await;
     assert_eq!(code, StatusCode::OK);
     api.feed("/internal/gateway?replica=gw-1&loaded=1").await;
     api.feed("/internal/gateway?replica=gw-1&loaded=2").await;
+    api.feed("/internal/identity?replica=id-1&loaded=2").await;
     let (_, status) = api.admin("GET", "/status", None).await;
     assert_eq!(status["revision"], json!(2));
     let gateway = status["gateway"].as_array().unwrap();
@@ -385,6 +398,10 @@ async fn plan_and_apply_against_postgres() {
         json!({ "revision": 2, "reason": "route /x: bad" })
     );
     assert!(gateway[1]["seen_at"].is_string());
+    let identity_replicas = status["identity"].as_array().unwrap();
+    assert_eq!(identity_replicas.len(), 1);
+    assert_eq!(identity_replicas[0]["replica"], json!("id-1"));
+    assert_eq!(identity_replicas[0]["loaded"], json!(2));
 
     // Identity's and audit's routes too: their files, served as written.
     let catalog = fixtures::flat(&fixtures::dir().join("catalog/plat5.yml"));
@@ -476,8 +493,8 @@ async fn plan_and_apply_against_postgres() {
         .await;
     assert_eq!(again["revision"], json!(4));
 
-    // Unknown fields fail: in an apply and a plan, and in a stored source a
-    // pull reads.
+    // Unknown fields fail on apply and plan, while historical revisions stay
+    // readable as stored even across schema evolutions.
     let unknown = with(
         catalog.clone(),
         json!({ "bogus": 1, "expect": { "revision": 4 } }),
@@ -496,9 +513,12 @@ async fn plan_and_apply_against_postgres() {
     .execute(&pool)
     .await
     .unwrap();
-    let (status, err) = api.admin("GET", "/revisions/1", None).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
-    assert_eq!(err["error"]["code"], json!("VALIDATION_ERROR"));
+    let (status, rev1) = api.admin("GET", "/revisions/1", None).await;
+    assert_eq!(status, StatusCode::OK, "{rev1}");
+    assert_eq!(
+        rev1["config"]["kinds"]["organization"]["permission_name"],
+        json!("org")
+    );
     assert_eq!(api.admin("GET", "/config", None).await.0, StatusCode::OK);
 }
 

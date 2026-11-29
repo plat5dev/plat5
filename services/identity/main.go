@@ -58,15 +58,9 @@ func main() {
 	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Identity serves nothing until it has the control plane's config
-	// (docs/concepts/config.md#how-a-change-reaches-readers).
 	src := &feed.Source{}
-	follower := feed.NewFollower(cfg.ControlPlaneURL, src, baseLogger)
-	if err := follower.Load(runCtx); err != nil {
-		pool.Close()
-		baseLogger.Info().Err(err).Msg("stopped before config loaded")
-		return
-	}
+	follower := feed.NewFollower(cfg.ControlPlaneURL, src, baseLogger).WithReplica(telemetry.ServiceInstanceID())
+
 	pdp := access.NewHTTPPDP()
 	nodeStore := nodes.NewStore(pool)
 	memberStore := members.NewStore(pool, nodeStore, cfg.SecretBrand).WithPDP(pdp)
@@ -80,62 +74,92 @@ func main() {
 	sweeper := nodes.NewSweeper(nodeStore, baseLogger)
 	sweeper.Also("expire invites", memberStore.ExpireInvites)
 	sweeper.Also("prune admit invalidations", invalidationStore.Prune)
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		follower.Follow(runCtx)
-	}()
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		sweeper.Run(runCtx)
-	}()
 
 	nodeHandler := nodes.NewHandler(nodeStore, src)
 	memberHandler := members.NewHandler(memberStore, src)
 	rbacHandler := rbac.NewHandler(rbacStore, src)
 	accessHandler := access.NewHandler(accessStore, src)
 	lifecycleHandler := lifecycle.NewHandler(lifecycle.NewStore(pool), lifecycle.LongPollWait)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		lifecycleHandler.Follow(runCtx, lifecycle.PollInterval, baseLogger)
-	}()
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		invalidationHandler.Follow(runCtx, lifecycle.PollInterval, baseLogger)
-	}()
 
 	app := newPublicApp(telem, nodeHandler, memberHandler, rbacHandler)
 	internalApp := newInternalApp(telem, pool, src, lifecycleHandler, invalidationHandler, nodeHandler, accessHandler)
 
-	baseLogger.Info().
-		Str("port", cfg.Port).
-		Str("internal_port", cfg.InternalPort).
-		Str("secret_brand", cfg.SecretBrand).
-		Int64("revision", src.Current().Revision).
-		Msg("starting identity server")
-
+	// Bind the internal listener first so /health/live (200), /health/ready
+	// (503 until the first snapshot loads), and /metrics answer while waiting
+	// for the control plane.
 	errCh := make(chan error, 2)
 	go func() {
 		errCh <- internalApp.Listen(":" + cfg.InternalPort)
 	}()
+
+	var wg sync.WaitGroup
+	exitCode := 0
+
+	loadDone := make(chan error, 1)
 	go func() {
-		errCh <- app.Listen(":" + cfg.Port)
+		loadDone <- follower.Load(runCtx)
 	}()
 
-	exitCode := 0
+	loaded := false
 	select {
-	case <-runCtx.Done():
-		baseLogger.Info().Msg("shutdown signal received")
+	case err := <-loadDone:
+		if err != nil {
+			baseLogger.Info().Err(err).Msg("stopped before config loaded")
+		} else {
+			loaded = true
+		}
 	case err := <-errCh:
 		if err != nil {
-			baseLogger.Error().Err(err).Msg("server exited unexpectedly")
+			baseLogger.Error().Err(err).Msg("internal server exited unexpectedly")
 			exitCode = 1
 		}
 		stop()
+		<-loadDone
+	}
+
+	if loaded {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			follower.Follow(runCtx)
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sweeper.Run(runCtx)
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			lifecycleHandler.Follow(runCtx, lifecycle.PollInterval, baseLogger)
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			invalidationHandler.Follow(runCtx, lifecycle.PollInterval, baseLogger)
+		}()
+
+		baseLogger.Info().
+			Str("port", cfg.Port).
+			Str("internal_port", cfg.InternalPort).
+			Str("secret_brand", cfg.SecretBrand).
+			Int64("revision", src.Current().Revision).
+			Msg("starting identity server")
+
+		go func() {
+			errCh <- app.Listen(":" + cfg.Port)
+		}()
+
+		select {
+		case <-runCtx.Done():
+			baseLogger.Info().Msg("shutdown signal received")
+		case err := <-errCh:
+			if err != nil {
+				baseLogger.Error().Err(err).Msg("server exited unexpectedly")
+				exitCode = 1
+			}
+			stop()
+		}
 	}
 
 	stop()
@@ -143,8 +167,10 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if err := app.ShutdownWithContext(shutdownCtx); err != nil {
-		baseLogger.Error().Err(err).Msg("public server shutdown")
+	if loaded {
+		if err := app.ShutdownWithContext(shutdownCtx); err != nil {
+			baseLogger.Error().Err(err).Msg("public server shutdown")
+		}
 	}
 	if err := internalApp.ShutdownWithContext(shutdownCtx); err != nil {
 		baseLogger.Error().Err(err).Msg("internal server shutdown")
@@ -208,11 +234,18 @@ func newInternalApp(
 		return c.JSON(fiber.Map{"status": "healthy"})
 	})
 	app.Get("/metrics", adaptor.HTTPHandler(metrics.Handler()))
+	requireConfig := func(c fiber.Ctx) error {
+		if !src.Loaded() {
+			return apierrors.ServiceUnavailableError()
+		}
+		return c.Next()
+	}
+
 	// The lifecycle log and admit invalidations feed are long-polled: off traces
 	// and request metrics, like health, with only a 5xx logged. Mounted before
 	// /internal's traced group, so that group's middleware never runs for them.
 	app.Get(lifecycle.Path, middleware.FailureLogger(telem), lifecycleHandler.List)
-	app.Get(lifecycle.InvalidationsPath, middleware.FailureLogger(telem), invalidationHandler.List)
+	app.Get(lifecycle.InvalidationsPath, middleware.FailureLogger(telem), requireConfig, invalidationHandler.List)
 
 	// Health and /metrics stay off traces and HTTP RED (docs/reference/health.md).
 	// No token: internal ports are reachable only inside the deployment's
@@ -226,6 +259,7 @@ func newInternalApp(
 				otel.WithSpanNameFormatter(middleware.HTTPSpanName),
 			),
 			middleware.RequestLogger(telem),
+			requireConfig,
 		)
 	}
 	internalAPI := traced("/internal")

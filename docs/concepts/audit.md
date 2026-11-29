@@ -131,7 +131,7 @@ The event's fields and the read API: [`reference/api/audit.md`](../reference/api
 
 ## Export and retention
 
-- **Export.** `audit` exposes a deployment-wide pull cursor feed (`GET /internal/events`) on its `INTERNAL_PORT` returning finalized events in strictly monotonic commit order (`seq`). Plat5 ships no SIEM or object-storage push connectors; run a small shipper/relay against this feed to archive to WORM storage (e.g., S3 Object Lock) or forward to Datadog, Splunk, or BigQuery.
+- **Export.** `audit` exposes a deployment-wide long-polled cursor feed (`GET /internal/events`) on its `INTERNAL_PORT` returning finalized events in strictly monotonic commit order (`seq`), waiting up to 25 seconds and answering **204** when caught up. Plat5 ships no SIEM or object-storage push connectors; run a small shipper/relay against this feed to archive to WORM storage (e.g., S3 Object Lock) or forward to Datadog, Splunk, or BigQuery.
 - **Retention.** The live `audit serve` process runs as a non-deleting Postgres `Writer` role and cannot delete or truncate events. To enforce hot-store retention and GDPR storage limitation after archival, run `audit prune --before YYYY-MM` (or `--older-than <N>m`) from a scheduled job under the schema `Owner` role, which drops expired whole monthly partitions without touching live or future months.
 
 ## Not here

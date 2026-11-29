@@ -6,7 +6,7 @@ Authorization in Plat5 is all-or-nothing: a deployment uses either built-in RBAC
 
 ## 1. Topaz manifest (`topaz/manifest.yaml`)
 
-Define types matching Plat5's AuthZEN payloads (`member` subjects, node kinds, and your record types). Topaz permission identifiers cannot contain `:`, so use underscore-separated permission names (`organization_read`, `project_read`, `docs_read`, …) across your Topaz manifest, `plat5.yml` `list_permission` values, and service route files (the `go-topaz-api` starter sets `routes.permission_separator: "_"` for `plat5 routes generate`). See [`e2e/topaz/manifest.yaml`](../../e2e/topaz/manifest.yaml) for the reference:
+Define types matching Plat5's AuthZEN payloads (`member` subjects, node kinds, and your record types). Topaz permission identifiers cannot contain `:`, so use underscore-separated permission names (`organization_read`, `project_read`, `docs_read`, …) across your Topaz manifest, `plat5.yml` `list_permission` values, and service route files (the `go-topaz-documents-api` starter in [`plat5dev/templates`](https://github.com/plat5dev/templates) sets `routes.permission_separator: "_"` for `plat5 routes generate`):
 
 ```yaml
 model:
@@ -53,7 +53,7 @@ types:
       docs_delete: owner
 ```
 
-Run Topaz on your `plat5` Docker network exposing its Directory v3 + OpenID AuthZEN 1.0 HTTP gateway on `:9393` (see [`e2e/compose.topaz.yml`](../../e2e/compose.topaz.yml) and [`e2e/topaz/config.yaml`](../../e2e/topaz/config.yaml)). If Topaz requires an API key, set `TOPAZ_API_KEY` on both `gateway` and `identity`.
+Run Topaz on your `plat5` Docker network exposing its Directory v3 + OpenID AuthZEN 1.0 HTTP gateway on `:9393` (or add the `authorizer/topaz` plugin with `plat5 init` / `plat5 add`). If Topaz requires an API key, set `TOPAZ_API_KEY` on both `gateway` and `identity`.
 
 ## 2. Plat5 config (`plat5.yml` & `services/docs.yml`)
 

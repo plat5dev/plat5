@@ -17,10 +17,6 @@ pub const FILES: &[(&str, &str)] = &[
         include_str!(concat!(env!("PLAT5_SCHEMA_DIR"), "/config.json")),
     ),
     (
-        "plat5.json",
-        include_str!(concat!(env!("PLAT5_SCHEMA_DIR"), "/plat5.json")),
-    ),
-    (
         "settings.json",
         include_str!(concat!(env!("PLAT5_SCHEMA_DIR"), "/settings.json")),
     ),
@@ -171,13 +167,71 @@ pub fn field_path(instance: &Value, pointer: &str) -> String {
     out
 }
 
+/// Strips repo-relative Markdown links (`[label](relative/path.md#frag)` → `label`)
+/// from JSON Schema `description` fields served externally at `GET /schema`, keeping
+/// `http://` and `https://` links intact.
+fn strip_relative_md_links(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open_bracket) = rest.find('[') {
+        out.push_str(&rest[..open_bracket]);
+        let after_open = &rest[open_bracket + 1..];
+        let Some(close_bracket) = after_open.find("](") else {
+            out.push('[');
+            rest = after_open;
+            continue;
+        };
+        let label = &after_open[..close_bracket];
+        let after_paren = &after_open[close_bracket + 2..];
+        let Some(close_paren) = after_paren.find(')') else {
+            out.push('[');
+            rest = after_open;
+            continue;
+        };
+        let target = &after_paren[..close_paren];
+        if target.starts_with("http://") || target.starts_with("https://") {
+            out.push('[');
+            out.push_str(label);
+            out.push_str("](");
+            out.push_str(target);
+            out.push(')');
+        } else {
+            out.push_str(label);
+        }
+        rest = &after_paren[close_paren + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn sanitize_schema_descriptions(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            if let Some(Value::String(desc)) = map.get_mut("description") {
+                *desc = strip_relative_md_links(desc);
+            }
+            for val in map.values_mut() {
+                sanitize_schema_descriptions(val);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                sanitize_schema_descriptions(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Every schema file, keyed by name, for `GET /schema` (cached once).
 pub fn bundle() -> &'static Value {
     static BUNDLE: OnceLock<Value> = OnceLock::new();
     BUNDLE.get_or_init(|| {
         let mut out = Map::new();
         for (name, _) in FILES {
-            out.insert(name.to_string(), parsed(name));
+            let mut doc = parsed(name);
+            sanitize_schema_descriptions(&mut doc);
+            out.insert(name.to_string(), doc);
         }
         Value::Object(out)
     })

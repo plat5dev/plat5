@@ -24,14 +24,16 @@ Internal ports take no token: compose keeps them on the `plat5` network and publ
 
 ## Apply a config
 
-A fresh stack has no config. Identity and the gateway wait for the first apply, and neither listens until then. Apply with the CLI, which shows the plan first:
+A fresh stack has no config. Identity and the gateway bind their internal `/health/*` ports right away (`/health/live` returns `200`, `/health/ready` returns `503` until the first snapshot loads) and serve no routes until the first apply. Apply with the CLI, which shows the plan first:
 
 ```bash
 plat5 apply                                    # plat5.yml and the service files it lists
 plat5 config pull my-config                    # later: what's applied, as files
 ```
 
-Every change after that goes the same way, and identity and the gateway pick it up without a restart. See [`../docs/concepts/config.md`](../docs/concepts/config.md#plan-and-apply). The e2e applies its own config ([`../e2e/README.md`](../e2e/README.md)).
+Every change after that goes the same way, and identity and the gateway pick it up without a restart. See [`../docs/concepts/config.md`](../docs/concepts/config.md#plan-and-apply).
+
+`docker-compose.yml` layers `docker-compose.dev.yml` (hot-reload `local` targets, source mounts, and dev ports `5400` / `5402`) and `.env.dev` onto `docker-compose.prod.yml` so service topology and environment stay defined in one place.
 
 Audit: the gateway records audited requests through the `audit` service (`AUDIT_URL`). It defaults to `AUDIT_MODE=sync` (`async` buffers in memory; `off` turns the gateway's writes off, in which case audit need not run). `services/audit.yml` only publishes audit's reads, independent of that: left in the config with audit not running, they answer as an unreachable upstream does. See [`../docs/concepts/audit.md`](../docs/concepts/audit.md).
 

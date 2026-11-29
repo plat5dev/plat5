@@ -2,8 +2,7 @@ use pingora::http::ResponseHeader;
 use pingora::Result;
 
 const ALLOW_METHODS: &str = "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS";
-const BASE_ALLOW_HEADERS: &str =
-    "Authorization, Content-Type, X-Request-ID, traceparent, tracestate";
+const BASE_ALLOW_HEADERS: &str = "Authorization, Content-Type";
 const EXPOSE_HEADERS: &str =
     "X-Request-ID, Retry-After, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset";
 
@@ -143,7 +142,7 @@ mod tests {
         );
         assert_eq!(
             header_of(&h, "Access-Control-Allow-Headers").as_deref(),
-            Some("Authorization, Content-Type, X-Request-ID, traceparent, tracestate, idempotency-key")
+            Some("Authorization, Content-Type, idempotency-key")
         );
         assert_eq!(
             header_of(&h, "Access-Control-Max-Age").as_deref(),

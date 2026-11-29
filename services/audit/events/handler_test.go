@@ -22,8 +22,8 @@ type fakeStore struct {
 	byRequest    map[string]*Event
 	lastList     Filter
 	list         []*Event
+	exportHead   int64
 	exportEvents []*Event
-	exportCursor int64
 	exportMore   bool
 	exportAfter  int64
 	exportLimit  int
@@ -71,23 +71,27 @@ func (f *fakeStore) List(_ context.Context, filter Filter) ([]*Event, bool, erro
 	return f.list, false, nil
 }
 
-func (f *fakeStore) Export(_ context.Context, after int64, limit int) ([]*Event, int64, bool, error) {
+func (f *fakeStore) ExportHead(_ context.Context) (int64, error) {
 	if f.err != nil {
-		return nil, 0, false, f.err
+		return 0, f.err
+	}
+	return f.exportHead, nil
+}
+
+func (f *fakeStore) Export(_ context.Context, after int64, limit int) ([]*Event, bool, error) {
+	if f.err != nil {
+		return nil, false, f.err
 	}
 	f.exportAfter = after
 	f.exportLimit = limit
-	cursor := f.exportCursor
-	if cursor == 0 {
-		cursor = after
-	}
-	return f.exportEvents, cursor, f.exportMore, nil
+	return f.exportEvents, f.exportMore, nil
 }
 
 func newTestApp(s *fakeStore) *fiber.App {
-	h := &Handler{store: s}
+	h := &Handler{store: s, head: NewHead(), wait: 20 * time.Millisecond}
 	app := fiber.New(fiber.Config{ErrorHandler: errors.FiberErrorHandler})
 	h.MountPublic(app)
+	app.Get(ExportPath, h.Export)
 	h.MountInternal(app.Group("/internal"))
 	return app
 }
@@ -337,6 +341,7 @@ func TestStoreErrorStatusMapping(t *testing.T) {
 func TestExport(t *testing.T) {
 	seq1 := int64(41)
 	s := &fakeStore{
+		exportHead: 41,
 		exportEvents: []*Event{{
 			ID:           "01ja2z6q3y8d5v2k9n4r7t1w0x",
 			FinalizedSeq: &seq1,
@@ -353,8 +358,7 @@ func TestExport(t *testing.T) {
 			},
 			Outcome: Outcome{Outcome: OutcomeResponded, Status: intPtr(201)},
 		}},
-		exportCursor: 41,
-		exportMore:   true,
+		exportMore: true,
 	}
 	app := newTestApp(s)
 
@@ -365,34 +369,39 @@ func TestExport(t *testing.T) {
 	if s.exportAfter != 40 || s.exportLimit != maxExportLimit {
 		t.Fatalf("parsed export query: after=%d limit=%d", s.exportAfter, s.exportLimit)
 	}
+	var raw map[string]any
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasCursor := raw["cursor"]; hasCursor {
+		t.Fatalf("export response must not include redundant cursor field: %s", body)
+	}
 	var resp struct {
 		AuditEvents []map[string]any `json:"audit_events"`
-		Cursor      string           `json:"cursor"`
 		HasMore     bool             `json:"has_more"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp.Cursor != "41" || !resp.HasMore || len(resp.AuditEvents) != 1 || resp.AuditEvents[0]["seq"] != "41" {
+	if !resp.HasMore || len(resp.AuditEvents) != 1 || resp.AuditEvents[0]["seq"] != "41" {
 		t.Fatalf("export response: %s", body)
 	}
 
-	// Empty feed keeps cursor at requested after (or 0 when omitted).
+	// Empty feed long-polls until wait expires, then answers 204 No Content.
 	s.exportEvents = nil
-	s.exportCursor = 0
+	s.exportHead = 0
 	s.exportMore = false
 	code, body = do(t, app, http.MethodGet, "/internal/events", "")
-	if code != http.StatusOK || !strings.Contains(string(body), `"cursor":"0"`) || !strings.Contains(string(body), `"audit_events":[]`) {
-		t.Fatalf("empty export: %d %s", code, body)
+	if code != http.StatusNoContent || len(body) != 0 {
+		t.Fatalf("empty export: %d %q", code, body)
 	}
 
 	// Cursor ahead -> 409 CURSOR_AHEAD.
-	s.err = ErrCursorAhead
+	s.exportHead = 10
 	code, body = do(t, app, http.MethodGet, "/internal/events?after=99", "")
 	if code != http.StatusConflict || !strings.Contains(string(body), `"CURSOR_AHEAD"`) {
 		t.Fatalf("cursor ahead: %d %s", code, body)
 	}
-	s.err = nil
 
 	for name, q := range map[string]string{
 		"zero after":    "?after=0",
@@ -408,5 +417,40 @@ func TestExport(t *testing.T) {
 				t.Fatalf("want 422, got %d %s", code, body)
 			}
 		})
+	}
+}
+
+func TestExportLongPollWakesOnNotify(t *testing.T) {
+	seq := int64(1)
+	s := &fakeStore{exportHead: 0}
+	h := &Handler{store: s, head: NewHead(), wait: 2 * time.Second}
+	app := fiber.New(fiber.Config{ErrorHandler: errors.FiberErrorHandler})
+	app.Get(ExportPath, h.Export)
+
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		s.exportHead = 1
+		s.exportEvents = []*Event{{
+			ID:           "01ja2z6q3y8d5v2k9n4r7t1w0x",
+			FinalizedSeq: &seq,
+			Intent: Intent{
+				RequestID:  "req-wake",
+				OccurredAt: testNow,
+				Nodes:      []Node{},
+				Actor:      Actor{UserID: strPtr("01u"), AuthType: strPtr(AuthJWT)},
+				Service:    "identity",
+			},
+			Outcome: Outcome{Outcome: OutcomeResponded, Status: intPtr(200)},
+		}}
+		h.Notify(1)
+	}()
+
+	start := time.Now()
+	code, body := do(t, app, http.MethodGet, "/internal/events", "")
+	if code != http.StatusOK || !strings.Contains(string(body), `"seq":"1"`) {
+		t.Fatalf("long-poll wake: %d %s", code, body)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("long-poll took too long to wake: %v", time.Since(start))
 	}
 }

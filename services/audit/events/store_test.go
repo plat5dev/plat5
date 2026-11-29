@@ -509,10 +509,14 @@ func TestExportCommitOrderAndCursorAhead(t *testing.T) {
 	if _, err := s.CreateIntent(ctx, testIntent("req-fast", base.Add(time.Second)), nil); err != nil {
 		t.Fatal(err)
 	}
-	// While both are pending, export is empty and cursor stays 0.
-	list, cursor, more, err := s.Export(ctx, 0, 10)
-	if err != nil || len(list) != 0 || cursor != 0 || more {
-		t.Fatalf("pending only: %v len=%d cursor=%d more=%v", err, len(list), cursor, more)
+	// While both are pending, export is empty and head stays 0.
+	head, err := s.ExportHead(ctx)
+	if err != nil || head != 0 {
+		t.Fatalf("pending head: %v head=%d", err, head)
+	}
+	list, more, err := s.Export(ctx, 0, 10)
+	if err != nil || len(list) != 0 || more {
+		t.Fatalf("pending only: %v len=%d more=%v", err, len(list), more)
 	}
 
 	// req-fast finalizes first, then a single-write refusal, then req-slow.
@@ -527,22 +531,27 @@ func TestExportCommitOrderAndCursorAhead(t *testing.T) {
 	}
 
 	// Page 1 (limit 2): req-fast, req-refused.
-	p1, c1, more1, err := s.Export(ctx, 0, 2)
+	p1, more1, err := s.Export(ctx, 0, 2)
 	if err != nil || !more1 || !slices.Equal(requestIDs(p1), []string{"req-fast", "req-refused"}) {
 		t.Fatalf("page 1: %v more=%v ids=%v", err, more1, requestIDs(p1))
 	}
+	c1 := *p1[len(p1)-1].FinalizedSeq
 	// Page 2 from c1: req-slow (not missed despite older occurred_at / id).
-	p2, c2, more2, err := s.Export(ctx, c1, 10)
-	if err != nil || more2 || !slices.Equal(requestIDs(p2), []string{"req-slow"}) || c2 <= c1 {
-		t.Fatalf("page 2: %v more=%v ids=%v c1=%d c2=%d", err, more2, requestIDs(p2), c1, c2)
+	p2, more2, err := s.Export(ctx, c1, 10)
+	if err != nil || more2 || !slices.Equal(requestIDs(p2), []string{"req-slow"}) {
+		t.Fatalf("page 2: %v more=%v ids=%v", err, more2, requestIDs(p2))
+	}
+	c2 := *p2[len(p2)-1].FinalizedSeq
+	if c2 <= c1 {
+		t.Fatalf("seq did not advance: c1=%d c2=%d", c1, c2)
 	}
 	// Caught up.
-	p3, c3, more3, err := s.Export(ctx, c2, 10)
-	if err != nil || len(p3) != 0 || more3 || c3 != c2 {
-		t.Fatalf("caught up: %v len=%d more=%v c3=%d", err, len(p3), more3, c3)
+	p3, more3, err := s.Export(ctx, c2, 10)
+	if err != nil || len(p3) != 0 || more3 {
+		t.Fatalf("caught up: %v len=%d more=%v", err, len(p3), more3)
 	}
-	// Ahead of head -> ErrCursorAhead.
-	if _, _, _, err := s.Export(ctx, c2+10, 10); !stderrors.Is(err, ErrCursorAhead) {
-		t.Fatalf("want ErrCursorAhead, got %v", err)
+	head, err = s.ExportHead(ctx)
+	if err != nil || head != c2 {
+		t.Fatalf("head = %d, want %d (err=%v)", head, c2, err)
 	}
 }

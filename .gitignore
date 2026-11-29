@@ -3,6 +3,7 @@
 .env.*
 !.env.template
 !.env.example
+!.env.dev
 **/.env
 node_modules/
 **/node_modules/

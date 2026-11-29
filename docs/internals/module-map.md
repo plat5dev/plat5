@@ -1,6 +1,6 @@
 # Module map
 
-Internal dependency structure of the four Plat5 services (`services/gateway` and `services/control-plane` in Rust, `services/identity` and `services/audit` in Go), `e2e`, and `schema/`. Layering follows: wiring → handlers → domain → infrastructure leaves.
+Internal dependency structure of the four Plat5 services (`services/gateway` and `services/control-plane` in Rust, `services/identity` and `services/audit` in Go) and `schema/`. Layering follows: wiring → handlers → domain → infrastructure leaves.
 
 ## 1. Services (runtime)
 
@@ -12,14 +12,13 @@ flowchart LR
   gateway -->|audited writes<br/>AUDIT_URL| audit
   gateway --> valkey[(Valkey<br/>rate limits)]
   gateway -.->|optional AuthZEN 1.0<br/>authorizer| pdp([external PDP])
-  identity -->|identity feed: kinds, roles, authorizer<br/>blocks boot| cp
+  identity -->|identity feed: kinds, roles, authorizer| cp
   identity -.->|optional AuthZEN 1.0<br/>authorizer| pdp
   cp -.->|plan counts, only when a plan<br/>removes a kind or changes a parent| identity
   identity --> pg[(Postgres)]
   audit --> pg
   cp --> pg
   schema[/schema/*.json/] -->|build.rs, compiled in| cp
-  e2e[e2e tests] -.->|HTTP, whole stack| gateway
 ```
 
 The dotted `control-plane → identity` edge closes a cycle with `identity → control-plane`. It is deliberate and documented: `docs/concepts/config.md#blocked-changes`.
@@ -95,13 +94,13 @@ No cycles. `events` is the only domain package.
 
 | Module | Responsibility | Depends on | Used by |
 |---|---|---|---|
-| **gateway** (service) | The public edge: routing, auth, outbound AuthZEN, rate limits, CORS, upstream signing, audit emission | identity, control-plane, audit, Valkey, optional AuthZEN PDP | clients, e2e |
+| **gateway** (service) | The public edge: routing, auth, outbound AuthZEN, rate limits, CORS, upstream signing, audit emission | identity, control-plane, audit, Valkey, optional AuthZEN PDP | clients |
 | gw `gateway` | Pingora request handler, route checks, request logging, Ed25519 request signing | nearly every module | `lib`, `config` (`signing`) |
 | gw `pipeline` | Per-request decision: admit, permissions, outbound authorizer, rate limits, route checks, upstream fill | route_map, auth, authorizer, rate_limit, control_plane, error, kinds, metrics | gateway |
-| gw `route_map` | Route table built from the control-plane snapshot, subdomain host matching, compiled upstream templates | kinds, duration | gateway, pipeline, control_plane, error |
+| gw `route_map` | Route table built from the control-plane snapshot and compiled upstream templates | kinds, duration | gateway, pipeline, control_plane, error |
 | gw `auth` | JWT validation (including scope and policy claims), admit calls and cache, admit invalidation follower/epochs, IP allowlist checks | error, internal_http, client_ip, time, metrics | gateway, pipeline, audit, config, health |
 | gw `authorizer` | Outbound OpenID AuthZEN 1.0 client and TTL response cache | internal_http, route_map, net, metrics | gateway, pipeline |
-| gw `net`, `time` | Shared SSRF-safe DNS resolver (`PeerResolver`) and RFC 3339 parsing/formatting | none | gateway, authorizer, auth, audit |
+| gw `net`, `time` | Shared cached DNS resolver (`PeerResolver`) and RFC 3339 parsing/formatting | none | gateway, authorizer, auth, audit |
 | gw `control_plane` | Follows the control-plane feed, swaps snapshots atomically | route_map, cors, kinds, duration, metrics | gateway, pipeline |
 | gw `cors` | CORS policy compiled from gateway env (`CORS_ALLOWED_ORIGINS`, `CORS_ALLOWED_HEADERS`) | none | gateway, config |
 | gw `client_ip` | Trusted proxies, CIDR parsing, client IP and scheme extraction | none | gateway, auth, config |
@@ -126,12 +125,11 @@ No cycles. `events` is the only domain package.
 | id `internal/*` | HTTP and DB helpers, ids, audit details, secrets | errors, metrics | members, rbac, access, nodes, lifecycle |
 | id infra | config, db, errors, metrics, middleware, telemetry | none (middleware → errors, metrics, telemetry) | everything |
 | **audit** (service) | Month-partitioned append-only audit log | Postgres | gateway |
-| au `events` | Write and list audit events | errors, metrics, internal/* | main |
-| **e2e** | Whole-stack tests over HTTP | the running stack | — |
+| au `events` | Write, list, and long-poll export audit events | errors, metrics, internal/* | main |
 | **schema/** | Config JSON Schemas | none | control-plane (build time) |
 
 ## Deliberate boundaries
 
-1. **Standalone services, no shared runtime library.** Each service owns its own Go module or Cargo crate and standalone `Dockerfile` build context (`services/<name>`). Infrastructure packages (`telemetry`, `middleware`, `errors`, `metrics`, `internal/dbx`, `internal/httpx`, `internal/id` in Go; `telemetry.rs` in Rust) stay local to each service rather than living in a shared workspace or external library repo. That keeps Docker builds self-contained, avoids multi-language library release overhead while iterating, and keeps optional siblings (`operator`, `template-*`) decoupled. Keep shared behavior aligned via tests and standard-conformance checks when touching it.
+1. **Standalone services, no shared runtime library.** Each service owns its own Go module or Cargo crate and standalone `Dockerfile` build context (`services/<name>`). Infrastructure packages (`telemetry`, `middleware`, `errors`, `metrics`, `internal/dbx`, `internal/httpx`, `internal/id` in Go; `telemetry.rs` in Rust) stay local to each service rather than living in a shared workspace or external library repo. That keeps Docker builds self-contained, avoids multi-language library release overhead while iterating, and keeps optional siblings (`operator`, `templates`) decoupled. Keep shared behavior aligned via tests and standard-conformance checks when touching it.
 
-2. **The `identity ⇄ control-plane` service cycle.** Identity waits on the control plane's first snapshot before listening, and the control plane queries identity for plan counts. Only identity owns node existence, so this is real ownership rather than a tangle. Boot cannot deadlock because plan counts are queried only when a plan removes a kind or changes a parent (`docs/concepts/config.md#blocked-changes`).
+2. **The `identity ⇄ control-plane` service cycle.** Identity binds its internal `/health/*` port immediately and waits for the control plane's first snapshot before binding its public port; the control plane queries identity for plan counts. Only identity owns node existence, so this is real ownership rather than a tangle. Boot cannot deadlock because plan counts are queried only when a plan removes a kind or changes a parent (`docs/concepts/config.md#blocked-changes`).

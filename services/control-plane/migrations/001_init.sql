@@ -13,22 +13,30 @@ INSERT INTO config_head (id, revision) VALUES (true, 0) ON CONFLICT (id) DO NOTH
 -- at apply with defaults filled in, without their revision: a feed read expands
 -- nothing. `summary` is the plan's summary.
 CREATE TABLE IF NOT EXISTS config_revisions (
-    revision   BIGINT PRIMARY KEY,
-    config     JSONB NOT NULL,
-    gateway    JSONB NOT NULL,
-    identity   JSONB NOT NULL,
-    summary    JSONB NOT NULL,
-    request_id TEXT NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    revision          BIGINT PRIMARY KEY,
+    config            JSONB NOT NULL,
+    gateway           JSONB NOT NULL,
+    identity          JSONB NOT NULL,
+    summary           JSONB NOT NULL,
+    request_id        TEXT NOT NULL,
+    actor_type        TEXT,
+    actor_issuer      TEXT,
+    actor_issuer_name TEXT,
+    actor_subject     TEXT,
+    change_reason     TEXT,
+    change_ref        TEXT,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- The latest report of each gateway replica, sent on its long poll: the
--- revision it serves, and the last one it refused with the reason. `GET /status`
--- lists the replicas seen in the last minute.
-CREATE TABLE IF NOT EXISTS gateway_replicas (
-    replica TEXT PRIMARY KEY,
+-- The latest report of each reader replica (gateway or identity), sent on its
+-- long poll: the revision it serves, and the last one it refused with why.
+-- `GET /status` lists the replicas seen in the last minute.
+CREATE TABLE IF NOT EXISTS reader_replicas (
+    reader  TEXT NOT NULL CHECK (reader IN ('gateway', 'identity')),
+    replica TEXT NOT NULL,
     loaded  BIGINT NOT NULL,
     refused BIGINT,
     reason  TEXT,
-    seen_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (reader, replica)
 );

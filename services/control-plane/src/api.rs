@@ -266,10 +266,9 @@ fn revision_meta_fields(r: &crate::store::Revision, obj: &mut serde_json::Map<St
     }
 }
 
-/// A revision's source, for a pull. Read strictly first: a source the
-/// running version can't read is **422**, never served with a field dropped.
-fn revision_body(r: &crate::store::Revision, request_id: &str) -> Result<Value, AppError> {
-    apply::read(&r.config).map_err(|f| failure(request_id, f))?;
+/// A stored revision's source, returned as written so historical revisions
+/// remain readable across schema evolutions. Strict validation runs on POST /apply.
+fn revision_body(r: &crate::store::Revision) -> Value {
     let mut obj = serde_json::Map::new();
     obj.insert("revision".into(), json!(r.revision));
     obj.insert("created_at".into(), json!(r.created_at.to_rfc3339()));
@@ -277,7 +276,7 @@ fn revision_body(r: &crate::store::Revision, request_id: &str) -> Result<Value, 
     obj.insert("summary".into(), r.summary.clone());
     revision_meta_fields(r, &mut obj);
     obj.insert("config".into(), r.config.clone());
-    Ok(Value::Object(obj))
+    Value::Object(obj)
 }
 
 /// The current config, as applied. **404** before the first apply.
@@ -291,21 +290,73 @@ async fn get_config(
         .await
         .map_err(|e| failure(&request_id, Failure::Store(e)))?;
     match current {
-        Some(r) => {
-            let body = revision_body(&r, &request_id)?;
-            Ok(Json(body).into_response())
-        }
+        Some(r) => Ok(Json(revision_body(&r)).into_response()),
         None => Err(AppError::not_found(request_id, "config", "head")),
     }
+}
+
+const DEFAULT_REVISIONS_LIMIT: i64 = 50;
+const MAX_REVISIONS_LIMIT: i64 = 100;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListRevisionsQuery {
+    limit: Option<String>,
+    starting_after: Option<String>,
+}
+
+fn parse_revisions_query(
+    q: ListRevisionsQuery,
+    request_id: &str,
+) -> Result<(i64, Option<i64>), AppError> {
+    let limit = match q.limit {
+        None => DEFAULT_REVISIONS_LIMIT,
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(n) if n >= 1 => n.min(MAX_REVISIONS_LIMIT),
+            _ => {
+                return Err(AppError::validation(
+                    request_id.to_string(),
+                    vec![schema::FieldError::new(
+                        "limit",
+                        "must be a positive integer",
+                    )],
+                ))
+            }
+        },
+    };
+    let starting_after = match q.starting_after {
+        None => None,
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(n) if n >= 1 => Some(n),
+            _ => {
+                return Err(AppError::validation(
+                    request_id.to_string(),
+                    vec![schema::FieldError::new(
+                        "starting_after",
+                        "must be a positive revision number",
+                    )],
+                ))
+            }
+        },
+    };
+    Ok((limit, starting_after))
 }
 
 async fn list_revisions(
     State(state): State<AppState>,
     Extension(RequestId(request_id)): Extension<RequestId>,
+    query: Result<Query<ListRevisionsQuery>, QueryRejection>,
 ) -> Result<Response, AppError> {
-    let revisions = state
+    let Query(query) = query.map_err(|e| {
+        AppError::validation(
+            request_id.clone(),
+            vec![schema::FieldError::new("query", e.body_text())],
+        )
+    })?;
+    let (limit, starting_after) = parse_revisions_query(query, &request_id)?;
+    let (revisions, has_more) = state
         .store
-        .revisions()
+        .revisions(limit, starting_after)
         .await
         .map_err(|e| failure(&request_id, Failure::Store(e)))?;
     let revisions: Vec<Value> = revisions
@@ -320,7 +371,7 @@ async fn list_revisions(
             Value::Object(obj)
         })
         .collect();
-    Ok(Json(json!({ "revisions": revisions })).into_response())
+    Ok(Json(json!({ "revisions": revisions, "has_more": has_more })).into_response())
 }
 
 async fn get_revision(
@@ -336,10 +387,7 @@ async fn get_revision(
         .await
         .map_err(|e| failure(&request_id, Failure::Store(e)))?;
     match revision {
-        Some(r) => {
-            let body = revision_body(&r, &request_id)?;
-            Ok(Json(body).into_response())
-        }
+        Some(r) => Ok(Json(revision_body(&r)).into_response()),
         None => Err(AppError::not_found(
             request_id,
             "revision",
@@ -348,22 +396,8 @@ async fn get_revision(
     }
 }
 
-/// Where each gateway replica stands: those that polled in the last minute.
-async fn get_status(
-    State(state): State<AppState>,
-    Extension(RequestId(request_id)): Extension<RequestId>,
-) -> Result<Response, AppError> {
-    let head = state
-        .store
-        .head()
-        .await
-        .map_err(|e| failure(&request_id, Failure::Store(e)))?;
-    let replicas = state
-        .store
-        .replicas(REPLICA_SEEN_SECS)
-        .await
-        .map_err(|e| failure(&request_id, Failure::Store(e)))?;
-    let gateway: Vec<Value> = replicas
+fn format_replicas(replicas: &[crate::store::Replica]) -> Vec<Value> {
+    replicas
         .iter()
         .map(|r| {
             let refused = r.report.refused.map(|revision| {
@@ -376,22 +410,45 @@ async fn get_status(
                 "seen_at": r.seen_at.to_rfc3339(),
             })
         })
-        .collect();
-    Ok(Json(json!({ "revision": head, "gateway": gateway })).into_response())
+        .collect()
+}
+
+/// Where each reader replica (gateway and identity) stands: those that polled
+/// in the last minute.
+async fn get_status(
+    State(state): State<AppState>,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+) -> Result<Response, AppError> {
+    let head = state
+        .store
+        .head()
+        .await
+        .map_err(|e| failure(&request_id, Failure::Store(e)))?;
+    let gw_replicas = state
+        .store
+        .replicas(Reader::Gateway, REPLICA_SEEN_SECS)
+        .await
+        .map_err(|e| failure(&request_id, Failure::Store(e)))?;
+    let id_replicas = state
+        .store
+        .replicas(Reader::Identity, REPLICA_SEEN_SECS)
+        .await
+        .map_err(|e| failure(&request_id, Failure::Store(e)))?;
+    Ok(Json(json!({
+        "revision": head,
+        "gateway": format_replicas(&gw_replicas),
+        "identity": format_replicas(&id_replicas),
+    }))
+    .into_response())
 }
 
 async fn get_schema() -> Response {
     Json(schema::bundle()).into_response()
 }
 
+/// A reader's long poll also reports where its replica stands.
 #[derive(Deserialize)]
-struct FeedQuery {
-    after: Option<i64>,
-}
-
-/// The gateway's long poll also reports where its replica stands.
-#[derive(Deserialize)]
-struct GatewayQuery {
+struct ReaderQuery {
     after: Option<i64>,
     replica: Option<String>,
     loaded: Option<i64>,
@@ -411,13 +468,25 @@ async fn wait_for_newer(state: &AppState, after: Option<i64>) -> bool {
 /// A feed read: the body stored with the head for one reader, as it was
 /// expanded at apply. **204** when nothing newer came within the wait; **404**
 /// before the first apply.
-async fn feed(
+async fn reader_feed(
     state: AppState,
-    after: Option<i64>,
     request_id: String,
     reader: Reader,
+    query: ReaderQuery,
 ) -> Result<Response, AppError> {
-    if !wait_for_newer(&state, after).await {
+    if let Some(replica) = query.replica.filter(|r| !r.is_empty()) {
+        let report = Report {
+            replica,
+            loaded: query.loaded.unwrap_or(0),
+            refused: query.refused,
+            reason: query.refused.and(query.reason),
+        };
+        // A report that can't be kept doesn't stop the feed.
+        if let Err(e) = state.store.report(reader, &report).await {
+            tracing::warn!(error = %e, replica = %report.replica, ?reader, "reader report not kept");
+        }
+    }
+    if !wait_for_newer(&state, query.after).await {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     let current = state
@@ -434,31 +503,19 @@ async fn feed(
 async fn gateway_feed(
     State(state): State<AppState>,
     Extension(RequestId(request_id)): Extension<RequestId>,
-    query: Result<Query<GatewayQuery>, QueryRejection>,
+    query: Result<Query<ReaderQuery>, QueryRejection>,
 ) -> Result<Response, AppError> {
     let Query(query) =
         query.map_err(|e| AppError::invalid_request(request_id.clone(), e.body_text()))?;
-    if let Some(replica) = query.replica.filter(|r| !r.is_empty()) {
-        let report = Report {
-            replica,
-            loaded: query.loaded.unwrap_or(0),
-            refused: query.refused,
-            reason: query.refused.and(query.reason),
-        };
-        // A report that can't be kept doesn't stop the feed.
-        if let Err(e) = state.store.report(&report).await {
-            tracing::warn!(error = %e, replica = %report.replica, "gateway report not kept");
-        }
-    }
-    feed(state, query.after, request_id, Reader::Gateway).await
+    reader_feed(state, request_id, Reader::Gateway, query).await
 }
 
 async fn identity_feed(
     State(state): State<AppState>,
     Extension(RequestId(request_id)): Extension<RequestId>,
-    query: Result<Query<FeedQuery>, QueryRejection>,
+    query: Result<Query<ReaderQuery>, QueryRejection>,
 ) -> Result<Response, AppError> {
     let Query(query) =
         query.map_err(|e| AppError::invalid_request(request_id.clone(), e.body_text()))?;
-    feed(state, query.after, request_id, Reader::Identity).await
+    reader_feed(state, request_id, Reader::Identity, query).await
 }

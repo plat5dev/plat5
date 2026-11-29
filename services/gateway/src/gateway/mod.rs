@@ -8,7 +8,7 @@ mod upstream;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use arc_swap::ArcSwap;
+use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use bytes::Bytes;
 use opentelemetry::trace::{Status, TraceContextExt};
@@ -48,7 +48,8 @@ pub struct Gateway {
     name_claims: NameClaims,
     pipeline: GatewayPipeline,
     /// Routes and rate limits from the control plane, swapped whole on each change.
-    snapshot: Arc<ArcSwap<Snapshot>>,
+    /// `None` until the first snapshot arrives after boot.
+    snapshot: Arc<ArcSwapOption<Snapshot>>,
     cors: Arc<CorsPolicy>,
     audit: Audit,
     trusted_proxies: TrustedProxies,
@@ -60,7 +61,7 @@ impl Gateway {
     pub fn new(
         cfg: &GatewayConfig,
         jwt_validator: JwtValidatorState,
-        snapshot: Arc<ArcSwap<Snapshot>>,
+        snapshot: Arc<ArcSwapOption<Snapshot>>,
         limiter: RateLimiter,
         audit: Audit,
         invalidations: InvalidationTracker,
@@ -323,14 +324,6 @@ fn request_context(ctx: &GatewayContext) -> opentelemetry::Context {
         .unwrap_or_default()
 }
 
-/// The request's `Host` header (or HTTP/2 `:authority` URI host), for root host routing.
-pub(super) fn request_host(req: &pingora::http::RequestHeader) -> Option<&str> {
-    req.headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .or_else(|| req.uri.host())
-}
-
 /// The client IP for audit and the IP limits ([`client_ip`]). A peer that is
 /// not an inet socket is used as is.
 pub(super) fn client_ip(session: &Session, trusted: &TrustedProxies) -> String {
@@ -436,15 +429,25 @@ impl ProxyHttp for Gateway {
                 return self.handle_preflight(session, ctx).await;
             }
 
+            let Some(snapshot) = self.snapshot.load_full() else {
+                warn!("control-plane snapshot not yet loaded");
+                return response::write_json_error(
+                    self.cors(),
+                    session,
+                    ctx,
+                    503,
+                    ApiError::service_unavailable(),
+                )
+                .await;
+            };
+
             // Route checks: the gateway's own answer. No route matches the path.
-            let snapshot = self.snapshot.load_full();
             if session.req_header().method == http::Method::POST && path == ROUTE_CHECKS_PATH {
                 return self.handle_route_checks(session, ctx, &snapshot).await;
             }
 
             // Unmatched: 404, not counted by the failed-auth limiter.
-            let host = request_host(session.req_header());
-            let Some(matched) = snapshot.routes.find_route_with_host(&path, &method, host) else {
+            let Some(matched) = snapshot.routes.find_route(&path, &method) else {
                 warn!("no matching route");
                 return response::write_json_error(
                     self.cors(),
