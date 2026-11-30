@@ -390,9 +390,10 @@ func (s *Store) GetRateLimitTier(ctx context.Context, nodeID string) (*string, e
 	return n.RateLimitTier, nil
 }
 
-// SetRateLimitTier sets or clears a root node's opaque rate_limit_tier.
+// SetRateLimitTier sets or clears a root node's rate_limit_tier, validating
+// non-nil values against the deployment's configured rate-limit tiers.
 // Non-root nodes return ErrNotFound. Changing the tier emits a root admit invalidation.
-func (s *Store) SetRateLimitTier(ctx context.Context, nodeID string, tier *string) (*string, *string, error) {
+func (s *Store) SetRateLimitTier(ctx context.Context, snap *feed.Snapshot, nodeID string, tier *string) (*string, *string, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "set_node_rate_limit_tier", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
@@ -401,6 +402,9 @@ func (s *Store) SetRateLimitTier(ctx context.Context, nodeID string, tier *strin
 		t := strings.TrimSpace(*tier)
 		if !rateLimitTierRe.MatchString(t) {
 			return nil, nil, op.Expected("invalid", errors.FieldError("rate_limit_tier", "Tier must be 1 to 64 lowercase letters, digits, ':', '.', '_' or '-'."))
+		}
+		if snap == nil || !snap.RateLimitTiers[t] {
+			return nil, nil, op.Expected("unknown tier", errors.FieldError("rate_limit_tier", fmt.Sprintf("Unknown rate limit tier %q.", t)))
 		}
 		normalized = &t
 	}

@@ -30,6 +30,11 @@ Internal ports (`INTERNAL_PORT`) take no token. Keep them inside the deployment'
 | `CORS_ALLOWED_HEADERS` | Optional comma-separated lowercase request header names (up to 32) added to the gateway's base preflight allowlist |
 | `UPSTREAM_SIGNING_KEY` | Optional 32-byte Ed25519 seed encoded as base64url without padding. When set, every upstream request carries `X-Plat5-Signature` ([signing](headers.md#upstream-request-signing)); empty-but-set or invalid refuses boot |
 | `UPSTREAM_SIGNING_KEY_ID` | Optional `kid` (`1–64` of `[A-Za-z0-9._-]`) for `X-Plat5-Signature`. Defaults to the first 16 hex chars of `SHA-256(public_key)`. Refuses boot if set without `UPSTREAM_SIGNING_KEY` |
+| `AUTHORIZER_URL` | Optional base URL of an external OpenID AuthZEN 1.0 PDP (`http://` or `https://`, no credentials or query). Required whenever the active control-plane config enables `authorizer: { mode: authzen }` ([authorizer](config/authorizer.md)); invalid URL refuses boot |
+| `AUTHORIZER_TOKEN` | Optional bearer token sent as `Authorization: Bearer <value>` to `AUTHORIZER_URL`. Refuses boot if non-empty without `AUTHORIZER_URL` |
+| `AUTHORIZER_TIMEOUT` | HTTP timeout for each AuthZEN call, as a positive duration (`>= 1s`). Default `2s` |
+| `AUTHORIZER_CACHE_TTL` | How long the gateway caches positive (`decision: true`) AuthZEN answers (`0s` disables caching). Default `0s` |
+| `AUTHORIZER_NEGATIVE_CACHE_TTL` | How long the gateway caches negative (`decision: false`) AuthZEN answers (`0s` disables caching). Default `0s` |
 
 The replica id reported to the control plane is `service.instance.id` from `OTEL_RESOURCE_ATTRIBUTES`, falling back to `HOSTNAME`.
 
@@ -55,6 +60,9 @@ Ready is **503** unless Postgres answers and every issuer configured in `AUTH_CO
 | `DATABASE_URL` | required | Postgres; schema `identity` |
 | `CONTROL_PLANE_URL` | required | Control-plane internal URL (`/internal/identity`); public port waits for first config, `/health/*` binds immediately |
 | `SECRET_BRAND` | `plat5` | Prefix on minted API keys (`{brand}-k-2-…`) and invite tokens (`{brand}-i-1-…`); empty-but-set refuses boot |
+| `AUTHORIZER_URL` | unset | Optional base URL of an external OpenID AuthZEN 1.0 PDP (`http://` or `https://`). Required whenever the active config enables `authorizer: { mode: authzen }` |
+| `AUTHORIZER_TOKEN` | unset | Optional bearer token sent as `Authorization: Bearer <value>` to `AUTHORIZER_URL`. Refuses boot if non-empty without `AUTHORIZER_URL` |
+| `AUTHORIZER_TIMEOUT` | `2s` | HTTP timeout for each AuthZEN call (`>= 1s`) |
 
 Ready fails closed (**503**) when Postgres is unreachable or no config is loaded.
 

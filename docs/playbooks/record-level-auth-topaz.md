@@ -53,7 +53,15 @@ types:
       docs_delete: owner
 ```
 
-Run Topaz on your `plat5` Docker network exposing its Directory v3 + OpenID AuthZEN 1.0 HTTP gateway on `:9393` (or add the `authorizer/topaz` plugin with `plat5 init` / `plat5 add`). If Topaz requires an API key, set `TOPAZ_API_KEY` on both `gateway` and `identity`.
+Run Topaz on your `plat5` Docker network exposing its Directory v3 + OpenID AuthZEN 1.0 HTTP gateway on `:9393` (or add the `authorizer/topaz` plugin with `plat5 init` / `plat5 add`). Wire both `gateway` and `identity` via process environment ([`reference/env.md`](../reference/env.md)):
+
+```env
+AUTHORIZER_URL=http://topaz:9393
+AUTHORIZER_TIMEOUT=2s
+AUTHORIZER_CACHE_TTL=5s
+AUTHORIZER_NEGATIVE_CACHE_TTL=2s
+# AUTHORIZER_TOKEN=<api-key>   # optional bearer token when Topaz requires auth
+```
 
 ## 2. Plat5 config (`plat5.yml` & `services/docs.yml`)
 
@@ -70,11 +78,7 @@ kinds:
     list_permission: project_read
 
 authorizer:
-  url: http://topaz:9393
-  timeout: 2s
-  cache_ttl: 5s
-  negative_cache_ttl: 2s
-  # token_env: TOPAZ_API_KEY   # optional bearer token read from gateway/identity env
+  mode: authzen
 ```
 
 In `services/docs.yml`, declare route `permissions` as usual, and add a flat `resource: { type, id }` on routes that check a record instead of the node:

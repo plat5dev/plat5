@@ -19,7 +19,7 @@ use tokio::time::sleep;
 use tracing::{error, info, warn};
 
 use crate::auth::parse_claim_path;
-use crate::authorizer::{parse_authorizer, AuthorizerDoc, AuthorizerSpec};
+use crate::authorizer::{resolve_authorizer, AuthorizerDoc, AuthorizerSpec};
 use crate::kinds::{KindDoc, Kinds};
 use crate::metrics;
 use crate::route_map::{Policy, PolicyDoc, RouteMap, ServiceDoc};
@@ -156,6 +156,7 @@ impl ControlPlane {
     pub fn start(
         base_url: &str,
         replica: String,
+        env_authorizer: Option<AuthorizerSpec>,
         runtime: &tokio::runtime::Handle,
         shutdown: watch::Receiver<bool>,
     ) -> Self {
@@ -163,7 +164,7 @@ impl ControlPlane {
         let report = Report::new(replica);
         let snapshot = Arc::new(ArcSwapOption::empty());
         let follower = snapshot.clone();
-        runtime.spawn(async move { run(client, report, follower, shutdown).await });
+        runtime.spawn(async move { run(client, report, follower, env_authorizer, shutdown).await });
         Self { snapshot }
     }
 
@@ -191,6 +192,7 @@ async fn run(
     client: Client,
     mut report: Report,
     snapshot: Arc<ArcSwapOption<Snapshot>>,
+    env_authorizer: Option<AuthorizerSpec>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut retry = Duration::from_secs(1);
@@ -205,7 +207,7 @@ async fn run(
         };
         match fetched {
             Ok(Some(feed)) => match revision_of(&feed) {
-                Some(revision) => match build(feed) {
+                Some(revision) => match build_with_authorizer(feed, env_authorizer.as_ref()) {
                     Ok(snapshot) => break snapshot,
                     Err(e) => {
                         if !report.refused(revision, e) {
@@ -244,7 +246,7 @@ async fn run(
     );
     snapshot.store(Some(Arc::new(first)));
 
-    follow(client, report, snapshot, shutdown).await;
+    follow(client, report, snapshot, env_authorizer, shutdown).await;
 }
 
 /// Long-polls for each newer revision. A refused snapshot is skipped (the current
@@ -253,6 +255,7 @@ async fn follow(
     client: Client,
     mut report: Report,
     snapshot: Arc<ArcSwapOption<Snapshot>>,
+    env_authorizer: Option<AuthorizerSpec>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut retry = Duration::from_secs(1);
@@ -276,7 +279,7 @@ async fn follow(
                     retry = (retry * 2).min(MAX_RETRY_DELAY);
                     continue;
                 };
-                match build(feed) {
+                match build_with_authorizer(feed, env_authorizer.as_ref()) {
                     Ok(next) => {
                         retry = Duration::from_secs(1);
                         let routes = next.routes.route_count();
@@ -313,9 +316,17 @@ fn revision_of(feed: &Value) -> Option<i64> {
 
 /// Parses a feed answer and builds it, or refuses it whole with the reason.
 pub fn build(feed: Value) -> Result<Snapshot, String> {
+    build_with_authorizer(feed, None)
+}
+
+/// Parses a feed answer with optional process-environment authorizer wiring.
+pub fn build_with_authorizer(
+    feed: Value,
+    env_authorizer: Option<&AuthorizerSpec>,
+) -> Result<Snapshot, String> {
     let feed: GatewayFeed = serde_json::from_value(feed).map_err(|e| e.to_string())?;
     let kinds = Kinds::from_feed(&feed.kinds);
-    let authorizer = parse_authorizer(feed.authorizer.as_ref())?;
+    let authorizer = resolve_authorizer(feed.authorizer.as_ref(), env_authorizer)?;
     let compiled_policies = crate::route_map::compile_policies(&feed.rate_limits)?;
     let routes = RouteMap::from_compiled(
         &feed.services,

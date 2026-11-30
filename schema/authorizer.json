@@ -16,42 +16,15 @@
       "title": "authorizer",
       "type": "object",
       "additionalProperties": false,
-      "required": ["url"],
+      "required": ["mode"],
       "properties": {
-        "url": {
-          "title": "url",
-          "description": "Base URL of an OpenID AuthZEN 1.0 PDP (`http://` or `https://`, optional path prefix without trailing slash, no credentials or query). Plat5 appends `/access/v1/evaluation` and `/access/v1/evaluations`.",
+        "mode": {
+          "title": "mode",
+          "description": "External authorization protocol. Currently only `authzen` (OpenID AuthZEN 1.0). Runtime PDP wiring (`AUTHORIZER_URL`, `AUTHORIZER_TOKEN`, `AUTHORIZER_TIMEOUT`, `AUTHORIZER_CACHE_TTL`, `AUTHORIZER_NEGATIVE_CACHE_TTL`) belongs to gateway and identity process environment.",
           "type": "string",
-          "pattern": "^https?://(\\[[0-9a-fA-F:.]+\\]|[^/?#@:\\s]+)(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(/[^?#\\s]*[^/?#\\s])?$"
-        },
-        "timeout": {
-          "title": "timeout",
-          "description": "HTTP timeout for each AuthZEN request, as a duration (`2s`). Default `2s`.",
-          "$ref": "settings.json#/$defs/duration"
-        },
-        "cache_ttl": {
-          "title": "cache_ttl",
-          "description": "How long the gateway caches positive (`decision: true`) answers from the authorizer (`0s` disables caching). Default `0s`.",
-          "$ref": "#/$defs/non_negative_duration"
-        },
-        "negative_cache_ttl": {
-          "title": "negative_cache_ttl",
-          "description": "How long the gateway caches negative (`decision: false`) answers from the authorizer (`0s` disables caching). Default `0s`.",
-          "$ref": "#/$defs/non_negative_duration"
-        },
-        "token_env": {
-          "title": "token_env",
-          "description": "Optional environment variable name on the gateway and identity holding a bearer token sent as `Authorization: Bearer <value>` to the PDP. Never put plaintext secrets in config.",
-          "type": "string",
-          "pattern": "^[A-Z_][A-Z0-9_]{0,127}$"
+          "enum": ["authzen"]
         }
       }
-    },
-    "non_negative_duration": {
-      "title": "non-negative duration",
-      "description": "A whole number (`0` or positive) and a unit: `s`, `m`, `h` or `d`.",
-      "type": "string",
-      "pattern": "^(0|[1-9][0-9]{0,8})[smhd]$"
     },
     "resource": {
       "title": "resource",

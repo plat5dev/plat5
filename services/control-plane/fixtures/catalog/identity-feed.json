@@ -58,5 +58,79 @@
       ]
     }
   },
-  "creator_role": "admin"
+  "creator_role": "admin",
+  "permission_catalog": {
+    "audit:read": {
+      "bindable_at": [],
+      "assignable": true
+    },
+    "environment:bindings:read": {
+      "bindable_at": [],
+      "assignable": true
+    },
+    "environment:bindings:write": {
+      "bindable_at": [],
+      "assignable": true
+    },
+    "environment:create": {
+      "bindable_at": [],
+      "assignable": true
+    },
+    "environment:delete": {
+      "bindable_at": [],
+      "assignable": true
+    },
+    "environment:read": {
+      "bindable_at": [],
+      "assignable": true
+    },
+    "environment:write": {
+      "bindable_at": [],
+      "assignable": true
+    },
+    "organization:bindings:read": {
+      "bindable_at": [],
+      "assignable": true
+    },
+    "organization:bindings:write": {
+      "bindable_at": [],
+      "assignable": true
+    },
+    "organization:delete": {
+      "bindable_at": [],
+      "assignable": true
+    },
+    "organization:read": {
+      "bindable_at": [],
+      "assignable": true
+    },
+    "organization:write": {
+      "bindable_at": [],
+      "assignable": true
+    },
+    "project:bindings:read": {
+      "bindable_at": [],
+      "assignable": true
+    },
+    "project:bindings:write": {
+      "bindable_at": [],
+      "assignable": true
+    },
+    "project:create": {
+      "bindable_at": [],
+      "assignable": true
+    },
+    "project:delete": {
+      "bindable_at": [],
+      "assignable": true
+    },
+    "project:read": {
+      "bindable_at": [],
+      "assignable": true
+    },
+    "project:write": {
+      "bindable_at": [],
+      "assignable": true
+    }
+  }
 }

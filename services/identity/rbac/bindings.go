@@ -354,16 +354,14 @@ func (s *Store) DeleteBinding(ctx context.Context, snap *feed.Snapshot, nodeID, 
 	return b, nil
 }
 
-// Membership is what one member holds at a node: its status and, in built-in
-// RBAC mode, the unexpired bindings that count for it there and the permissions
-// they grant. In external authorizer mode, ExternalAuthz is true and Bindings /
-// Permissions are omitted.
+// Membership is what one member holds at a node: its status, the unexpired
+// bindings that count for it there, and the permissions they grant.
+// Built-in RBAC only (404 when an external authorizer is configured).
 type Membership struct {
-	MemberID      string
-	Status        string
-	ExternalAuthz bool
-	Bindings      []*Binding
-	Permissions   []string
+	MemberID    string
+	Status      string
+	Bindings    []*Binding
+	Permissions []string
 }
 
 // Membership is GET /nodes/{node_id}/memberships/{member_id}. The member must
@@ -373,6 +371,10 @@ func (s *Store) Membership(ctx context.Context, snap *feed.Snapshot, nodeID, mem
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "get_membership", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
+
+	if snap.ExternalAuthz() {
+		return nil, op.Expected("disabled", ErrDisabled)
+	}
 
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
@@ -390,10 +392,6 @@ func (s *Store) Membership(ctx context.Context, snap *feed.Snapshot, nodeID, mem
 	}
 	if err != nil {
 		return nil, op.Reject(err, ErrNotFound)
-	}
-	if snap.ExternalAuthz() {
-		op.OK("ok")
-		return &Membership{MemberID: m.ID, Status: m.Status(), ExternalAuthz: true}, nil
 	}
 
 	now := s.now().UTC()

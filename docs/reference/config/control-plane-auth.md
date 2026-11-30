@@ -2,7 +2,7 @@
 
 Multi-issuer OIDC JWT authentication and `read` / `apply` claim authorization rules for the control plane Admin API ([API reference](../api/control-plane.md#auth), [env](../env.md#control-plane)).
 
-Mount this file read-only on the control plane container and set `AUTH_CONFIG_FILE=/path/to/control-plane-auth.yml`. Validate offline with `plat5 validate --auth-config <file>`.
+Mount this file read-only on the control plane container and set `AUTH_CONFIG_FILE=/path/to/control-plane-auth.yml`. Validate offline with `plat5 validate --auth-config <file>`. Token `exp` and `nbf` validation allows 60 seconds of clock leeway (matching gateway and operator JWT validation).
 
 ```yaml
 issuers:

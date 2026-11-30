@@ -40,6 +40,7 @@ fn main() {
     let snapshot = ControlPlane::start(
         &cfg.control_plane_url,
         telemetry::service_instance_id(),
+        cfg.authorizer.clone(),
         rt.handle(),
         shutdown_rx.clone(),
     )

@@ -1832,11 +1832,15 @@ impl crate::authorizer::Authorizer for FakePdp {
 fn authorizer_snapshot() -> Snapshot {
     let mut feed = fixture("catalog/gateway-feed.json");
     feed["authorizer"] = json!({
-        "url": "http://topaz:8383",
-        "timeout": "2s",
-        "cache_ttl": "0s",
-        "negative_cache_ttl": "0s"
+        "mode": "authzen"
     });
+    let env_spec = crate::authorizer::AuthorizerSpec {
+        url: "http://topaz:8383".into(),
+        timeout: std::time::Duration::from_secs(2),
+        cache_ttl: std::time::Duration::ZERO,
+        negative_cache_ttl: std::time::Duration::ZERO,
+        token: None,
+    };
     feed["services"]["docs"] = json!({
         "url": "http://docs:3000",
         "timeouts": { "connect": "2s", "read": "30s" },
@@ -1876,7 +1880,7 @@ fn authorizer_snapshot() -> Snapshot {
             }
         ]
     });
-    build(feed).unwrap()
+    crate::control_plane::build_with_authorizer(feed, Some(&env_spec)).unwrap()
 }
 
 #[tokio::test]

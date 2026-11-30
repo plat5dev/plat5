@@ -79,10 +79,10 @@ type MemberResponse struct {
 }
 
 type MembershipResponse struct {
-	MemberID    string             `json:"member_id"`
-	Status      string             `json:"status"`
-	Bindings    *[]BindingResponse `json:"bindings,omitempty"`
-	Permissions *[]string          `json:"permissions,omitempty"`
+	MemberID    string            `json:"member_id"`
+	Status      string            `json:"status"`
+	Bindings    []BindingResponse `json:"bindings"`
+	Permissions []string          `json:"permissions"`
 }
 
 type RoleResponse struct {
@@ -303,17 +303,16 @@ func (h *Handler) Membership(c fiber.Ctx) error {
 	if err != nil {
 		return mapErr(c, err, "failed to read membership", "member", memberID)
 	}
-	resp := MembershipResponse{MemberID: m.MemberID, Status: m.Status}
-	if !m.ExternalAuthz {
-		bindings := bindingResponses(m.Bindings)
-		perms := m.Permissions
-		if perms == nil {
-			perms = []string{}
-		}
-		resp.Bindings = &bindings
-		resp.Permissions = &perms
+	perms := m.Permissions
+	if perms == nil {
+		perms = []string{}
 	}
-	return c.JSON(resp)
+	return c.JSON(MembershipResponse{
+		MemberID:    m.MemberID,
+		Status:      m.Status,
+		Bindings:    bindingResponses(m.Bindings),
+		Permissions: perms,
+	})
 }
 
 // --- groups ---

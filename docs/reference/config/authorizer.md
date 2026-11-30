@@ -2,26 +2,20 @@
 
 Optional external **OpenID AuthZEN 1.0** policy decision point (PDP) such as Topaz, Cerbos, OpenFGA (with AuthZEN adapter), or a custom PDP.
 
-Authorization in Plat5 is **all or nothing**: a deployment either uses Plat5's built-in RBAC (`roles` + `creator_role`) **or** delegates all access decisions (nodes and records) to a single top-level `authorizer`. Setting `authorizer` is mutually exclusive with `roles`, `creator_role`, and `custom_roles`. Plat5 still handles authentication, slug-to-ULID resolution, membership, org security policies, credential scopes, rate limiting, and audit.
+Authorization in Plat5 is **all or nothing**: a deployment either uses Plat5's built-in RBAC (`roles` + `creator_role`) **or** delegates all access decisions (nodes and records) to a single top-level `authorizer`. Setting `authorizer` is mutually exclusive with `roles`, `creator_role`, `custom_roles`, and `kinds.<k>.bind_creator`. Plat5 still handles authentication, slug-to-ULID resolution, membership, org security policies, credential scopes, rate limiting, and audit.
+
+Runtime PDP wiring (`AUTHORIZER_URL`, `AUTHORIZER_TOKEN`, `AUTHORIZER_TIMEOUT`, `AUTHORIZER_CACHE_TTL`, `AUTHORIZER_NEGATIVE_CACHE_TTL`) belongs to the gateway and identity process environment ([`reference/env.md`](../env.md)), never control-plane config revisions.
 
 ```yaml
 authorizer:
-  url: http://topaz:9393
-  timeout: 2s
-  cache_ttl: 5s
-  negative_cache_ttl: 2s
-  token_env: TOPAZ_API_KEY
+  mode: authzen
 ```
 
 <!-- generated from schema: authorizer.json#/properties/authorizer authorizer.json#/$defs/authorizer/properties -->
 | Field | Rule |
 |-------|------|
 | `authorizer` | External OpenID AuthZEN 1.0 PDP configuration. Mutually exclusive with `roles`, `creator_role`, and `custom_roles` |
-| `url` | Base URL of an OpenID AuthZEN 1.0 PDP (`http://` or `https://`, optional path prefix without trailing slash, no credentials or query). Plat5 appends `/access/v1/evaluation` and `/access/v1/evaluations` |
-| `timeout` | HTTP timeout for each AuthZEN request, as a duration (`2s`). Default `2s` |
-| `cache_ttl` | How long the gateway caches positive (`decision: true`) answers from the authorizer (`0s` disables caching). Default `0s` |
-| `negative_cache_ttl` | How long the gateway caches negative (`decision: false`) answers from the authorizer (`0s` disables caching). Default `0s` |
-| `token_env` | Optional environment variable name on the gateway and identity holding a bearer token sent as `Authorization: Bearer <value>` to the PDP. Never put plaintext secrets in config |
+| `mode` | External authorization protocol. Currently only `authzen` (OpenID AuthZEN 1.0). Runtime PDP wiring (`AUTHORIZER_URL`, `AUTHORIZER_TOKEN`, `AUTHORIZER_TIMEOUT`, `AUTHORIZER_CACHE_TTL`, `AUTHORIZER_NEGATIVE_CACHE_TTL`) belongs to gateway and identity process environment |
 <!-- end generated -->
 
 ## Record-level resources
@@ -54,4 +48,4 @@ Plat5 calls `POST {url}/access/v1/evaluation` for a single action and `POST {url
 - **Context:** Gateway requests include `client_ip`, `request_id`, and matched route `params`.
 - **Fail closed:** Timeouts, transport errors, HTTP redirects, non-2xx responses, or invalid JSON return **503** `SERVICE_UNAVAILABLE`. A `decision: false` takes the same uniform **403** path (and failed-auth IP limiter) as built-in RBAC.
 - **Credential scopes:** If a key or JWT is scope-narrowed, only actions permitted by the credential's scopes can succeed; an external PDP can never widen a narrowed credential.
-- **Caching:** `cache_ttl` and `negative_cache_ttl` default to `0s` (immediate consistency, no cache). Set short TTLs (for example `2s`–`5s`) on high-traffic read endpoints when a few seconds of staleness is acceptable.
+- **Caching:** `AUTHORIZER_CACHE_TTL` and `AUTHORIZER_NEGATIVE_CACHE_TTL` default to `0s` (immediate consistency, no cache). Set short TTLs (for example `2s`–`5s`) on high-traffic read endpoints when a few seconds of staleness is acceptable.

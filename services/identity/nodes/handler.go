@@ -196,7 +196,7 @@ func (h *Handler) SetRateLimitTier(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	before, after, err := h.store.SetRateLimitTier(ctx, nodeID, tier)
+	before, after, err := h.store.SetRateLimitTier(ctx, h.src.Current(), nodeID, tier)
 	if err != nil {
 		return httpx.MapDB(ctx, err, "failed to set rate limit tier", notFound(nodeID))
 	}

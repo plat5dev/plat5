@@ -33,6 +33,7 @@ const testSchema = "identity_test_members"
 // testConfig is a feed body: org > folder > project, and roles for each case.
 const testConfig = `{
 	"revision": 1, "deletion_grace": "30d", "reserved_slugs": ["new"],
+	"rate_limit_tiers": ["enterprise", "pro"],
 	"kinds": {
 		"organization": { "path": "/orgs/{organization}", "list_permission": "organization:read" },
 		"folder": { "parent": "organization", "path": "/folders/{folder}", "list_permission": "folder:read" },

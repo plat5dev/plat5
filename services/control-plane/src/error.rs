@@ -13,7 +13,6 @@ pub struct ApiErrorBody {
     pub code: &'static str,
     pub message: String,
     pub request_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
 }
 

@@ -182,12 +182,16 @@ pub(crate) async fn feed_observability(mut request: Request, next: Next) -> Resp
     response
 }
 
+#[derive(serde::Deserialize)]
+struct DryRunQuery {
+    #[serde(default)]
+    dry_run: bool,
+}
+
 fn required_access(request: &Request) -> AccessLevel {
     if request.method() == Method::POST && request.uri().path() == "/apply" {
-        let is_dry_run = request
-            .uri()
-            .query()
-            .is_some_and(|q| q.split('&').any(|kv| kv == "dry_run=true"));
+        let is_dry_run = axum::extract::Query::<DryRunQuery>::try_from_uri(request.uri())
+            .is_ok_and(|q| q.0.dry_run);
         if !is_dry_run {
             return AccessLevel::Apply;
         }

@@ -59,7 +59,9 @@ func main() {
 	defer stop()
 
 	src := &feed.Source{}
-	follower := feed.NewFollower(cfg.ControlPlaneURL, src, baseLogger).WithReplica(telemetry.ServiceInstanceID())
+	follower := feed.NewFollower(cfg.ControlPlaneURL, src, baseLogger).
+		WithReplica(telemetry.ServiceInstanceID()).
+		WithAuthorizer(cfg.Authorizer)
 
 	pdp := access.NewHTTPPDP()
 	nodeStore := nodes.NewStore(pool)

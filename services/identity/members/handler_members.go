@@ -153,9 +153,10 @@ func (h *Handler) ListInvites(c fiber.Ctx) error {
 	if err != nil {
 		return mapErr(c, err, "failed to list invites", "invite", "")
 	}
+	extAuthz := h.src.Current().ExternalAuthz()
 	out := make([]InviteResponse, 0, len(list))
 	for _, inv := range list {
-		out = append(out, inviteResponse(inv))
+		out = append(out, inviteResponse(inv, extAuthz))
 	}
 	return c.JSON(fiber.Map{"invites": out, "has_more": hasMore})
 }
@@ -169,13 +170,14 @@ func (h *Handler) CreateInvite(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	inv, err := h.store.CreateInvite(c.Context(), h.src.Current(), httpx.PathParam(c, "node_id"), in)
+	snap := h.src.Current()
+	inv, err := h.store.CreateInvite(c.Context(), snap, httpx.PathParam(c, "node_id"), in)
 	if err != nil {
 		return mapErr(c, err, "failed to create invite", "invite", "")
 	}
 	auditx.Set(c, auditx.Details{"invite_id": inv.ID})
 	auditx.SetCreated(c, inv.ID)
-	return c.Status(fiber.StatusCreated).JSON(inviteResponse(inv))
+	return c.Status(fiber.StatusCreated).JSON(inviteResponse(inv, snap.ExternalAuthz()))
 }
 
 func (h *Handler) RevokeInvite(c fiber.Ctx) error {
@@ -216,12 +218,33 @@ func (h *Handler) Redeem(c fiber.Ctx) error {
 	if r.Binding != nil {
 		d["binding_id"] = r.Binding.ID
 		auditx.SetCreated(c, r.Binding.ID)
+	} else if len(r.GrantBindings) > 0 {
+		auditx.SetCreated(c, r.GrantBindings[0].ID)
+	}
+	chain := make([]string, 0, len(node.Ancestors)+1+len(r.GrantBindings))
+	seenNodes := make(map[string]bool, len(node.Ancestors)+1+len(r.GrantBindings))
+	for _, a := range node.Ancestors {
+		if !seenNodes[a.ID] {
+			seenNodes[a.ID] = true
+			chain = append(chain, a.ID)
+		}
+	}
+	if !seenNodes[node.ID] {
+		seenNodes[node.ID] = true
+		chain = append(chain, node.ID)
+	}
+	if len(r.GrantBindings) > 0 {
+		grantIDs := make([]string, 0, len(r.GrantBindings))
+		for _, gb := range r.GrantBindings {
+			grantIDs = append(grantIDs, gb.ID)
+			if !seenNodes[gb.NodeID] {
+				seenNodes[gb.NodeID] = true
+				chain = append(chain, gb.NodeID)
+			}
+		}
+		d["grant_binding_ids"] = grantIDs
 	}
 	auditx.Set(c, d)
-	chain := make([]string, 0, len(node.Ancestors)+1)
-	for _, a := range node.Ancestors {
-		chain = append(chain, a.ID)
-	}
-	auditx.SetNamed(c, append(chain, node.ID), r.MemberID)
+	auditx.SetNamed(c, chain, r.MemberID)
 	return c.JSON(RedeemResponse{MemberID: r.MemberID, Node: node})
 }

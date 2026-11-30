@@ -299,6 +299,7 @@ type Redeemed struct {
 	Node          *nodes.Node
 	MemberCreated bool
 	Binding       *rbac.Binding
+	GrantBindings []*rbac.Binding
 }
 
 // Redeem uses a root invite for a user. Creates the member if not present in
@@ -417,6 +418,7 @@ func (s *Store) Redeem(ctx context.Context, snap *feed.Snapshot, userID, token s
 			}
 			if b != nil {
 				granted = true
+				out.GrantBindings = append(out.GrantBindings, b)
 			}
 		}
 		if granted {

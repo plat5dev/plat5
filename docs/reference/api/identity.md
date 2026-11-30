@@ -27,12 +27,12 @@ Each is optional: without it, nobody is bound, and the list is the full list. A 
 | `POST` | `/roots/{kind}` | `{ display_name, slug? }`. A root kind. Returns the node, **201** |
 | `GET` | `/nodes` | Every node, unfiltered: `?kind=`, `?parent_id=`, `?status=`. For other front doors |
 | `POST` | `/nodes/{node_id}/release-slug` | <a id="slug-release"></a>On a purged root: frees its slug for a new root. **409** `SLUG_NOT_RELEASABLE` on a node that isn't a purged root. For an operator plane |
-| `GET` | `/nodes/{root_id}/rate-limit-tier` | Returns `{ rate_limit_tier }` (opaque tier name or `null`). Root nodes only (**404** on a child node) |
-| `PATCH` | `/nodes/{root_id}/rate-limit-tier` | `{ rate_limit_tier }`: opaque tier name (`[a-z0-9:._-]+`, max 64) or `null` to clear. Root nodes only (**404** on a child node). For internal services and operator front doors; not generated in customer routes. Returns `{ rate_limit_tier }` |
+| `GET` | `/nodes/{root_id}/rate-limit-tier` | Returns `{ rate_limit_tier }` (configured tier name or `null`). Root nodes only (**404** on a child node) |
+| `PATCH` | `/nodes/{root_id}/rate-limit-tier` | `{ rate_limit_tier }`: configured tier name from `rate_limits.<policy>.tiers` (`422` if unknown) or `null` to clear. Root nodes only (**404** on a child node). For internal services and operator front doors; not generated in customer routes. Returns `{ rate_limit_tier }` |
 
 ## Bindings
 
-In external `authorizer` mode, `/bindings` and `/bindings/{binding_id}` return **404** on both reads and writes (authorization lives in the external PDP). `GET /nodes/{node_id}/memberships/{member_id}` works in both modes (omitting `bindings` and `permissions` in external `authorizer` mode).
+In external `authorizer` mode, `/bindings`, `/bindings/{binding_id}`, and `/memberships/{member_id}` return **404** (authorization lives in the external PDP; use `GET /nodes/{root_id}/members/{member_id}` for member status).
 
 | Method | Path | Notes |
 |--------|------|--------|

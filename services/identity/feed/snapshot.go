@@ -6,7 +6,6 @@ package feed
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -21,27 +20,28 @@ const (
 	maxDurationSecs      = 36_500 * 86_400 // 100 years, safely inside int64 ns (~292y)
 )
 
-// Authorizer is the deployment-wide external OpenID AuthZEN 1.0 PDP.
+// Authorizer is the deployment-wide external OpenID AuthZEN 1.0 PDP wiring
+// loaded from process environment (`AUTHORIZER_*`).
 type Authorizer struct {
-	URL      string
-	Timeout  time.Duration
-	TokenEnv string
-	Token    string
+	URL     string
+	Timeout time.Duration
+	Token   string
 }
 
 // Snapshot is one revision of the config. Read it once per request or sweep,
 // so one piece of work sees one config.
 type Snapshot struct {
-	Revision      int64
-	DeletionGrace time.Duration
-	ReservedSlugs map[string]bool
-	PolicyClaims  map[string]bool
-	Kinds         map[string]Kind
-	Roles         map[string]Role
-	CreatorRole   string
-	CustomRoles   bool
-	Permissions   map[string]PermissionMeta
-	Authorizer    *Authorizer
+	Revision       int64
+	DeletionGrace  time.Duration
+	ReservedSlugs  map[string]bool
+	PolicyClaims   map[string]bool
+	Kinds          map[string]Kind
+	Roles          map[string]Role
+	CreatorRole    string
+	CustomRoles    bool
+	Permissions    map[string]PermissionMeta
+	RateLimitTiers map[string]bool
+	Authorizer     *Authorizer
 
 	// Precomputed role-binding indices built once via ensureRoleIndices().
 	roleIdxOnce   sync.Once
@@ -150,27 +150,13 @@ type PermissionMeta struct {
 	Assignable  bool
 }
 
-// PermissionCatalog returns the snapshot's permission catalog, falling back to
-// permissions referenced by kinds and predefined roles (excluding "*") when
-// the feed omitted the catalog.
+// PermissionCatalog returns the snapshot's permission catalog served by the
+// control plane.
 func (s *Snapshot) PermissionCatalog() map[string]PermissionMeta {
-	if len(s.Permissions) > 0 {
-		return s.Permissions
+	if s == nil || len(s.Permissions) == 0 {
+		return map[string]PermissionMeta{}
 	}
-	out := make(map[string]PermissionMeta)
-	for _, k := range s.Kinds {
-		if k.ListPermission != "" && k.ListPermission != "*" {
-			out[k.ListPermission] = PermissionMeta{Assignable: true}
-		}
-	}
-	for _, r := range s.Roles {
-		for _, p := range r.Permissions {
-			if p != "*" {
-				out[p] = PermissionMeta{Assignable: true}
-			}
-		}
-	}
-	return out
+	return s.Permissions
 }
 
 // Role is one entry of the roles document (docs/reference/config/roles.md).
@@ -239,9 +225,7 @@ var (
 )
 
 type wireAuthorizer struct {
-	URL      string `json:"url"`
-	Timeout  string `json:"timeout"`
-	TokenEnv string `json:"token_env"`
+	Mode string `json:"mode"`
 }
 
 type wireKind struct {
@@ -279,13 +263,20 @@ type wireSnapshot struct {
 	CreatorRole       string                        `json:"creator_role"`
 	CustomRoles       *wireCustomRoles              `json:"custom_roles"`
 	PermissionCatalog map[string]wirePermissionMeta `json:"permission_catalog"`
+	RateLimitTiers    []string                      `json:"rate_limit_tiers"`
 	Authorizer        *wireAuthorizer               `json:"authorizer"`
 }
 
-// Parse reads a feed body. The control plane validated the config at apply;
-// this refuses only what identity can't work with, so a bad snapshot is
-// skipped and the current one kept.
+// Parse reads a feed body without process-environment authorizer wiring.
 func Parse(body []byte) (*Snapshot, error) {
+	return ParseWithAuthorizer(body, nil)
+}
+
+// ParseWithAuthorizer reads a feed body and resolves optional external
+// authorizer mode against the process-environment PDP wiring (AUTHORIZER_*).
+// The control plane validated the config at apply; this refuses only what
+// identity can't work with, so a bad snapshot is skipped and the current one kept.
+func ParseWithAuthorizer(body []byte, envAuthz *Authorizer) (*Snapshot, error) {
 	var w wireSnapshot
 	if err := json.Unmarshal(body, &w); err != nil {
 		return nil, err
@@ -303,14 +294,20 @@ func Parse(body []byte) (*Snapshot, error) {
 		catalogWire = w.CustomRoles.Permissions
 	}
 	s := &Snapshot{
-		Revision:      w.Revision,
-		DeletionGrace: grace,
-		ReservedSlugs: make(map[string]bool, len(w.ReservedSlugs)),
-		PolicyClaims:  make(map[string]bool, len(w.PolicyClaims)),
-		Kinds:         make(map[string]Kind, len(w.Kinds)),
-		CreatorRole:   w.CreatorRole,
-		CustomRoles:   w.CustomRoles != nil,
-		Permissions:   make(map[string]PermissionMeta, len(catalogWire)),
+		Revision:       w.Revision,
+		DeletionGrace:  grace,
+		ReservedSlugs:  make(map[string]bool, len(w.ReservedSlugs)),
+		PolicyClaims:   make(map[string]bool, len(w.PolicyClaims)),
+		Kinds:          make(map[string]Kind, len(w.Kinds)),
+		CreatorRole:    w.CreatorRole,
+		CustomRoles:    w.CustomRoles != nil,
+		Permissions:    make(map[string]PermissionMeta, len(catalogWire)),
+		RateLimitTiers: make(map[string]bool, len(w.RateLimitTiers)),
+	}
+	for _, tier := range w.RateLimitTiers {
+		if t := strings.TrimSpace(tier); t != "" {
+			s.RateLimitTiers[t] = true
+		}
 	}
 	for _, claim := range w.PolicyClaims {
 		if c := strings.TrimSpace(claim); c != "" {
@@ -318,31 +315,14 @@ func Parse(body []byte) (*Snapshot, error) {
 		}
 	}
 	if w.Authorizer != nil {
-		u := strings.TrimRight(strings.TrimSpace(w.Authorizer.URL), "/")
-		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
-			return nil, fmt.Errorf("authorizer.url: must be http or https")
+		if w.Authorizer.Mode != "authzen" {
+			return nil, fmt.Errorf("authorizer.mode: unsupported mode %q", w.Authorizer.Mode)
 		}
-		timeout := 2 * time.Second
-		if w.Authorizer.Timeout != "" {
-			var err error
-			timeout, err = ParseDuration(w.Authorizer.Timeout)
-			if err != nil {
-				return nil, fmt.Errorf("authorizer.timeout: %w", err)
-			}
+		if envAuthz == nil {
+			return nil, fmt.Errorf("snapshot enables external authorizer (mode: authzen) but AUTHORIZER_URL is not set")
 		}
-		var token string
-		if w.Authorizer.TokenEnv != "" {
-			token = strings.TrimSpace(os.Getenv(w.Authorizer.TokenEnv))
-			if token == "" {
-				return nil, fmt.Errorf("authorizer.token_env references %s, which is not set", w.Authorizer.TokenEnv)
-			}
-		}
-		s.Authorizer = &Authorizer{
-			URL:      u,
-			Timeout:  timeout,
-			TokenEnv: w.Authorizer.TokenEnv,
-			Token:    token,
-		}
+		a := *envAuthz
+		s.Authorizer = &a
 	}
 	for perm, wm := range catalogWire {
 		if perm == "*" {

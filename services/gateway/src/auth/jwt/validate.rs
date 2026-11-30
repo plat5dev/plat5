@@ -66,7 +66,7 @@ fn validate_token_sync(
     }
 
     let mut validation = Validation::new(alg);
-    validation.leeway = 0;
+    validation.leeway = 60;
     validation.validate_nbf = true;
     validation.set_issuer(&[issuer]);
     match allowed_audiences {
@@ -320,12 +320,23 @@ mod tests {
         }));
         assert!(validate_token_sync(&future_nbf, ISSUER, &set, &one_of).is_err());
 
-        // Expired by 5s must fail immediately (0s leeway).
+        // Expired within 60s leeway succeeds; expired beyond 60s fails.
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let within_leeway = sign(json!({
+            "iss": ISSUER,
+            "sub": "u1",
+            "aud": "api",
+            "exp": now - 30
+        }));
+        assert!(validate_token_sync(&within_leeway, ISSUER, &set, &one_of).is_ok());
         let expired = sign(json!({
             "iss": ISSUER,
             "sub": "u1",
             "aud": "api",
-            "exp": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - 5
+            "exp": now - 65
         }));
         assert!(validate_token_sync(&expired, ISSUER, &set, &one_of).is_err());
     }

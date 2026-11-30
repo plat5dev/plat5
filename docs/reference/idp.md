@@ -15,7 +15,7 @@ Plat5's gateway accepts signed JWT access tokens from any issuer (OAuth 2.0 JWT 
 
 Policy claim paths forwarded to admit for per-org `required_idp_claims` checks are configured in control-plane config via top-level `policy_claims` ([settings](config/settings.md)), not via gateway env.
 
-Each token is checked for an allowed asymmetric signature algorithm (`RS256/384/512`, `PS256/384/512`, `ES256/384`, `EdDSA`), `iss`, `aud` (unless `AUTH_ALLOWED_AUDIENCES=*`), `exp`, `nbf` (when present, zero leeway), a `kid` header matching a key in JWKS, signature validity, and a non-empty subject claim.
+Each token is checked for an allowed asymmetric signature algorithm (`RS256/384/512`, `PS256/384/512`, `ES256/384`, `EdDSA`), `iss`, `aud` (unless `AUTH_ALLOWED_AUDIENCES=*`), `exp`, `nbf` (when present, 60 seconds of clock leeway), a `kid` header matching a key in JWKS, signature validity, and a non-empty subject claim.
 
 ## Subject claim
 

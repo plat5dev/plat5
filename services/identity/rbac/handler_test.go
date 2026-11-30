@@ -16,12 +16,12 @@ import (
 )
 
 func TestExternalAuthorizerDisablesAllRBACRoutesWith404(t *testing.T) {
-	snap, err := feed.Parse([]byte(`{
+	snap, err := feed.ParseWithAuthorizer([]byte(`{
 		"revision": 1,
 		"deletion_grace": "30d",
-		"authorizer": { "url": "http://topaz:8383", "timeout": "2s" },
+		"authorizer": { "mode": "authzen" },
 		"kinds": { "organization": { "list_permission": "organization:read" } }
-	}`))
+	}`), &feed.Authorizer{URL: "http://topaz:8383", Timeout: 2 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,6 +42,7 @@ func TestExternalAuthorizerDisablesAllRBACRoutesWith404(t *testing.T) {
 		{"POST", "/nodes/" + nodeID + "/bindings", `{"member_id":"` + memberID + `","role":"admin"}`},
 		{"PATCH", "/nodes/" + nodeID + "/bindings/" + bindingID, `{"role":"admin"}`},
 		{"DELETE", "/nodes/" + nodeID + "/bindings/" + bindingID, ""},
+		{"GET", "/nodes/" + nodeID + "/memberships/" + memberID, ""},
 		{"GET", "/nodes/" + nodeID + "/groups", ""},
 		{"POST", "/nodes/" + nodeID + "/groups", `{"name":"ops"}`},
 		{"GET", "/nodes/" + nodeID + "/groups/" + groupID, ""},

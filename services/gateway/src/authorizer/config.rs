@@ -1,31 +1,28 @@
-//! Authorizer configuration DTOs and snapshot parsing.
+//! Authorizer configuration DTOs and snapshot resolution.
 
 use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::duration::parse_duration;
 use crate::route_map::Upstream;
 
 /// Raw top-level `authorizer` entry from the control plane's gateway feed.
+/// Runtime PDP wiring (`AUTHORIZER_URL`, `AUTHORIZER_TOKEN`, timeouts, cache TTLs)
+/// comes from process environment (`GatewayConfig::authorizer`).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct AuthorizerDoc {
-    pub url: String,
-    pub timeout: String,
-    pub cache_ttl: String,
-    pub negative_cache_ttl: String,
-    #[serde(default)]
-    pub token_env: Option<String>,
+    pub mode: String,
 }
 
-/// Compiled deployment-wide authorizer inside a loaded gateway snapshot.
+/// Compiled deployment-wide authorizer (from process environment, activated
+/// whenever the active control-plane snapshot enables `authorizer`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorizerSpec {
     pub url: String,
     pub timeout: Duration,
     pub cache_ttl: Duration,
     pub negative_cache_ttl: Duration,
-    /// Resolved bearer token from `token_env`, if configured.
+    /// Optional bearer token from `AUTHORIZER_TOKEN`.
     pub token: Option<String>,
 }
 
@@ -42,89 +39,60 @@ pub struct RouteResource {
     pub id: Upstream,
 }
 
-/// Parse and validate the optional top-level `authorizer` in a control-plane
-/// snapshot, resolving any referenced `token_env` from the process environment.
-pub fn parse_authorizer(doc: Option<&AuthorizerDoc>) -> Result<Option<AuthorizerSpec>, String> {
-    parse_authorizer_with_env(doc, |k| std::env::var(k).ok())
-}
-
-pub fn parse_authorizer_with_env(
+/// Resolve the optional top-level `authorizer` in a control-plane snapshot
+/// against the gateway's process-environment PDP wiring (`AUTHORIZER_*`).
+pub fn resolve_authorizer(
     doc: Option<&AuthorizerDoc>,
-    lookup_env: impl Fn(&str) -> Option<String>,
+    env_spec: Option<&AuthorizerSpec>,
 ) -> Result<Option<AuthorizerSpec>, String> {
     let Some(doc) = doc else {
         return Ok(None);
     };
-    let timeout = parse_duration(&doc.timeout)
-        .filter(|d| !d.is_zero())
-        .ok_or_else(|| {
-            format!(
-                "authorizer.timeout {:?} is invalid (must be >= 1s)",
-                doc.timeout
-            )
-        })?;
-    let cache_ttl = parse_duration(&doc.cache_ttl)
-        .ok_or_else(|| format!("authorizer.cache_ttl {:?} is invalid", doc.cache_ttl))?;
-    let negative_cache_ttl = parse_duration(&doc.negative_cache_ttl).ok_or_else(|| {
-        format!(
-            "authorizer.negative_cache_ttl {:?} is invalid",
-            doc.negative_cache_ttl
-        )
-    })?;
-    let url = doc.url.trim().trim_end_matches('/').to_string();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
+    if doc.mode != "authzen" {
         return Err(format!(
-            "authorizer.url {:?} must be http or https",
-            doc.url
+            "authorizer.mode {:?} is unsupported (expected \"authzen\")",
+            doc.mode
         ));
     }
-    let token = match &doc.token_env {
-        None => None,
-        Some(env_name) => {
-            let val = lookup_env(env_name)
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| {
-                    format!("authorizer.token_env references {env_name}, which is not set")
-                })?;
-            Some(val)
-        }
+    let Some(spec) = env_spec else {
+        return Err(
+            "snapshot enables external authorizer (mode: authzen) but AUTHORIZER_URL is not set"
+                .to_string(),
+        );
     };
-    Ok(Some(AuthorizerSpec {
-        url,
-        timeout,
-        cache_ttl,
-        negative_cache_ttl,
-        token,
-    }))
+    Ok(Some(spec.clone()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn sample_spec() -> AuthorizerSpec {
+        AuthorizerSpec {
+            url: "http://topaz:9393".into(),
+            timeout: Duration::from_secs(2),
+            cache_ttl: Duration::ZERO,
+            negative_cache_ttl: Duration::from_secs(5),
+            token: Some("secret-123".into()),
+        }
+    }
+
     #[test]
-    fn parse_authorizer_resolves_token_env_and_refuses_missing() {
+    fn resolve_authorizer_requires_env_spec_when_enabled() {
         let doc = AuthorizerDoc {
-            url: "http://topaz:8383/".into(),
-            timeout: "2s".into(),
-            cache_ttl: "0s".into(),
-            negative_cache_ttl: "5s".into(),
-            token_env: Some("TOPAZ_TOKEN".into()),
+            mode: "authzen".into(),
         };
-        let ok = parse_authorizer_with_env(Some(&doc), |k| {
-            (k == "TOPAZ_TOKEN").then(|| "secret-123".to_string())
-        })
-        .unwrap()
-        .unwrap();
-        assert_eq!(ok.url, "http://topaz:8383");
-        assert_eq!(ok.token.as_deref(), Some("secret-123"));
-        assert_eq!(ok.cache_ttl, Duration::ZERO);
-        assert_eq!(ok.negative_cache_ttl, Duration::from_secs(5));
+        let env = sample_spec();
+        assert_eq!(resolve_authorizer(Some(&doc), Some(&env)).unwrap(), Some(env.clone()));
+        assert!(resolve_authorizer(None, Some(&env)).unwrap().is_none());
+        assert!(resolve_authorizer(None, None).unwrap().is_none());
 
-        let err = parse_authorizer_with_env(Some(&doc), |_| None).unwrap_err();
-        assert!(err.contains("TOPAZ_TOKEN"), "{err}");
+        let err = resolve_authorizer(Some(&doc), None).unwrap_err();
+        assert!(err.contains("AUTHORIZER_URL"), "{err}");
 
-        assert!(parse_authorizer_with_env(None, |_| None).unwrap().is_none());
+        let bad = AuthorizerDoc {
+            mode: "unknown".into(),
+        };
+        assert!(resolve_authorizer(Some(&bad), Some(&env)).is_err());
     }
 }

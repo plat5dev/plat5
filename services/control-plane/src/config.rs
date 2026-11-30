@@ -12,8 +12,6 @@ pub const ROUTE_CHECKS_PATH: &str = "/access/routes";
 pub const DEFAULT_CONNECT_TIMEOUT: &str = "10s";
 pub const DEFAULT_READ_TIMEOUT: &str = "30s";
 pub const DEFAULT_MAX_BODY_BYTES: u64 = 10_485_760;
-pub const DEFAULT_AUTHORIZER_TIMEOUT: &str = "2s";
-pub const DEFAULT_AUTHORIZER_CACHE_TTL: &str = "0s";
 
 pub const USER_SCOPE: &str = "user";
 pub const PUBLIC_SCOPE: &str = "public";
@@ -135,19 +133,23 @@ pub struct Kind {
     pub list_permission: String,
     /// Whether creating a node of this kind binds its creator with `creator_role`.
     /// Sent only when off, so a reader takes a missing value as on.
-    #[serde(default = "yes", skip_serializing_if = "is_yes")]
-    pub bind_creator: bool,
+    #[serde(default, skip_serializing_if = "is_default_bind_creator")]
+    pub bind_creator: Option<bool>,
 }
 
 fn yes() -> bool {
     true
 }
 
-fn is_yes(b: &bool) -> bool {
-    *b
+fn is_default_bind_creator(b: &Option<bool>) -> bool {
+    !matches!(b, Some(false))
 }
 
 impl Kind {
+    /// Whether creating a node of this kind binds its creator (defaults to true).
+    pub fn bind_creator_enabled(&self) -> bool {
+        self.bind_creator.unwrap_or(true)
+    }
     /// The literal of the kind's path piece: `/projects` for `/projects/{project}`.
     pub fn collection(&self) -> &str {
         match self.path[1..].find('/') {
@@ -225,27 +227,12 @@ pub struct PermissionMeta {
     pub assignable: bool,
 }
 
-fn default_authorizer_timeout() -> String {
-    DEFAULT_AUTHORIZER_TIMEOUT.to_string()
-}
-
-fn default_authorizer_cache_ttl() -> String {
-    DEFAULT_AUTHORIZER_CACHE_TTL.to_string()
-}
-
-/// Top-level external AuthZEN 1.0 PDP definition (`authorizer`).
+/// Top-level external authorization mode (`authorizer`).
+/// Runtime PDP wiring (URL, bearer token, timeouts, cache TTLs) lives in process env.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Authorizer {
-    pub url: String,
-    #[serde(default = "default_authorizer_timeout")]
-    pub timeout: String,
-    #[serde(default = "default_authorizer_cache_ttl")]
-    pub cache_ttl: String,
-    #[serde(default = "default_authorizer_cache_ttl")]
-    pub negative_cache_ttl: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token_env: Option<String>,
+    pub mode: String,
 }
 
 /// Optional AuthZEN resource override on a route or verb (`{ type, id }`).

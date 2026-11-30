@@ -24,7 +24,7 @@ The boundary between **process env** and **control-plane config** is the systems
 | Kept in process env | Why |
 |---------------------|-----|
 | Wiring and module switches: URLs, ports, `AUDIT_MODE` / `AUDIT_URL`, `RATE_LIMIT_ENABLED` / `VALKEY_URL` | Infrastructure plumbing needed to boot and connect services, and outside the config API so an admin token can't weaken audit or rate limiting ([audit](audit.md#on-and-off), [gateway](../reference/gateway.md#rate-limits)) |
-| Secrets: `ADMIN_TOKEN`, `AUTH_CONFIG_FILE`, `UPSTREAM_SIGNING_KEY`, authorizer `token_env` values | Credentials never live in config revisions |
+| Secrets: `ADMIN_TOKEN`, `AUTH_CONFIG_FILE`, `UPSTREAM_SIGNING_KEY`, `AUTHORIZER_TOKEN` | Credentials never live in config revisions |
 | IdP trust anchors and claim mappings: `AUTH_ISSUER`, `AUTH_JWKS_URI`, `AUTH_ALLOWED_AUDIENCES`, `AUTH_SUBJECT_CLAIM`, `AUTH_NAME_CLAIMS`, `AUTH_SCOPE_CLAIM` | Trust root for authentication; kept outside the config API |
 | Environment plumbing: `CORS_ALLOWED_ORIGINS`, `CORS_ALLOWED_HEADERS`, `SECRET_BRAND`, `ADMIT_CACHE_TTL`, `ADMIT_NEGATIVE_CACHE_TTL` | Per-environment or boot-time runtime parameters (e.g. `localhost` vs production origins; changing `SECRET_BRAND` invalidates minted keys) |
 | Per-tree tenant data | Owned by identity's API and Postgres |
@@ -37,7 +37,7 @@ The control plane validates and stores one flat object (`schema/config.json`): t
 deletion_grace: 30d
 reserved_slugs: [new, settings, api, admin]
 kinds: { … }
-roles: { … }       # or top-level authorizer: { url: … } (mutually exclusive)
+roles: { … }       # or top-level authorizer: { mode: authzen } (mutually exclusive)
 creator_role: admin
 rate_limits: { … }
 services:

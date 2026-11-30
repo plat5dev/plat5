@@ -30,6 +30,7 @@ func snapshot(t *testing.T, grace string, kinds string) *feed.Snapshot {
 	t.Helper()
 	s, err := feed.Parse([]byte(fmt.Sprintf(`{
 		"revision": 1, "deletion_grace": %q, "reserved_slugs": ["new", "settings"],
+		"rate_limit_tiers": ["enterprise", "pro"],
 		"kinds": { %s }
 	}`, grace, kinds)))
 	if err != nil {

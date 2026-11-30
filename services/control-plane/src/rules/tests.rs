@@ -138,11 +138,7 @@ fn authorizer_all_or_nothing() {
     c.as_object_mut().unwrap().remove("roles");
     c.as_object_mut().unwrap().remove("creator_role");
     c["authorizer"] = json!({
-        "url": "http://topaz:8383",
-        "timeout": "3s",
-        "cache_ttl": "5s",
-        "negative_cache_ttl": "1s",
-        "token_env": "TOPAZ_API_KEY"
+        "mode": "authzen"
     });
     c["services"] = json!({
         "docs": {
@@ -239,6 +235,15 @@ fn authorizer_all_or_nothing() {
         .unwrap_err()
         .iter()
         .any(|e| e.path == "custom_roles"));
+
+    // Explicit bind_creator cannot be set when authorizer is configured.
+    let mut bad = c.clone();
+    bad["kinds"]["project"]["bind_creator"] = json!(false);
+    let cfg: Config = serde_json::from_value(bad).unwrap();
+    assert!(super::check(&cfg)
+        .unwrap_err()
+        .iter()
+        .any(|e| e.path == "kinds.project.bind_creator"));
 
     // Neither roles nor authorizer is refused.
     let mut bad = base();
@@ -674,8 +679,8 @@ fn bind_creator_defaults_on() {
     c["kinds"]["project"]["bind_creator"] = json!(false);
     run(c.clone()).unwrap();
     let config: Config = serde_json::from_value(c).unwrap();
-    assert!(config.kinds["organization"].bind_creator);
-    assert!(!config.kinds["project"].bind_creator);
+    assert!(config.kinds["organization"].bind_creator_enabled());
+    assert!(!config.kinds["project"].bind_creator_enabled());
     let sent = serde_json::to_value(&config.kinds).unwrap();
     assert_eq!(sent["organization"].get("bind_creator"), None);
     assert_eq!(sent["project"]["bind_creator"], json!(false));

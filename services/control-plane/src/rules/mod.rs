@@ -105,11 +105,6 @@ fn check_durations(config: &Config, errs: &mut Vec<FieldError>) {
     if let Some(d) = &config.defaults.timeouts.read {
         check_duration(d, "defaults.timeouts.read", errs);
     }
-    if let Some(a) = &config.authorizer {
-        check_duration(&a.timeout, "authorizer.timeout", errs);
-        check_duration(&a.cache_ttl, "authorizer.cache_ttl", errs);
-        check_duration(&a.negative_cache_ttl, "authorizer.negative_cache_ttl", errs);
-    }
     for (name, p) in &config.rate_limits {
         check_duration(&p.window, format!("rate_limits.{name}.window"), errs);
         for (tier, tl) in &p.tiers {
@@ -244,6 +239,14 @@ fn check_authz_mode(config: &Config, errs: &mut Vec<FieldError>) {
                 "custom_roles",
                 "cannot be set when authorizer is configured",
             ));
+        }
+        for (name, kind) in &config.kinds {
+            if kind.bind_creator.is_some() {
+                errs.push(FieldError::new(
+                    format!("kinds.{name}.bind_creator"),
+                    "cannot be set when authorizer is configured",
+                ));
+            }
         }
         return;
     }

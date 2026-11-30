@@ -12,17 +12,14 @@ import (
 	"github.com/plat5dev/plat5/identity/feed"
 )
 
-func TestFeedParsesAuthorizerAndTokenEnv(t *testing.T) {
-	t.Setenv("TEST_TOPAZ_TOKEN", "tok-abc")
+func TestFeedParsesAuthorizerAndEnvWiring(t *testing.T) {
 	raw := []byte(`{
 		"revision": 3,
 		"deletion_grace": "30d",
 		"reserved_slugs": [],
 		"policy_claims": ["amr", "idp_connection"],
 		"authorizer": {
-			"url": "http://topaz:8383/",
-			"timeout": "3s",
-			"token_env": "TEST_TOPAZ_TOKEN"
+			"mode": "authzen"
 		},
 		"kinds": {
 			"organization": { "list_permission": "organization:read" },
@@ -32,9 +29,14 @@ func TestFeedParsesAuthorizerAndTokenEnv(t *testing.T) {
 			}
 		}
 	}`)
-	snap, err := feed.Parse(raw)
+	envAuthz := &feed.Authorizer{
+		URL:     "http://topaz:8383",
+		Timeout: 3 * time.Second,
+		Token:   "tok-abc",
+	}
+	snap, err := feed.ParseWithAuthorizer(raw, envAuthz)
 	if err != nil {
-		t.Fatalf("Parse failed: %v", err)
+		t.Fatalf("ParseWithAuthorizer failed: %v", err)
 	}
 	if !snap.ExternalAuthz() || snap.Authorizer == nil {
 		t.Fatal("expected external authorizer mode")
@@ -46,22 +48,20 @@ func TestFeedParsesAuthorizerAndTokenEnv(t *testing.T) {
 		t.Fatalf("unexpected policy_claims: %+v", snap.PolicyClaims)
 	}
 
-	// Missing env var refuses the snapshot.
-	t.Setenv("TEST_TOPAZ_TOKEN", "")
-	if _, err := feed.Parse(raw); err == nil {
-		t.Fatal("expected error when token_env is unset")
+	// Missing env authorizer refuses the snapshot.
+	if _, err := feed.ParseWithAuthorizer(raw, nil); err == nil {
+		t.Fatal("expected error when AUTHORIZER_URL is unset")
 	}
 
 	// Mutual exclusion: authorizer + roles is refused.
-	t.Setenv("TEST_TOPAZ_TOKEN", "tok-abc")
 	both := []byte(`{
 		"revision": 4,
-		"authorizer": { "url": "http://topaz:8383", "timeout": "3s", "token_env": "TEST_TOPAZ_TOKEN" },
+		"authorizer": { "mode": "authzen" },
 		"kinds": { "organization": { "list_permission": "organization:read" } },
 		"roles": { "admin": { "permissions": ["*"], "bindable_at": ["organization"] } },
 		"creator_role": "admin"
 	}`)
-	if _, err := feed.Parse(both); err == nil {
+	if _, err := feed.ParseWithAuthorizer(both, envAuthz); err == nil {
 		t.Fatal("expected error when both authorizer and roles are set")
 	}
 }

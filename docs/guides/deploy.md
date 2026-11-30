@@ -76,7 +76,7 @@ Both **audit** and **rate limiting** default to on (`AUDIT_URL` and `VALKEY_URL`
 
 - **Audit mode (`AUDIT_MODE`):** defaults to `sync` (fail-closed intent before forward). Set `AUDIT_MODE=async` for lower write latency via background queuing, or `AUDIT_MODE=off` to disable audit writes (then don't run the `audit` container and omit `audit` from `services`).
 - **Without rate limiting:** set `RATE_LIMIT_ENABLED=false` on the gateway and don't run `valkey`. Rate-limit policies in your config are still accepted at apply and ignored at runtime. When enabled, rate limiting fails open if Valkey is unreachable and resumes automatically when Valkey recovers.
-- **With an external AuthZEN PDP:** put the PDP on `plat5_plat5` (or point top-level `authorizer.url` at an HTTPS endpoint) and set any `token_env` environment variable on both `gateway` and `identity` ([authorizer](../reference/config/authorizer.md)).
+- **With an external AuthZEN PDP:** put the PDP on `plat5_plat5` (or an HTTPS endpoint) and set `AUTHORIZER_URL` (and optional `AUTHORIZER_TOKEN`, `AUTHORIZER_TIMEOUT`, `AUTHORIZER_CACHE_TTL`, `AUTHORIZER_NEGATIVE_CACHE_TTL`) on `gateway` and `identity` ([authorizer](../reference/config/authorizer.md), [env](../reference/env.md)).
 
 Full env reference: [`reference/env.md`](../reference/env.md).
 

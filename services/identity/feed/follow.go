@@ -29,6 +29,7 @@ type Follower struct {
 	client        *http.Client
 	url           string
 	replica       string
+	authorizer    *Authorizer
 	src           *Source
 	log           zerolog.Logger
 	revision      int64
@@ -51,6 +52,12 @@ func NewFollower(baseURL string, src *Source, log zerolog.Logger) *Follower {
 // WithReplica sets the replica id reported on every control-plane poll for GET /status.
 func (f *Follower) WithReplica(replica string) *Follower {
 	f.replica = strings.TrimSpace(replica)
+	return f
+}
+
+// WithAuthorizer supplies the process-environment AuthZEN PDP wiring (AUTHORIZER_*).
+func (f *Follower) WithAuthorizer(a *Authorizer) *Follower {
+	f.authorizer = a
 	return f
 }
 
@@ -243,7 +250,7 @@ func (f *Follower) fetch(ctx context.Context, after *int64) (fetched, error) {
 		return fetched{}, fmt.Errorf("control plane answered %d", resp.StatusCode)
 	}
 
-	snap, err := Parse(body)
+	snap, err := ParseWithAuthorizer(body, f.authorizer)
 	if err != nil {
 		// Move past it: the next change is still picked up.
 		var head struct {

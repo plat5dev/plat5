@@ -18,6 +18,5 @@ pub use client::{
     MAX_BATCH_EVALUATIONS,
 };
 pub use config::{
-    parse_authorizer, parse_authorizer_with_env, AuthorizerDoc, AuthorizerSpec, RouteResource,
-    RouteResourceDoc,
+    resolve_authorizer, AuthorizerDoc, AuthorizerSpec, RouteResource, RouteResourceDoc,
 };

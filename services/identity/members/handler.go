@@ -109,17 +109,17 @@ type KeyResponse struct {
 }
 
 type InviteResponse struct {
-	ID          string  `json:"id"`
-	RootID      string  `json:"root_id"`
-	Role        *string `json:"role"`
-	Grants      []Grant `json:"grants"`
-	MaxUses     *int    `json:"max_uses"` // null: unlimited
-	UseCount    int     `json:"use_count"`
-	Status      string  `json:"status"`
-	ExpiresAt   string  `json:"expires_at"`
-	TokenPrefix string  `json:"token_prefix"`
-	CreatedAt   string  `json:"created_at"`
-	Token       string  `json:"token,omitempty"`
+	ID          string   `json:"id"`
+	RootID      string   `json:"root_id"`
+	Role        *string  `json:"role,omitempty"`
+	Grants      *[]Grant `json:"grants,omitempty"`
+	MaxUses     *int     `json:"max_uses"` // null: unlimited
+	UseCount    int      `json:"use_count"`
+	Status      string   `json:"status"`
+	ExpiresAt   string   `json:"expires_at"`
+	TokenPrefix string   `json:"token_prefix"`
+	CreatedAt   string   `json:"created_at"`
+	Token       string   `json:"token,omitempty"`
 }
 
 type SecurityPolicyResponse struct {
@@ -190,12 +190,21 @@ func keyResponse(k *Key, isPersonal bool) KeyResponse {
 	}
 }
 
-func inviteResponse(inv *Invite) InviteResponse {
-	return InviteResponse{
-		ID: inv.ID, RootID: inv.RootID, Role: inv.Role, Grants: inv.Grants,
+func inviteResponse(inv *Invite, externalAuthz bool) InviteResponse {
+	resp := InviteResponse{
+		ID: inv.ID, RootID: inv.RootID,
 		MaxUses: inv.MaxUses, UseCount: inv.UseCount, Status: inv.Status, ExpiresAt: httpx.FormatTime(inv.ExpiresAt),
 		TokenPrefix: inv.TokenPrefix, CreatedAt: httpx.FormatTime(inv.CreatedAt), Token: inv.Token,
 	}
+	if !externalAuthz {
+		resp.Role = inv.Role
+		grants := inv.Grants
+		if grants == nil {
+			grants = []Grant{}
+		}
+		resp.Grants = &grants
+	}
+	return resp
 }
 
 // --- shared handler helpers ---

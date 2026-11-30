@@ -4,13 +4,17 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
+
+	"github.com/plat5dev/plat5/identity/feed"
 )
 
 const (
-	defaultPort         = "3000"
-	defaultInternalPort = "3001"
-	defaultSecretBrand  = "plat5"
-	maxSecretBrandLen   = 32
+	defaultPort              = "3000"
+	defaultInternalPort      = "3001"
+	defaultSecretBrand       = "plat5"
+	maxSecretBrandLen        = 32
+	defaultAuthorizerTimeout = 2 * time.Second
 )
 
 // Config is process-level identity service configuration.
@@ -27,6 +31,9 @@ type Config struct {
 	// ControlPlaneURL is CONTROL_PLANE_URL: the control plane's internal base
 	// URL, where identity reads the config. Required.
 	ControlPlaneURL string
+	// Authorizer is optional external AuthZEN 1.0 PDP wiring (AUTHORIZER_*),
+	// activated whenever the loaded control-plane snapshot enables authorizer.
+	Authorizer *feed.Authorizer
 }
 
 func Load() (Config, error) {
@@ -42,12 +49,54 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	authorizer, err := authorizerFromEnv()
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		Port:            envOr("PORT", defaultPort),
 		InternalPort:    envOr("INTERNAL_PORT", defaultInternalPort),
 		DatabaseURL:     databaseURL,
 		SecretBrand:     brand,
 		ControlPlaneURL: controlPlane,
+		Authorizer:      authorizer,
+	}, nil
+}
+
+func authorizerFromEnv() (*feed.Authorizer, error) {
+	urlRaw, urlSet := os.LookupEnv("AUTHORIZER_URL")
+	tokRaw, tokSet := os.LookupEnv("AUTHORIZER_TOKEN")
+	timeoutRaw, timeoutSet := os.LookupEnv("AUTHORIZER_TIMEOUT")
+	return parseAuthorizerEnv(urlRaw, urlSet, tokRaw, tokSet, timeoutRaw, timeoutSet)
+}
+
+func parseAuthorizerEnv(urlRaw string, urlSet bool, tokRaw string, tokSet bool, timeoutRaw string, timeoutSet bool) (*feed.Authorizer, error) {
+	trimmedURL := strings.TrimSpace(urlRaw)
+	trimmedTok := strings.TrimSpace(tokRaw)
+	if !urlSet || trimmedURL == "" {
+		if tokSet && trimmedTok != "" {
+			return nil, fmt.Errorf("AUTHORIZER_TOKEN cannot be set without AUTHORIZER_URL")
+		}
+		return nil, nil
+	}
+	u := strings.TrimRight(trimmedURL, "/")
+	if (!strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://")) ||
+		strings.ContainsAny(u, "?#@ \t\r\n") {
+		return nil, fmt.Errorf("AUTHORIZER_URL %q must be an http:// or https:// base URL without credentials or query", urlRaw)
+	}
+	token := trimmedTok
+	timeout := defaultAuthorizerTimeout
+	if timeoutSet && strings.TrimSpace(timeoutRaw) != "" {
+		d, err := feed.ParseDuration(strings.TrimSpace(timeoutRaw))
+		if err != nil {
+			return nil, fmt.Errorf("AUTHORIZER_TIMEOUT: %w", err)
+		}
+		timeout = d
+	}
+	return &feed.Authorizer{
+		URL:     u,
+		Timeout: timeout,
+		Token:   token,
 	}, nil
 }
 

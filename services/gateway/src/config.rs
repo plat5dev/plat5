@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use crate::auth::jwt::Audiences;
 use crate::auth::{parse_claim_path, parse_subject_claim, NameClaims};
+use crate::authorizer::AuthorizerSpec;
 use crate::client_ip::TrustedProxies;
 use crate::duration::parse_duration;
 use crate::gateway::signing::UpstreamSigner;
@@ -14,6 +15,8 @@ const DEFAULT_SUBJECT_CLAIM: &str = "sub";
 const DEFAULT_NAME_CLAIMS: &str = "name,preferred_username";
 const DEFAULT_ADMIT_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_ADMIT_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(10);
+const DEFAULT_AUTHORIZER_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_AUTHORIZER_CACHE_TTL: Duration = Duration::ZERO;
 const DEFAULT_RATE_LIMIT_AUTH_FAILURE_REQUESTS: u64 = 60;
 const DEFAULT_RATE_LIMIT_AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 
@@ -67,6 +70,10 @@ pub struct GatewayConfig {
     pub cors_allowed_origins: Vec<String>,
     /// Extra request headers allowed on CORS preflight (`CORS_ALLOWED_HEADERS`).
     pub cors_allowed_headers: Vec<String>,
+
+    /// Optional external AuthZEN 1.0 PDP wiring (`AUTHORIZER_*`).
+    /// Activated whenever the loaded control-plane snapshot enables `authorizer`.
+    pub authorizer: Option<AuthorizerSpec>,
 }
 
 #[derive(Debug)]
@@ -140,6 +147,13 @@ impl GatewayConfig {
             parse_cors_origins(env::var("CORS_ALLOWED_ORIGINS").ok().as_deref())?;
         let cors_allowed_headers =
             parse_cors_headers(env::var("CORS_ALLOWED_HEADERS").ok().as_deref())?;
+        let authorizer = parse_authorizer_env(
+            env::var("AUTHORIZER_URL").ok().as_deref(),
+            env::var("AUTHORIZER_TOKEN").ok().as_deref(),
+            env::var("AUTHORIZER_TIMEOUT").ok().as_deref(),
+            env::var("AUTHORIZER_CACHE_TTL").ok().as_deref(),
+            env::var("AUTHORIZER_NEGATIVE_CACHE_TTL").ok().as_deref(),
+        )?;
 
         Ok(Self {
             port: env::var("PORT").unwrap_or_else(|_| DEFAULT_PORT.to_string()),
@@ -176,6 +190,7 @@ impl GatewayConfig {
             upstream_signer,
             cors_allowed_origins,
             cors_allowed_headers,
+            authorizer,
         })
     }
 }
@@ -514,6 +529,64 @@ fn parse_upstream_signer(
             key: "UPSTREAM_SIGNING_KEY",
             message,
         })
+}
+
+fn parse_authorizer_env(
+    url_raw: Option<&str>,
+    token_raw: Option<&str>,
+    timeout_raw: Option<&str>,
+    cache_ttl_raw: Option<&str>,
+    neg_cache_ttl_raw: Option<&str>,
+) -> Result<Option<AuthorizerSpec>, GatewayConfigError> {
+    let trimmed_url = url_raw.map(str::trim).filter(|s| !s.is_empty());
+    let trimmed_token = token_raw.map(str::trim).filter(|s| !s.is_empty());
+    let Some(raw_url) = trimmed_url else {
+        if trimmed_token.is_some() {
+            return Err(GatewayConfigError::Invalid {
+                key: "AUTHORIZER_TOKEN",
+                message: "cannot be set without AUTHORIZER_URL".to_string(),
+            });
+        }
+        return Ok(None);
+    };
+    let url = raw_url.trim_end_matches('/').to_string();
+    if !(url.starts_with("http://") || url.starts_with("https://"))
+        || url.contains('?')
+        || url.contains('#')
+        || url.contains('@')
+        || url.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return Err(GatewayConfigError::Invalid {
+            key: "AUTHORIZER_URL",
+            message: format!("{raw_url:?} must be an http:// or https:// base URL without credentials or query"),
+        });
+    }
+    let token = trimmed_token.map(ToString::to_string);
+    let timeout = match timeout_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => DEFAULT_AUTHORIZER_TIMEOUT,
+        Some(raw) => parse_positive_duration("AUTHORIZER_TIMEOUT", raw)?,
+    };
+    let cache_ttl = match cache_ttl_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => DEFAULT_AUTHORIZER_CACHE_TTL,
+        Some(raw) => parse_duration(raw).ok_or_else(|| GatewayConfigError::Invalid {
+            key: "AUTHORIZER_CACHE_TTL",
+            message: format!("{raw:?} is not a duration such as 0s or 5s"),
+        })?,
+    };
+    let negative_cache_ttl = match neg_cache_ttl_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => DEFAULT_AUTHORIZER_CACHE_TTL,
+        Some(raw) => parse_duration(raw).ok_or_else(|| GatewayConfigError::Invalid {
+            key: "AUTHORIZER_NEGATIVE_CACHE_TTL",
+            message: format!("{raw:?} is not a duration such as 0s or 5s"),
+        })?,
+    };
+    Ok(Some(AuthorizerSpec {
+        url,
+        timeout,
+        cache_ttl,
+        negative_cache_ttl,
+        token,
+    }))
 }
 
 #[cfg(test)]

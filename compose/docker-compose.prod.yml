@@ -116,6 +116,11 @@ services:
       CORS_ALLOWED_HEADERS: ${CORS_ALLOWED_HEADERS:-}
       UPSTREAM_SIGNING_KEY: ${UPSTREAM_SIGNING_KEY:-}
       UPSTREAM_SIGNING_KEY_ID: ${UPSTREAM_SIGNING_KEY_ID:-}
+      AUTHORIZER_URL: ${AUTHORIZER_URL:-}
+      AUTHORIZER_TOKEN: ${AUTHORIZER_TOKEN:-}
+      AUTHORIZER_TIMEOUT: ${AUTHORIZER_TIMEOUT:-2s}
+      AUTHORIZER_CACHE_TTL: ${AUTHORIZER_CACHE_TTL:-0s}
+      AUTHORIZER_NEGATIVE_CACHE_TTL: ${AUTHORIZER_NEGATIVE_CACHE_TTL:-0s}
       RUST_LOG: info
       # Kinds, routes and rate limits (docs/reference/gateway.md#control-plane).
       CONTROL_PLANE_URL: http://control-plane:5003
@@ -154,6 +159,9 @@ services:
       SECRET_BRAND: ${SECRET_BRAND:-plat5}
       DATABASE_URL: postgres://${POSTGRES_USER:-plat5}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable
       CONTROL_PLANE_URL: http://control-plane:5003
+      AUTHORIZER_URL: ${AUTHORIZER_URL:-}
+      AUTHORIZER_TOKEN: ${AUTHORIZER_TOKEN:-}
+      AUTHORIZER_TIMEOUT: ${AUTHORIZER_TIMEOUT:-2s}
       OTEL_SERVICE_NAME: identity
       OTEL_RESOURCE_ATTRIBUTES: service.namespace=identity,deployment.environment=prod
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}

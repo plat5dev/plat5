@@ -90,13 +90,12 @@ struct ServedCustomRoles {
     permissions: BTreeMap<String, ServedPermission>,
 }
 
-/// Slim authorizer projection for identity (excludes gateway-only cache TTLs).
-#[derive(Clone, Debug, Serialize, PartialEq)]
-struct IdentityAuthorizer<'a> {
-    url: &'a str,
-    timeout: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    token_env: Option<&'a str>,
+fn rate_limit_tiers(c: &Config) -> Vec<String> {
+    let mut tiers = BTreeSet::new();
+    for policy in c.rate_limits.values() {
+        tiers.extend(policy.tiers.keys().cloned());
+    }
+    tiers.into_iter().collect()
 }
 
 fn declared_custom_permissions(c: &Config) -> BTreeMap<String, ServedPermission> {
@@ -171,15 +170,12 @@ pub fn identity_body_with(c: &Config, route_permissions: &BTreeSet<String>) -> V
         out.insert("policy_claims".into(), json!(claims));
     }
     out.insert("kinds".into(), json!(c.kinds));
+    let tiers = rate_limit_tiers(c);
+    if !tiers.is_empty() {
+        out.insert("rate_limit_tiers".into(), json!(tiers));
+    }
     if let Some(authz) = &c.authorizer {
-        out.insert(
-            "authorizer".into(),
-            json!(IdentityAuthorizer {
-                url: &authz.url,
-                timeout: &authz.timeout,
-                token_env: authz.token_env.as_deref(),
-            }),
-        );
+        out.insert("authorizer".into(), json!(authz));
     } else {
         out.insert("roles".into(), json!(c.roles));
         if let Some(creator_role) = &c.creator_role {
@@ -192,11 +188,11 @@ pub fn identity_body_with(c: &Config, route_permissions: &BTreeSet<String>) -> V
                     permissions: declared_custom_permissions(c),
                 }),
             );
-            out.insert(
-                "permission_catalog".into(),
-                json!(permission_catalog(c, route_permissions)),
-            );
         }
+        out.insert(
+            "permission_catalog".into(),
+            json!(permission_catalog(c, route_permissions)),
+        );
     }
     Value::Object(out)
 }
@@ -250,7 +246,10 @@ mod tests {
         assert_eq!(identity["reserved_slugs"], json!([]));
         assert!(identity.get("services").is_none());
         assert!(identity.get("custom_roles").is_none());
-        assert!(identity.get("permission_catalog").is_none());
+        assert!(identity["permission_catalog"]
+            .get("project:read")
+            .is_some());
+        assert!(identity["permission_catalog"].get("*").is_none());
 
         let mut custom = base();
         custom["custom_roles"] = json!({
@@ -287,41 +286,24 @@ mod tests {
         assert!(identity["permission_catalog"].get("*").is_none());
 
         // External authorizer mode replaces roles/creator_role and sends
-        // authorizer to both feeds (slimmed for identity) plus route resource.
+        // authorizer mode to both feeds plus route resource.
         let mut authz = base();
         authz.as_object_mut().unwrap().remove("roles");
         authz.as_object_mut().unwrap().remove("creator_role");
         authz["authorizer"] = json!({
-            "url": "http://topaz:8383",
-            "cache_ttl": "5s",
-            "token_env": "TOPAZ_API_KEY"
+            "mode": "authzen"
         });
         authz["services"]["e10s"]["scopes"]["project"]["routes"][0]["resource"] = json!({
             "type": "plan",
             "id": "{project.id}"
         });
         let gw = gateway_feed(6, &authz);
-        assert_eq!(
-            gw["authorizer"],
-            json!({
-                "url": "http://topaz:8383",
-                "timeout": "2s",
-                "cache_ttl": "5s",
-                "negative_cache_ttl": "0s",
-                "token_env": "TOPAZ_API_KEY"
-            })
-        );
+        assert_eq!(gw["authorizer"], json!({ "mode": "authzen" }));
         let id = identity_feed(6, &authz);
-        assert_eq!(
-            id["authorizer"],
-            json!({
-                "url": "http://topaz:8383",
-                "timeout": "2s",
-                "token_env": "TOPAZ_API_KEY"
-            })
-        );
+        assert_eq!(id["authorizer"], json!({ "mode": "authzen" }));
         assert!(id.get("roles").is_none());
         assert!(id.get("creator_role").is_none());
+        assert!(id.get("permission_catalog").is_none());
         let routes = gw["services"]["e10s"]["routes"].as_array().unwrap();
         let get_plans = routes
             .iter()
