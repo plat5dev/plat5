@@ -22,7 +22,7 @@ Each token is checked for an allowed asymmetric signature algorithm (`RS256/384/
 `AUTH_SUBJECT_CLAIM` names the claim holding the user's stable subject at the IdP. The gateway sends `(iss, subject)` to identity's admit; a new pair creates the user. Services never see the IdP's subject — they see a per-tree member id on tree routes, and a user id on user routes.
 
 - Most IdPs (Auth0, Okta, Entra ID, Keycloak, Cognito) put a stable subject in `sub` (the default).
-- Issuers that place the stable id in a nested claim use a dotted path (for example, `properties.user_id` for OpenAuth / [Plat5 Auth](https://github.com/plat5dev/auth)).
+- Issuers that place the stable id in a nested claim use a dotted path (for example, `https://acme.com/user_id` or `user.id`). Plat5 Auth and standard OIDC/OAuth2 issuers use `sub`.
 
 Missing or empty subject claim → **401**.
 

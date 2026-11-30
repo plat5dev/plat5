@@ -41,7 +41,7 @@ Required in `.env`:
 
 Optional tuning:
 - `AUTH_JWKS_URI` — explicit JWKS URL when your IdP doesn't expose discovery metadata or when the gateway reaches JWKS over a container-internal hostname
-- `AUTH_SUBJECT_CLAIM` — defaults to `sub` (set `properties.user_id` if using [Plat5 Auth](https://github.com/plat5dev/auth))
+- `AUTH_SUBJECT_CLAIM` — defaults to `sub` (standard for [Plat5 Auth](https://github.com/plat5dev/auth), Auth0, Okta, Keycloak, etc.)
 - `AUTH_NAME_CLAIMS` — defaults to `name,preferred_username`
 - `AUTH_SCOPE_CLAIM` — optional JWT claim path for narrowing token permissions
 - `SECRET_BRAND` — prefix for API keys and invite tokens (default `plat5`)
