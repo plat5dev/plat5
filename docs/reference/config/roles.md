@@ -59,6 +59,8 @@ A role grants its own `permissions` plus those of every role it includes. An inc
 
 Joining a root takes a role stated on the add or the invite, so default-deny below the root is the role you give new members: with `member` above, org members see no projects until a role is bound at a project, or at the org for all of them.
 
+Built-in identity routes in `services/identity.yml` ([generated routes](generated-routes.md#the-generated-permissions)) check `<kind>:read`, `<kind>:write`, `<kind>:delete`, and `<kind>:bindings:read` / `<kind>:bindings:write`. In particular, listing members (`GET /<roots>/{root}/members`), bindings, groups, service accounts, and security policy requires `<kind>:bindings:read`, so a role with only `<kind>:read` cannot call them unless you grant `<kind>:bindings:read` or edit the route in `services/identity.yml`.
+
 The rules that tie roles to kinds and routes are checked at apply ([`concepts/config.md`](../../concepts/config.md#validation-at-apply)). Removing a role, or dropping a kind from its `bindable_at`, is safe: bindings keep the name and grant nothing, and grant again if a role with that name comes back. Don't reuse a removed role's name for something else.
 
 When `custom_roles` is enabled (`custom_roles: true` or `custom_roles: { permissions: { … } }`), each root can also define its own ULID-keyed custom roles through identity's API ([`reference/api/identity.md`](../api/identity.md#roles)). Custom roles coexist with predefined roles and can hold any assignable permission from the catalog (never `*`). Use `custom_roles.permissions` to add descriptions, restrict `bindable_at` kinds, or exclude specific permissions from custom roles with `assignable: false`.

@@ -82,7 +82,7 @@ End users, by user id. Not behind any generated public route except the caller's
 | `DELETE` | `/users/{user_id}` | [Delete the account](../../concepts/lifecycle.md#deleting-an-account). **204**; already deleted: **204** |
 | `PATCH` | `/users/{user_id}/status` | `{ status: active \| suspended }` |
 | `GET` | `/users/{user_id}/nodes` | `?kind=` across every tree (omitted: every kind), [filtered](../../concepts/access.md#lists) to what the user can read. `?status=deleted` for deleted ones. Nodes |
-| `GET`, `POST` | `/users/{user_id}/keys` | The user's personal [keys](#key). `POST { name?, allowed_cidrs?, scopes?, allowed_roots?, expires_at?, expires_in? }` returns the key once, **201** |
+| `GET`, `POST` | `/users/{user_id}/keys` | The user's personal [keys](#key). `POST { name?, allowed_cidrs?, scopes?, allowed_roots?, expires_at?, expires_in? }` returns the one-time secret in `"key"` (`"{brand}-k-2-…"`), **201** |
 | `PATCH` | `/users/{user_id}/keys/{key_id}` | `{ name?, allowed_cidrs?, scopes?, allowed_roots?, expires_at?, expires_in? }`, at least one required. `[]` or `null` clears list fields; `expires_at: null` clears expiry. Returns the key |
 | `DELETE` | `/users/{user_id}/keys/{key_id}` | Revoke. **204**, again **204** |
 | `POST` | `/users/{user_id}/invites/redeem` | `{ token }`. **200** `{ member_id, node }`: the user's member in the invite's tree, and the root [node](#node) |
@@ -94,7 +94,7 @@ End users, by user id. Not behind any generated public route except the caller's
 | `GET` | `/nodes/{node_id}/service-accounts` | [Service accounts](#service-account) that belong to this node |
 | `POST` | `/nodes/{node_id}/service-accounts` | `{ name, role? }`. One transaction: service account, member (`type: "service_account"`) in the node's tree, `member.created`, and (in built-in RBAC mode, where `role` is required) binding at the node. In external `authorizer` mode, `role` must be omitted (**422** if passed). Returns the service account, **201** |
 | `GET`, `PATCH`, `DELETE` | `/nodes/{node_id}/service-accounts/{service_account_id}` | Addressed by its member id. **404** if it doesn't belong to this node. `PATCH { name }`. Delete, **204**: the service account and its keys are deleted and the member removed with `member.removed`; a lookup shows the removed member with no name. Already deleted: **204** |
-| `GET`, `POST` | `/nodes/{node_id}/service-accounts/{service_account_id}/keys` | [Keys](#key), revoked ones included. `POST { name?, allowed_cidrs?, scopes?, expires_at?, expires_in? }` returns the key once, **201** |
+| `GET`, `POST` | `/nodes/{node_id}/service-accounts/{service_account_id}/keys` | [Keys](#key), revoked ones included. `POST { name?, allowed_cidrs?, scopes?, expires_at?, expires_in? }` returns the one-time secret in `"key"` (`"{brand}-k-2-…"`), **201** |
 | `PATCH` | `/nodes/{node_id}/service-accounts/{service_account_id}/keys/{key_id}` | `{ name?, allowed_cidrs?, scopes?, expires_at?, expires_in? }`, at least one required (`allowed_roots` is not accepted on service-account keys). `[]` or `null` clears list fields; `expires_at: null` clears expiry. Returns the key |
 | `DELETE` | `/nodes/{node_id}/service-accounts/{service_account_id}/keys/{key_id}` | Revoke. **204**, again **204** |
 
@@ -187,11 +187,46 @@ Lists are [paginated](../lists.md) under the plural key. Times are RFC 3339, UTC
 
 #### Key
 
-`{ id, name, key_prefix, allowed_cidrs, scopes, allowed_roots, expires_at, created_at, revoked_at }`. `allowed_cidrs` is the canonicalized IP/CIDR allowlist (`[]` when unrestricted); `scopes` is the sorted permission allowlist (`[]` when unrestricted); `allowed_roots` is the sorted root node ID allowlist (`[]` when unrestricted, personal keys only); `expires_at` is RFC 3339 UTC or `null`. On create, plus `key`, once.
+`{ id, name, key_prefix, allowed_cidrs, scopes, allowed_roots, expires_at, created_at, revoked_at }`. `allowed_cidrs` is the canonicalized IP/CIDR allowlist (`[]` when unrestricted); `scopes` is the sorted permission allowlist (`[]` when unrestricted); `allowed_roots` is the sorted root node ID allowlist (`[]` when unrestricted, personal keys only); `expires_at` is RFC 3339 UTC or `null`.
+
+On create (**201**), the response includes the one-time secret in `"key"` (never returned again on `GET` or `PATCH`):
+
+```json
+{
+  "id": "01jby…",
+  "name": "CI deploy key",
+  "key": "plat5-k-2-…",
+  "key_prefix": "plat5-k-2-abcd",
+  "allowed_cidrs": [],
+  "scopes": [],
+  "allowed_roots": [],
+  "expires_at": null,
+  "created_at": "2026-10-08T18:30:00Z",
+  "revoked_at": null
+}
+```
 
 #### Invite
 
-`{ id, root_id, role, grants, max_uses, use_count, status, expires_at, token_prefix, created_at }`. `role` is the role bound at the root, or `null` when the invite only carries `grants` or runs in external `authorizer` mode. `max_uses` is a number, or `null` for unlimited. `status` is `active`, `redeemed`, `revoked` or `expired`. On create, plus `token`, once.
+`{ id, root_id, role, grants, max_uses, use_count, status, expires_at, token_prefix, created_at }`. `role` is the role bound at the root, or `null` when the invite only carries `grants` or runs in external `authorizer` mode. `max_uses` is a number, or `null` for unlimited. `status` is `active`, `redeemed`, `revoked` or `expired`.
+
+On create (**201**), the response includes the one-time invite secret in `"token"` (`"{brand}-i-1-…"`, never returned again on `GET`):
+
+```json
+{
+  "id": "01jby…",
+  "root_id": "01jbx…",
+  "role": "member",
+  "grants": [],
+  "max_uses": 1,
+  "use_count": 0,
+  "status": "active",
+  "expires_at": "2026-10-15T18:30:00Z",
+  "token": "plat5-i-1-…",
+  "token_prefix": "plat5-i-1-abcd",
+  "created_at": "2026-10-08T18:30:00Z"
+}
+```
 
 ## Field limits
 

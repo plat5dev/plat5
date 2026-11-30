@@ -44,9 +44,11 @@ When a creation form includes product-specific fields owned by one of your servi
 
 ## Who has access
 
+> **Default identity permissions:** Built-in access-management reads (`GET …/members`, `GET …/bindings`, `GET …/groups`, `GET …/service-accounts`, `GET …/security-policy`) require `<kind>:bindings:read` (and writes require `<kind>:bindings:write`). Starter presets grant the `member` role only `<kind>:read`, so a `member` calling `GET /<roots>/{root}/members` receives **403** unless you grant `<kind>:bindings:read` to that role in `plat5.yml` or adjust the route in `services/identity.yml`. Inspect every expanded route and required permission in `services/identity.yml` or with `plat5 routes list`.
+
 - `GET /orgs/{organization}/members` lists the org's non-removed members (active and suspended), with `type: "user" | "service_account"` (filterable via `?type=`). Use `PATCH /orgs/{organization}/members/{member_id}/status` to reversibly suspend or reactivate a member without rotating their `member_id`, and `DELETE /orgs/{organization}/members/{member_id}` to remove a member (works on both users and service accounts).
 - `GET`/`PATCH /orgs/{organization}/security-policy` configures org-wide `allow_personal_keys`, `allowed_cidrs`, and `required_idp_claims`.
-- `GET`/`POST`/`PATCH`/`DELETE /user/keys` and `…/service-accounts/{id}/keys` manage API keys, including optional `allowed_cidrs`, `scopes`, `allowed_roots` (personal keys), and `expires_at` / `expires_in`.
+- `GET`/`POST`/`PATCH`/`DELETE /user/keys` and `…/service-accounts/{id}/keys` manage API keys, including optional `allowed_cidrs`, `scopes`, `allowed_roots` (personal keys), and `expires_at` / `expires_in`. On `POST` (201), the one-time secret is returned in `"key"` (`"{brand}-k-2-…"`, e.g. `"plat5-k-2-…"`). Subsequent `GET` responses omit `"key"` and return `"key_prefix"` instead.
 - **In built-in RBAC mode** (these routes return **404** when an external `authorizer` is configured):
   - `GET …/bindings` lists every active binding that counts at the node (member and group) by ID (`member_id` / `group_id`, `role`, `inherited`, `expires_at`). A member or group can hold multiple distinct roles on the same node. Removing bindings does **not** remove the member; they stay active with zero permissions until explicitly removed.
   - `GET /orgs/{organization}/groups` and `…/groups/{group_id}/members` manage in-tree groups; bind a group on any node just like a member.
@@ -55,8 +57,8 @@ When a creation form includes product-specific fields owned by one of your servi
 
 ## Inviting
 
-- Invites live at the root: `POST /orgs/{organization}/invites`. In built-in RBAC mode, pass `role` (bound at the org), `grants` (roles bound on specific child nodes, for project-only access), or both. In external `authorizer` mode, omit both `role` and `grants`.
-- The invitee redeems with `POST /user/invites/redeem`; the response returns the root node. Plat5 sends no email.
+- Invites live at the root: `POST /orgs/{organization}/invites`. In built-in RBAC mode, pass `role` (bound at the org), `grants` (roles bound on specific child nodes, for project-only access), or both. In external `authorizer` mode, omit both `role` and `grants`. On `POST` (201), the one-time invite secret is returned in `"token"` (`"{brand}-i-1-…"`), while subsequent `GET` responses return `"token_prefix"`.
+- The invitee redeems with `POST /user/invites/redeem` sending `{ "token": "…" }`; the response returns `{ member_id, node }` (the root node). Plat5 sends no email.
 
 ## Deleting, restoring, and leaving
 
