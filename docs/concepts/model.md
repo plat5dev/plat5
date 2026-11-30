@@ -4,7 +4,7 @@
 
 Plat5 is the front door for multi-tenant APIs. It owns a tree of nodes whose kinds the deployment declares, the users and service accounts who can reach each node, and the check at the gateway. Services own everything inside a node.
 
-On every request the gateway answers three questions: who is calling (the credential), which node the request is about (the path or root subdomain), and whether the caller is allowed to call the route on that node (from built-in RBAC bindings, or from an external AuthZEN authorizer). It then forwards the request with node ids and the caller's member id. Slugs never reach a service.
+On every request the gateway answers three questions: who is calling (the credential), which node the request is about (the path), and whether the caller is allowed to call the route on that node (from built-in RBAC bindings, or from an external AuthZEN authorizer). It then forwards the request with node ids and the caller's member id. Slugs never reach a service.
 
 ## Concepts
 
@@ -31,7 +31,7 @@ On every request the gateway answers three questions: who is calling (the creden
 
 ## Ids and slugs
 
-Every id of a resource Plat5 stores is a ULID, lowercase, with no type prefix: `01jbx9q3t5vk8m2n4p6r7s8t9w`. Those ids are stored, returned and accepted only in that form; an uppercase id isn't canonical and matches nothing. Other ids take the form that fits them: a lifecycle event's `id` is a number from the log's sequence, a `request_id` is a UUIDv4, and an audit event's `created_id` is whatever the service sent. Secrets keep a prefix so leak scanners can find them: API keys (`{brand}-k-2-…`) and invite tokens (`{brand}-i-1-…`).
+Every id of a resource Plat5 stores in its database is a ULID, lowercase, with no type prefix: `01jbx9q3t5vk8m2n4p6r7s8t9w`. Those ids are stored, returned and accepted only in that form; an uppercase id isn't canonical and matches nothing. Config-defined entities (kinds, predefined roles, rate-limit policies) are identified by their configured slug rather than a ULID. Other ids take the form that fits them: a lifecycle event's `id` is a number from the log's sequence, a `request_id` is a UUIDv4, and an audit event's `created_id` is whatever the service sent. Secrets keep a prefix so leak scanners can find them: API keys (`{brand}-k-2-…`) and invite tokens (`{brand}-i-1-…`).
 
 Every node has a slug, fixed at creation. Fixed rules, not config:
 
@@ -50,7 +50,7 @@ A path segment that starts with a digit is read as a node id, anything else as a
 1. **The tree is config; nodes are data; no scope is special.**
 2. **Plat5 owns the tree and who can reach each node; services own what's inside a node.**
 3. **Access is enforced at the front door,** from built-in ancestor bindings or an external AuthZEN authorizer — and outside requests by asking identity. Services never re-implement auth.
-4. **The path (or root host) names the node; the credential names the caller.**
+4. **The path names the node; the credential names the caller.**
 5. **Services see node ids and the caller's member id on tree routes, and a user id only on user routes and in user events.**
 6. **Services do no auth, so any front door can call them.** A service's API is its paths and documented headers, reachable only on the private network (or verified with `X-Plat5-Signature`). Plat5's gateway is one front door; others (an operator plane, an internal job, a custom gateway) bring their own rules and docs.
 7. **The deployment's data, not Plat5's names.** Kinds, roles, permissions, authorizer, and routes are all config (plus optional per-root custom roles).
@@ -62,7 +62,7 @@ A path segment that starts with a digit is read as a node id, anything else as a
 | Question | Decided by |
 |---|---|
 | Who is this? | The IdP or identity, from the credential |
-| Which node? | The path (or root `host` subdomain), resolved by the gateway from slugs or ids |
+| Which node? | The path, resolved by the gateway from slugs or ids |
 | May they call this route on this node? | The gateway: org security policy, credential scopes, and either built-in bindings (node + ancestors) or the external AuthZEN authorizer |
 | Does this member hold this permission on this node, outside a request or for someone other than the caller? | Identity, asked by the service, from built-in bindings or the external AuthZEN authorizer ([access](access.md#outside-a-request)) |
 | Which nodes can they see? | Plat5, filtering node lists by each kind's `list_permission` (via built-in bindings or the external authorizer) |

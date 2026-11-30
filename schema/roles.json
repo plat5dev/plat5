@@ -82,6 +82,19 @@
       "additionalProperties": false,
       "required": ["bindable_at"],
       "properties": {
+        "display_name": {
+          "title": "display_name",
+          "description": "Optional human-readable name returned by identity's roles API. Defaults to the role slug when omitted.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "description": {
+          "title": "description",
+          "description": "Optional human-readable description returned by identity's roles API.",
+          "type": "string",
+          "maxLength": 256
+        },
         "permissions": {
           "title": "permissions",
           "description": "`[a-z0-9:._-]+`, max 64 chars, unique, max 64 permissions. `[\"*\"]` grants every permission; `*` is valid only alone.",

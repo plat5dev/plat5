@@ -107,9 +107,9 @@ func TestTier2SecurityPoliciesAndCustomRoles(t *testing.T) {
 	// Permission with bindable_at=[organization] cannot be placed on a project-bindable role.
 	r = e.call("POST", "/nodes/"+org.ID+"/roles", "", `{"display_name":"BadKind","permissions":["billing:read"],"bindable_at":["project"]}`)
 	e.expect(r, 422, "incompatible bindable_at rejected")
-	// Name colliding with a system role slug is rejected with 409.
+	// Name colliding with a predefined role slug is rejected with 409.
 	r = e.call("POST", "/nodes/"+org.ID+"/roles", "", `{"display_name":"Admin","permissions":["billing:read"],"bindable_at":["organization"]}`)
-	e.expect(r, 409, "system role name collision rejected")
+	e.expect(r, 409, "predefined role name collision rejected")
 
 	r = e.call("POST", "/nodes/"+org.ID+"/roles", "", `{"display_name":"Billing Viewer","description":"Can view billing","permissions":["billing:read"],"bindable_at":["organization"]}`)
 	e.expect(r, 201, "create custom role")

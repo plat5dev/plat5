@@ -175,7 +175,9 @@ func (s *Snapshot) PermissionCatalog() map[string]PermissionMeta {
 
 // Role is one entry of the roles document (docs/reference/config/roles.md).
 type Role struct {
-	Slug string
+	Slug        string
+	DisplayName string
+	Description string
 	// Permissions is what the role grants, its includes resolved, sorted, with
 	// * as written.
 	Permissions []string
@@ -250,6 +252,8 @@ type wireKind struct {
 }
 
 type wireRole struct {
+	DisplayName string   `json:"display_name"`
+	Description string   `json:"description"`
 	Permissions []string `json:"permissions"`
 	Includes    []string `json:"includes"`
 	BindableAt  []string `json:"bindable_at"`
@@ -424,7 +428,13 @@ func resolveRoles(wire map[string]wireRole) (map[string]Role, error) {
 			perms = append(perms, p)
 		}
 		sort.Strings(perms)
-		out[slug] = Role{Slug: slug, Permissions: perms, BindableAt: wr.BindableAt}
+		out[slug] = Role{
+			Slug:        slug,
+			DisplayName: strings.TrimSpace(wr.DisplayName),
+			Description: strings.TrimSpace(wr.Description),
+			Permissions: perms,
+			BindableAt:  wr.BindableAt,
+		}
 	}
 	return out, nil
 }

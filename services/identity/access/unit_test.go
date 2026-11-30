@@ -55,17 +55,6 @@ func TestResolve(t *testing.T) {
 		t.Fatalf("admin should match all permissions: %+v", admin)
 	}
 
-	// IntersectScopes narrows both concrete permissions and "*".
-	if got := IntersectScopes(p, []string{"project:read", "project:write", "project:read"}); !slices.Equal(got, []string{"project:read"}) {
-		t.Fatalf("IntersectScopes(p) = %v", got)
-	}
-	if got := IntersectScopes(admin, []string{"project:write", "project:read", "*"}); !slices.Equal(got, []string{"project:read", "project:write"}) {
-		t.Fatalf("IntersectScopes(admin) = %v", got)
-	}
-	if got := IntersectScopes(admin, []string{}); len(got) != 0 {
-		t.Fatalf("IntersectScopes(admin, empty) = %v", got)
-	}
-
 	// ResolveWithCustom ignores custom permissions when custom_roles is false.
 	disabled := ResolveWithCustom(snap, []string{"viewer"}, []string{"billing:read", "*", "project:read"})
 	if disabled.All || disabled.Has("billing:read") || !disabled.Has("project:read") {

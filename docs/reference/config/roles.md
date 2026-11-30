@@ -40,6 +40,8 @@ An example role set for organization > project > environment, where an environme
 | Field | Rule |
 |-------|------|
 | slug | `[a-z][a-z0-9:._-]*`, max 64. Starts with a letter so predefined slugs never collide with custom role ULIDs. Opaque to Plat5 |
+| `display_name` | Optional human-readable name returned by identity's roles API. Defaults to the role slug when omitted |
+| `description` | Optional human-readable description returned by identity's roles API |
 | `permissions` | `[a-z0-9:._-]+`, max 64 chars, unique, max 64 permissions. `["*"]` grants every permission; `*` is valid only alone |
 | `includes` | Other roles whose permissions this one grants too, transitively. Only permissions are included: `bindable_at` stays the role's own |
 | `bindable_at` | Required. The kinds this role can be bound at |

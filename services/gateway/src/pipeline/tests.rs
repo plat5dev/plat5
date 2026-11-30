@@ -1994,6 +1994,87 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
     assert_eq!(err.rejection, Rejection::Denied);
     assert_eq!(pdp.calls(), 0);
 
+    // 3b. Credential scope "*" is NEVER a wildcard (neither external AuthZEN nor built-in RBAC),
+    // and built-in RBAC narrows role permissions by credential_scopes identically to external AuthZEN.
+    for scopes in [vec!["*".into()], vec![]] {
+        let pdp_star = Arc::new(FakePdp::default());
+        pdp_star.grant("docs:delete", "document", "doc-42");
+        let mut star_admin = project(&["*"]);
+        star_admin.credential_scopes = Some(scopes.clone());
+        let p_star = Pipeline::with_authorizer(
+            AdmitCache::new(
+                Arc::new(FakeAdmit::new(Ok(star_admin.clone()))),
+                Duration::from_secs(60),
+                Duration::from_secs(10),
+            ),
+            Arc::new(MemCounter::default()),
+            AUTH_FAILURE,
+            crate::authorizer::AuthorizerCache::new(pdp_star.clone()),
+        );
+        let err = p_star
+            .decide_with_authorizer(
+                &delete_doc,
+                IP,
+                Ok(jwt()),
+                &mut RequestCredential::default(),
+                snapshot.authorizer.as_ref(),
+                "r4b",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.rejection, Rejection::Denied);
+        assert_eq!(pdp_star.calls(), 0);
+
+        let err_rbac = p_star
+            .decide_with_authorizer(
+                &delete_doc,
+                IP,
+                Ok(jwt()),
+                &mut RequestCredential::default(),
+                None,
+                "r4c",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_rbac.rejection, Rejection::Denied);
+    }
+
+    // Built-in RBAC allows matching credential_scopes and denies non-matching ones.
+    let mut rbac_scoped = project(&["*"]);
+    rbac_scoped.credential_scopes = Some(vec!["docs:delete".into()]);
+    let p_rbac_scoped = Pipeline::new(
+        AdmitCache::new(
+            Arc::new(FakeAdmit::new(Ok(rbac_scoped))),
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+        ),
+        Arc::new(MemCounter::default()),
+        AUTH_FAILURE,
+    );
+    p_rbac_scoped
+        .decide_with_authorizer(
+            &delete_doc,
+            IP,
+            Ok(jwt()),
+            &mut RequestCredential::default(),
+            None,
+            "r4d",
+        )
+        .await
+        .unwrap();
+    let err_rbac_denied = p_rbac_scoped
+        .decide_with_authorizer(
+            &project_read_route,
+            IP,
+            Ok(jwt()),
+            &mut RequestCredential::default(),
+            None,
+            "r4e",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_rbac_denied.rejection, Rejection::Denied);
+
     // 4. Fail-closed 503 when PDP is unavailable, without consuming failed-auth IP limiter.
     let pdp = Arc::new(FakePdp::default());
     pdp.set_down(true);

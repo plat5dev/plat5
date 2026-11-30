@@ -79,9 +79,9 @@ func TestTier1MemberSuspensionBindingsKeysAndTiers(t *testing.T) {
 	r = e.call("POST", "/users/"+alice+"/keys", "", fmt.Sprintf(`{"name":"narrow","scopes":["project:read"],"allowed_roots":[%q],"expires_in":"1h"}`, org.ID))
 	e.expect(r, 201, "create scoped key")
 	narrowKey := r.str("key")
-	// Allowed in org with narrowed permissions (admin "*" -> ["project:read"]).
+	// Allowed in org: identity returns full role permissions plus credential_scopes for gateway narrowing.
 	a = e.admit(admitBody(fmt.Sprintf(`"credential":%q`, narrowKey), false, "organization", org.ID, "folder", f.ID, "project", p.ID))
-	if a.body["valid"] != true || !slices.Equal(permissionsOf(a), []string{"project:read"}) || a.body["expires_at"] == nil {
+	if a.body["valid"] != true || !slices.Equal(permissionsOf(a), []string{"*"}) || !slices.Equal(scopesOf(a), []string{"project:read"}) || a.body["expires_at"] == nil {
 		t.Fatalf("scoped key admit in allowed org: %v", a.body)
 	}
 	// Blocked in other org (member_id: null).

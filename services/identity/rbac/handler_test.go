@@ -103,7 +103,7 @@ func TestBindingAndRoleResponseShapes(t *testing.T) {
 	rawR, err := json.Marshal(roleResponse(RoleView{
 		ID:          "admin",
 		DisplayName: "admin",
-		Source:      RoleSourceSystem,
+		Source:      RoleSourcePredefined,
 		Permissions: []string{"*"},
 		BindableAt:  []string{"organization"},
 	}))

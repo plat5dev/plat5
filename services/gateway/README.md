@@ -29,8 +29,8 @@ The pipeline tests (`src/pipeline/tests.rs`) run every route of the catalog fixt
 | `AUTH_ISSUER` | (required) | JWT `iss` |
 | `AUTH_JWKS_URI` | (required) | JWKS URL |
 | `AUTH_ALLOWED_AUDIENCES` | (required) | Comma-separated allowed `aud` values; `*` accepts any audience |
-| `AUTH_SUBJECT_CLAIM` | `sub` | Dotted claim path for the person's IdP subject (e.g. `properties.user_id`) |
-| `AUTH_NAME_CLAIMS` | `name,preferred_username` | Comma-separated dotted claim paths used to seed a person's name on first sign-in |
+| `AUTH_SUBJECT_CLAIM` | `sub` | Dotted claim path for the user's IdP subject (e.g. `properties.user_id`) |
+| `AUTH_NAME_CLAIMS` | `name,preferred_username` | Comma-separated dotted claim paths used to seed a user's name on first sign-in |
 | `ADMIT_CACHE_TTL` | `5m` | How long an admit answer is cached, a duration |
 | `ADMIT_NEGATIVE_CACHE_TTL` | `10s` | How long a refusal (`valid: false`, `member_id: null`) is cached |
 | `AUDIT_MODE` | `sync` | `sync` (fail-closed intent before forward), `async` (background queue), or `off` (no audit service needed) |

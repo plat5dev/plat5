@@ -493,6 +493,15 @@ func permissionsOf(r response) []string {
 	return out
 }
 
+func scopesOf(r response) []string {
+	out := []string{}
+	items, _ := r.body["credential_scopes"].([]any)
+	for _, it := range items {
+		out = append(out, it.(string))
+	}
+	return out
+}
+
 func (e *env) admit(body string) response {
 	e.t.Helper()
 	return e.callInternal("POST", "/internal/admit", body)

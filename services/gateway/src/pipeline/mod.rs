@@ -611,16 +611,16 @@ pub(super) fn prepare_authorization(
         Required::Nothing | Required::AnyMember => return Ok(AuthzDecision::Allow),
         Required::AnyOf(_) => {}
     }
+    let actions = effective_actions(route, caller.credential_scopes());
+    if actions.is_empty() {
+        return Ok(AuthzDecision::Deny);
+    }
     if !external_authz {
-        return Ok(if permitted(&route.required, caller.permissions()) {
+        return Ok(if permitted(&Required::AnyOf(actions), caller.permissions()) {
             AuthzDecision::Allow
         } else {
             AuthzDecision::Deny
         });
-    }
-    let actions = effective_actions(route, caller.credential_scopes());
-    if actions.is_empty() {
-        return Ok(AuthzDecision::Deny);
     }
     let requests = build_authzen_requests(matched, caller, &actions, ip, request_id)?;
     Ok(AuthzDecision::External { requests })
@@ -767,8 +767,9 @@ pub fn forward(matched: &Matched, admitted: &Admitted) -> Result<Forward, Reject
     Ok(Forward { path, headers })
 }
 
-/// Actions to evaluate against an external authorizer, intersected with any
-/// explicit credential scopes so a narrowed key or JWT can never be widened.
+/// Actions to evaluate against built-in RBAC or an external authorizer,
+/// intersected with any explicit credential scopes so a narrowed key or JWT
+/// can never be widened. Credential scopes never treat `*` as a wildcard.
 fn effective_actions(route: &Route, credential_scopes: Option<&[String]>) -> Vec<String> {
     let actions: Vec<String> = match &route.required {
         Required::AnyOf(list) => list.clone(),
@@ -777,9 +778,6 @@ fn effective_actions(route: &Route, credential_scopes: Option<&[String]>) -> Vec
     let Some(scopes) = credential_scopes else {
         return actions;
     };
-    if scopes.iter().any(|s| s == "*") {
-        return actions;
-    }
     actions
         .into_iter()
         .filter(|a| scopes.iter().any(|s| s == a))

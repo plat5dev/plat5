@@ -218,13 +218,14 @@ func (h *Handler) ListKeys(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	list, hasMore, err := h.store.ListKeys(c.Context(), keyOwner(c), limit, after)
+	owner := keyOwner(c)
+	list, hasMore, err := h.store.ListKeys(c.Context(), owner, limit, after)
 	if err != nil {
 		return mapErr(c, err, "failed to list keys", "key", "")
 	}
 	out := make([]KeyResponse, 0, len(list))
 	for _, k := range list {
-		out = append(out, keyResponse(k))
+		out = append(out, keyResponse(k, owner.UserID != ""))
 	}
 	return c.JSON(fiber.Map{"keys": out, "has_more": hasMore})
 }
@@ -245,7 +246,8 @@ func (h *Handler) CreateKey(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	k, err := h.store.CreateKey(c.Context(), keyOwner(c), KeyCreate{
+	owner := keyOwner(c)
+	k, err := h.store.CreateKey(c.Context(), owner, KeyCreate{
 		Name:         req.Name,
 		AllowedCIDRs: req.AllowedCIDRs,
 		Scopes:       req.Scopes,
@@ -257,7 +259,7 @@ func (h *Handler) CreateKey(c fiber.Ctx) error {
 	}
 	auditx.Set(c, auditx.Details{"key_id": k.ID, "key_prefix": k.KeyPrefix})
 	auditx.SetCreated(c, k.ID)
-	return c.Status(fiber.StatusCreated).JSON(keyResponse(k))
+	return c.Status(fiber.StatusCreated).JSON(keyResponse(k, owner.UserID != ""))
 }
 
 func decodeSlicePatch(f httpx.PatchField, field string) (*[]string, error) {
@@ -324,7 +326,8 @@ func (h *Handler) PatchKey(c fiber.Ctx) error {
 	patch.ExpiresAt = expVal
 
 	keyID := httpx.PathParam(c, "key_id")
-	before, after, err := h.store.UpdateKey(c.Context(), keyOwner(c), keyID, patch)
+	owner := keyOwner(c)
+	before, after, err := h.store.UpdateKey(c.Context(), owner, keyID, patch)
 	if err != nil {
 		return mapErr(c, err, "failed to update key", "key", keyID)
 	}
@@ -341,7 +344,7 @@ func (h *Handler) PatchKey(c fiber.Ctx) error {
 	}
 	d.ChangedPtr("expires_at", httpx.FormatTimePtr(before.ExpiresAt), httpx.FormatTimePtr(after.ExpiresAt))
 	auditx.Set(c, d)
-	return c.JSON(keyResponse(after))
+	return c.JSON(keyResponse(after, owner.UserID != ""))
 }
 
 func (h *Handler) RevokeKey(c fiber.Ctx) error {

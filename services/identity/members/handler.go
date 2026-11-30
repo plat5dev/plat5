@@ -96,16 +96,16 @@ type ServiceAccountResponse struct {
 }
 
 type KeyResponse struct {
-	ID           string   `json:"id"`
-	Name         string   `json:"name"`
-	KeyPrefix    string   `json:"key_prefix"`
-	AllowedCIDRs []string `json:"allowed_cidrs"`
-	Scopes       []string `json:"scopes"`
-	AllowedRoots []string `json:"allowed_roots"`
-	ExpiresAt    *string  `json:"expires_at"`
-	CreatedAt    string   `json:"created_at"`
-	RevokedAt    *string  `json:"revoked_at"`
-	Key          string   `json:"key,omitempty"`
+	ID           string    `json:"id"`
+	Name         string    `json:"name"`
+	KeyPrefix    string    `json:"key_prefix"`
+	AllowedCIDRs []string  `json:"allowed_cidrs"`
+	Scopes       []string  `json:"scopes"`
+	AllowedRoots *[]string `json:"allowed_roots,omitempty"`
+	ExpiresAt    *string   `json:"expires_at"`
+	CreatedAt    string    `json:"created_at"`
+	RevokedAt    *string   `json:"revoked_at"`
+	Key          string    `json:"key,omitempty"`
 }
 
 type InviteResponse struct {
@@ -164,7 +164,7 @@ func serviceAccountResponse(sa *ServiceAccount) ServiceAccountResponse {
 		CreatedAt: httpx.FormatTime(sa.CreatedAt), UpdatedAt: httpx.FormatTime(sa.UpdatedAt)}
 }
 
-func keyResponse(k *Key) KeyResponse {
+func keyResponse(k *Key, isPersonal bool) KeyResponse {
 	cidrs := k.AllowedCIDRs
 	if cidrs == nil {
 		cidrs = []string{}
@@ -173,13 +173,17 @@ func keyResponse(k *Key) KeyResponse {
 	if scopes == nil {
 		scopes = []string{}
 	}
-	roots := k.AllowedRoots
-	if roots == nil {
-		roots = []string{}
+	var allowedRoots *[]string
+	if isPersonal {
+		roots := k.AllowedRoots
+		if roots == nil {
+			roots = []string{}
+		}
+		allowedRoots = &roots
 	}
 	return KeyResponse{
 		ID: k.ID, Name: k.Name, KeyPrefix: k.KeyPrefix,
-		AllowedCIDRs: cidrs, Scopes: scopes, AllowedRoots: roots,
+		AllowedCIDRs: cidrs, Scopes: scopes, AllowedRoots: allowedRoots,
 		ExpiresAt: httpx.FormatTimePtr(k.ExpiresAt),
 		CreatedAt: httpx.FormatTime(k.CreatedAt), RevokedAt: httpx.FormatTimePtr(k.RevokedAt),
 		Key: k.Secret,

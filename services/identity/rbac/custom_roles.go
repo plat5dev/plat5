@@ -21,16 +21,16 @@ import (
 )
 
 const (
-	RoleSourceSystem = "system"
-	RoleSourceCustom = "custom"
+	RoleSourcePredefined = "predefined"
+	RoleSourceCustom     = "custom"
 
 	maxRoleDescriptionLen = 256
 	maxCustomRolePerms    = 64
 )
 
-// RoleView is a predefined system role or a root-scoped custom role in one
+// RoleView is a predefined config role or a root-scoped custom role in one
 // unified shape (docs/reference/api/identity.md#roles). ID is the role slug
-// for system roles and a ULID for custom roles.
+// for predefined roles and a ULID for custom roles.
 type RoleView struct {
 	ID          string
 	DisplayName string
@@ -149,7 +149,7 @@ func scanCustomRole(row dbx.Scannable) (RoleView, error) {
 	return r, nil
 }
 
-func systemRoleView(r feed.Role) RoleView {
+func predefinedRoleView(r feed.Role) RoleView {
 	perms := r.Permissions
 	if perms == nil {
 		perms = []string{}
@@ -158,16 +158,21 @@ func systemRoleView(r feed.Role) RoleView {
 	if bindable == nil {
 		bindable = []string{}
 	}
+	displayName := r.DisplayName
+	if displayName == "" {
+		displayName = r.Slug
+	}
 	return RoleView{
 		ID:          r.Slug,
-		DisplayName: r.Slug,
-		Source:      RoleSourceSystem,
+		DisplayName: displayName,
+		Description: r.Description,
+		Source:      RoleSourcePredefined,
 		Permissions: perms,
 		BindableAt:  bindable,
 	}
 }
 
-// ListRoles returns system and root custom roles bindable at nodeID's kind (or
+// ListRoles returns predefined and root custom roles bindable at nodeID's kind (or
 // all roles in the tree when all is true on a root node; all=true on a
 // non-root returns 422).
 func (s *Store) ListRoles(ctx context.Context, snap *feed.Snapshot, nodeID string, all bool) ([]RoleView, error) {
@@ -189,7 +194,7 @@ func (s *Store) ListRoles(ctx context.Context, snap *feed.Snapshot, nodeID strin
 	for _, slug := range snap.RoleSlugs() {
 		r := snap.Roles[slug]
 		if all || r.BindableAtKind(n.Kind) {
-			out = append(out, systemRoleView(r))
+			out = append(out, predefinedRoleView(r))
 		}
 	}
 	if snap.CustomRoles {
@@ -212,7 +217,7 @@ func (s *Store) ListRoles(ctx context.Context, snap *feed.Snapshot, nodeID strin
 	return out, nil
 }
 
-// GetRole reads one role by slug (system) or ULID (custom role in rootID).
+// GetRole reads one role by slug (predefined) or ULID (custom role in rootID).
 // Root-only: non-root nodes return nodes.ErrNotFound.
 func (s *Store) GetRole(ctx context.Context, snap *feed.Snapshot, rootID, roleRef string) (*RoleView, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "get_role", dbx.DefaultTimeout)
@@ -226,7 +231,7 @@ func (s *Store) GetRole(ctx context.Context, snap *feed.Snapshot, rootID, roleRe
 		return nil, op.Reject(err, nodes.ErrNotFound)
 	}
 	if r, ok := snap.Role(roleRef); ok {
-		v := systemRoleView(r)
+		v := predefinedRoleView(r)
 		op.OK("ok")
 		return &v, nil
 	}
@@ -247,10 +252,13 @@ func (s *Store) GetRole(ctx context.Context, snap *feed.Snapshot, rootID, roleRe
 	return &r, nil
 }
 
-func collidesWithSystemRole(snap *feed.Snapshot, displayName string) bool {
+func collidesWithPredefinedRole(snap *feed.Snapshot, displayName string) bool {
 	lower := strings.ToLower(displayName)
-	for slug := range snap.Roles {
+	for slug, r := range snap.Roles {
 		if strings.ToLower(slug) == lower {
+			return true
+		}
+		if r.DisplayName != "" && strings.ToLower(r.DisplayName) == lower {
 			return true
 		}
 	}
@@ -273,7 +281,7 @@ func (s *Store) CreateCustomRole(ctx context.Context, snap *feed.Snapshot, rootI
 	if err != nil {
 		return nil, op.Expected("invalid", err)
 	}
-	if collidesWithSystemRole(snap, displayName) {
+	if collidesWithPredefinedRole(snap, displayName) {
 		return nil, op.Expected("conflict", errors.ConflictError("A role with that name already exists.", "display_name", displayName))
 	}
 	desc, err := normalizeRoleDescription(in.Description)
@@ -333,8 +341,8 @@ func (s *Store) PatchCustomRole(ctx context.Context, snap *feed.Snapshot, rootID
 	if patch.DisplayName == nil && patch.Description == nil && patch.Permissions == nil && patch.BindableAt == nil {
 		return nil, nil, op.Expected("invalid", errors.FieldError("", "Nothing to update."))
 	}
-	if _, isSystem := snap.Role(roleID); isSystem {
-		return nil, nil, op.Expected("system role", errors.FieldError("role_id", "System roles cannot be edited."))
+	if _, isPredefined := snap.Role(roleID); isPredefined {
+		return nil, nil, op.Expected("predefined role", errors.FieldError("role_id", "Predefined roles cannot be edited."))
 	}
 	if !id.Valid(roleID) {
 		return nil, nil, op.Expected("not found", ErrNotFound)
@@ -368,7 +376,7 @@ func (s *Store) PatchCustomRole(ctx context.Context, snap *feed.Snapshot, rootID
 		if displayName, err = normalizeRoleDisplayName(*patch.DisplayName); err != nil {
 			return nil, nil, op.Expected("invalid", err)
 		}
-		if collidesWithSystemRole(snap, displayName) {
+		if collidesWithPredefinedRole(snap, displayName) {
 			return nil, nil, op.Expected("conflict", errors.ConflictError("A role with that name already exists.", "display_name", displayName))
 		}
 	}
@@ -429,8 +437,11 @@ func (s *Store) DeleteCustomRole(ctx context.Context, snap *feed.Snapshot, rootI
 	if snap.ExternalAuthz() {
 		return nil, op.Expected("disabled", ErrDisabled)
 	}
-	if _, isSystem := snap.Role(roleID); isSystem {
-		return nil, op.Expected("system role", errors.FieldError("role_id", "System roles cannot be deleted."))
+	if !snap.CustomRoles {
+		return nil, op.Expected("disabled", errors.FieldError("custom_roles", "Custom roles are not enabled for this deployment."))
+	}
+	if _, isPredefined := snap.Role(roleID); isPredefined {
+		return nil, op.Expected("predefined role", errors.FieldError("role_id", "Predefined roles cannot be deleted."))
 	}
 	w, err := s.begin(ctx)
 	if err != nil {

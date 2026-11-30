@@ -121,24 +121,24 @@ In external `authorizer` mode, all `/roles…` and `/permissions` routes return 
 
 | Method | Path | Notes |
 |--------|------|--------|
-| `GET` | `/nodes/{node_id}/roles` | Roles bindable at this node's kind (predefined `system` roles and, when `custom_roles` is enabled, this root's `custom` roles), for role pickers. On a root, `?all=true` returns every role in the root regardless of `bindable_at` (**422** on a non-root) |
-| `POST` | `/nodes/{root_id}/roles` | Create a custom role in this root (requires `custom_roles` enabled in config; root only, **404** otherwise): `{ display_name, description?, permissions, bindable_at }`. Permissions must be in the assignable catalog (never `*`). `display_name` must be unique per root (case-insensitive) across custom roles and system role names (**409** `CONFLICT`). Returns the role, **201** |
-| `GET` | `/nodes/{root_id}/roles/{role_id}` | Get a predefined role (by name) or (when `custom_roles` is enabled) custom role (by id) in this root. Root only (**404** on a child node) |
-| `PATCH` | `/nodes/{root_id}/roles/{role_id}` | Update a custom role (`{ display_name?, description?, permissions?, bindable_at? }`; requires `custom_roles` enabled). **422** on a predefined system role; **409** if `display_name` collides |
-| `DELETE` | `/nodes/{root_id}/roles/{role_id}` | Delete a custom role (**204**; already deleted **204**). **422** on a predefined system role. Removes any bindings referencing the role in this root; never removes a member |
+| `GET` | `/nodes/{node_id}/roles` | Roles bindable at this node's kind (`predefined` config roles and, when `custom_roles` is enabled, this root's `custom` roles), for role pickers. On a root, `?all=true` returns every role in the root regardless of `bindable_at` (**422** on a non-root) |
+| `POST` | `/nodes/{root_id}/roles` | Create a custom role in this root (requires `custom_roles` enabled in config; root only, **404** otherwise): `{ display_name, description?, permissions, bindable_at }`. Permissions must be in the assignable catalog (never `*`). `display_name` must be unique per root (case-insensitive) across custom roles and predefined role slugs/display names (**409** `CONFLICT`). Returns the role, **201** |
+| `GET` | `/nodes/{root_id}/roles/{role_id}` | Get a predefined role (by slug) or (when `custom_roles` is enabled) custom role (by id) in this root. Root only (**404** on a child node) |
+| `PATCH` | `/nodes/{root_id}/roles/{role_id}` | Update a custom role (`{ display_name?, description?, permissions?, bindable_at? }`; requires `custom_roles` enabled). **422** on a predefined role; **409** if `display_name` collides |
+| `DELETE` | `/nodes/{root_id}/roles/{role_id}` | Delete a custom role (requires `custom_roles` enabled; **204**; already deleted **204**). **422** on a predefined role. Removes any bindings referencing the role in this root; never removes a member |
 | `GET` | `/nodes/{root_id}/permissions` | The deployment's permission catalog (`{ permissions: [{ name, description, bindable_at, assignable }], custom_roles }`), for custom role editors. Root only |
 
 ```json
 {
   "roles": [
-    { "id": "admin", "display_name": "admin", "source": "system", "bindable_at": ["organization", "project"], "permissions": ["*"] },
+    { "id": "admin", "display_name": "admin", "source": "predefined", "bindable_at": ["organization", "project"], "permissions": ["*"] },
     { "id": "01jby…", "display_name": "Billing Auditor", "description": "Read-only billing access", "source": "custom", "bindable_at": ["organization"], "permissions": ["billing:read"], "created_at": "2026-10-08T18:30:00Z", "updated_at": "2026-10-08T18:30:00Z" }
   ],
   "creator_role": "admin"
 }
 ```
 
-System roles appear first (sorted by `id`), followed by custom roles (sorted by `id`). `permissions` are what each role grants, with `includes` resolved for system roles, sorted, with `*` as written. Not paginated.
+Predefined roles appear first (sorted by `id`), followed by custom roles (sorted by `id`). `permissions` are what each role grants, with `includes` resolved for predefined roles, sorted, with `*` as written. Not paginated.
 
 ## Security policy
 
@@ -187,7 +187,7 @@ Lists are [paginated](../lists.md) under the plural key. Times are RFC 3339, UTC
 
 #### Key
 
-`{ id, name, key_prefix, allowed_cidrs, scopes, allowed_roots, expires_at, created_at, revoked_at }`. `allowed_cidrs` is the canonicalized IP/CIDR allowlist (`[]` when unrestricted); `scopes` is the sorted permission allowlist (`[]` when unrestricted); `allowed_roots` is the sorted root node ID allowlist (`[]` when unrestricted, personal keys only); `expires_at` is RFC 3339 UTC or `null`.
+`{ id, name, key_prefix, allowed_cidrs, scopes, allowed_roots?, expires_at, created_at, revoked_at }`. `allowed_cidrs` is the canonicalized IP/CIDR allowlist (`[]` when unrestricted); `scopes` is the sorted permission allowlist (`[]` when unrestricted); `allowed_roots` is present only on personal keys (`[]` when unrestricted) and omitted on service-account keys; `expires_at` is RFC 3339 UTC or `null`.
 
 On create (**201**), the response includes the one-time secret in `"key"` (never returned again on `GET` or `PATCH`):
 
@@ -244,7 +244,7 @@ All responses use the [Plat5 error envelope](../errors.md).
 | Case | Status |
 |------|--------|
 | A node, member, group, user, binding, key or invite not under the address given; a root-only route on a child node; or a built-in RBAC route (`/bindings`, `/groups`, `/roles`, `/permissions`) when external `authorizer` mode is active | **404** (service API). Through the gateway a missing node is already a **403** |
-| Slug taken by a sibling, or by a root's tombstone; a user already a member; a member or group already holding an unexpired binding for that role on the node; a member already in a group; a custom role `display_name` colliding (case-insensitive) with another custom role or a system role name | **409** `CONFLICT` (`{ field, value }`) |
+| Slug taken by a sibling, or by a root's tombstone; a user already a member; a member or group already holding an unexpired binding for that role on the node; a member already in a group; a custom role `display_name` colliding (case-insensitive) with another custom role or a predefined role slug/display name | **409** `CONFLICT` (`{ field, value }`) |
 | Slug malformed or reserved | **422** |
 | Role not in the roles document or (when `custom_roles` is enabled) the root's custom roles, or not bindable at the kind | **422** |
 | Direct binding or group membership for a member who isn't active and unsuspended in the node's tree, a group not in the node's tree, or sending neither or both of `member_id` and `group_id` | **422**: a member or group belongs to one tree, and a removed or suspended member can't receive new bindings or group memberships |

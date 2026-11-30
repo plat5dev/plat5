@@ -214,12 +214,7 @@ func (s *Store) Admit(ctx context.Context, snap *feed.Snapshot, in AdmitInput) (
 
 	var perms []string
 	if !snap.ExternalAuthz() {
-		resolved := ResolveWithCustom(snap, roles, customPerms)
-		if out.CredentialScopes != nil {
-			perms = IntersectScopes(resolved, *out.CredentialScopes)
-		} else {
-			perms = resolved.List()
-		}
+		perms = ResolveWithCustom(snap, roles, customPerms).List()
 	}
 
 	out.Nodes, out.MemberID, out.RateLimitTier = chain, memberID, rootTier

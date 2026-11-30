@@ -260,7 +260,7 @@ fn matches_reserved(candidate: &str, reserved: &str) -> bool {
 }
 
 /// Rule 4, for the gateway's own path: no route, in any method, matches
-/// `/access/routes` (including host-relative paths under a root with `host`).
+/// `/access/routes`.
 pub(super) fn check_route_checks(routes: &[ExpandedRoute], errs: &mut Vec<FieldError>) {
     let path = crate::config::ROUTE_CHECKS_PATH;
     for route in routes {
