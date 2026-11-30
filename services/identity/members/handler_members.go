@@ -153,10 +153,10 @@ func (h *Handler) ListInvites(c fiber.Ctx) error {
 	if err != nil {
 		return mapErr(c, err, "failed to list invites", "invite", "")
 	}
-	extAuthz := h.src.Current().ExternalAuthz()
+	omitRoles := !h.src.Current().ManagesRoles()
 	out := make([]InviteResponse, 0, len(list))
 	for _, inv := range list {
-		out = append(out, inviteResponse(inv, extAuthz))
+		out = append(out, inviteResponse(inv, omitRoles))
 	}
 	return c.JSON(fiber.Map{"invites": out, "has_more": hasMore})
 }
@@ -177,7 +177,7 @@ func (h *Handler) CreateInvite(c fiber.Ctx) error {
 	}
 	auditx.Set(c, auditx.Details{"invite_id": inv.ID})
 	auditx.SetCreated(c, inv.ID)
-	return c.Status(fiber.StatusCreated).JSON(inviteResponse(inv, snap.ExternalAuthz()))
+	return c.Status(fiber.StatusCreated).JSON(inviteResponse(inv, !snap.ManagesRoles()))
 }
 
 func (h *Handler) RevokeInvite(c fiber.Ctx) error {

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_DELETION_GRACE: &str = "30d";
+pub const DEFAULT_ROLES_PROPERTY: &str = "roles";
 pub const ROUTE_CHECKS_PATH: &str = "/access/routes";
 pub const DEFAULT_CONNECT_TIMEOUT: &str = "10s";
 pub const DEFAULT_READ_TIMEOUT: &str = "30s";
@@ -233,6 +234,21 @@ pub struct PermissionMeta {
 #[serde(deny_unknown_fields)]
 pub struct Authorizer {
     pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roles_property: Option<String>,
+}
+
+impl Config {
+    /// Whether Plat5 stores and manages roles/bindings/groups/creator_role
+    /// (built-in RBAC mode or hybrid authorizer + roles mode).
+    pub fn manages_roles(&self) -> bool {
+        !self.roles.is_empty()
+    }
+
+    /// Whether the deployment uses hybrid authorization (`authorizer` + `roles`).
+    pub fn is_hybrid_authz(&self) -> bool {
+        self.authorizer.is_some() && self.manages_roles()
+    }
 }
 
 /// Optional AuthZEN resource override on a route or verb (`{ type, id }`).

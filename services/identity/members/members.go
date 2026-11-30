@@ -191,7 +191,7 @@ func (s *Store) addMember(ctx context.Context, snap *feed.Snapshot, rootID strin
 	if err := nodes.Writable(root); err != nil {
 		return nil, nil, op.Reject(err)
 	}
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		if strings.TrimSpace(in.Role) != "" {
 			return nil, nil, op.Expected("invalid", errors.FieldError("role", "Roles are managed by the external authorizer."))
 		}
@@ -219,7 +219,7 @@ func (s *Store) addMember(ctx context.Context, snap *feed.Snapshot, rootID strin
 		return nil, nil, op.Fail(err)
 	}
 	var b *rbac.Binding
-	if !snap.ExternalAuthz() {
+	if snap.ManagesRoles() {
 		b, err = rbac.InsertMemberBindingTx(ctx, w.tx, memberID, root.ID, in.Role, nil, s.now().UTC())
 		if err != nil {
 			return nil, nil, op.Reject(err)

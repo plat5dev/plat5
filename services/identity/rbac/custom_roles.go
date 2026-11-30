@@ -180,7 +180,7 @@ func (s *Store) ListRoles(ctx context.Context, snap *feed.Snapshot, nodeID strin
 	defer cancel()
 	defer op.End()
 
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return nil, op.Expected("disabled", ErrDisabled)
 	}
 	n, err := s.nodes.Get(ctx, nodeID)
@@ -224,7 +224,7 @@ func (s *Store) GetRole(ctx context.Context, snap *feed.Snapshot, rootID, roleRe
 	defer cancel()
 	defer op.End()
 
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return nil, op.Expected("disabled", ErrDisabled)
 	}
 	if err := s.checkRoot(ctx, rootID); err != nil {

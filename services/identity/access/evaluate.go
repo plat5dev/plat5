@@ -53,17 +53,63 @@ func (s *Store) Evaluate(ctx context.Context, snap *feed.Snapshot, evals []Evalu
 	}
 
 	if snap.ExternalAuthz() {
-		_ = tx.Rollback(ctx)
 		var extIdx []int
 		var reqs []AuthzenRequest
-		for i, e := range evals {
-			chain := chains[e.NodeID]
-			rootID, ok := members[e.MemberID]
-			if !ok || chain == nil || chain[len(chain)-1].Kind != e.Kind || rootID != chain[0].ID {
-				continue
+		if snap.HybridAuthz() {
+			type key struct{ member, node string }
+			targetOf := map[key]int{}
+			var targets []MemberTarget
+			targetIdx := make([]int, len(evals))
+			for i, e := range evals {
+				targetIdx[i] = -1
+				chain := chains[e.NodeID]
+				m, ok := members[e.MemberID]
+				if !ok || chain == nil || chain[len(chain)-1].Kind != e.Kind || m.rootID != chain[0].ID {
+					continue
+				}
+				k := key{e.MemberID, e.NodeID}
+				p, exists := targetOf[k]
+				if !exists {
+					p = len(targets)
+					targetOf[k] = p
+					targets = append(targets, MemberTarget{MemberID: e.MemberID, NodeID: e.NodeID})
+				}
+				targetIdx[i] = p
 			}
-			extIdx = append(extIdx, i)
-			reqs = append(reqs, BuildNodeAuthzenRequest(e.MemberID, chain[0].ID, e.Permission, e.Kind, e.NodeID, chain))
+			held, _, err := HeldOnTargets(ctx, tx, snap, targets, false, s.now().UTC())
+			_ = tx.Rollback(ctx)
+			if err != nil {
+				return nil, op.Fail(err)
+			}
+			resolved := make([][]string, len(targets))
+			for p := range targets {
+				resolved[p] = ResolveRoles(snap, held[p])
+			}
+			for i, e := range evals {
+				p := targetIdx[i]
+				if p < 0 || len(resolved[p]) == 0 {
+					continue
+				}
+				chain := chains[e.NodeID]
+				m := members[e.MemberID]
+				req := BuildNodeAuthzenRequest(e.MemberID, chain[0].ID, e.Permission, e.Kind, e.NodeID, chain)
+				req = WithSubjectContext(req, m.memberType, snap.Authorizer.RolesProperty, resolved[p])
+				extIdx = append(extIdx, i)
+				reqs = append(reqs, req)
+			}
+		} else {
+			_ = tx.Rollback(ctx)
+			for i, e := range evals {
+				chain := chains[e.NodeID]
+				m, ok := members[e.MemberID]
+				if !ok || chain == nil || chain[len(chain)-1].Kind != e.Kind || m.rootID != chain[0].ID {
+					continue
+				}
+				req := BuildNodeAuthzenRequest(e.MemberID, chain[0].ID, e.Permission, e.Kind, e.NodeID, chain)
+				req = WithSubjectContext(req, m.memberType, "", nil)
+				extIdx = append(extIdx, i)
+				reqs = append(reqs, req)
+			}
 		}
 		if len(reqs) > 0 {
 			decisions, err := EvaluateAuthorizerBatch(ctx, snap, s.pdp, reqs)
@@ -86,8 +132,8 @@ func (s *Store) Evaluate(ctx context.Context, snap *feed.Snapshot, evals []Evalu
 	for i, e := range evals {
 		targetIdx[i] = -1
 		chain := chains[e.NodeID]
-		rootID, ok := members[e.MemberID]
-		if !ok || chain == nil || chain[len(chain)-1].Kind != e.Kind || rootID != chain[0].ID {
+		m, ok := members[e.MemberID]
+		if !ok || chain == nil || chain[len(chain)-1].Kind != e.Kind || m.rootID != chain[0].ID {
 			continue
 		}
 		k := key{e.MemberID, e.NodeID}
@@ -145,11 +191,16 @@ func liveChains(ctx context.Context, q dbx.Querier, nodeIDs []string) (map[strin
 	return read, nil
 }
 
+type admittedMember struct {
+	rootID     string
+	memberType string
+}
+
 // admissibleMembers maps each active unsuspended member whose principal admit
-// would accept to its root_id.
-func admissibleMembers(ctx context.Context, q dbx.Querier, memberIDs []string) (map[string]string, error) {
+// would accept to its root_id and principal kind ("user" | "service_account").
+func admissibleMembers(ctx context.Context, q dbx.Querier, memberIDs []string) (map[string]admittedMember, error) {
 	rows, err := q.Query(ctx, `
-		SELECT m.id, m.root_id, p.status, sn.status
+		SELECT m.id, m.root_id, p.kind, p.status, sn.status
 		FROM members m
 		JOIN principals p ON p.id = m.principal_id
 		LEFT JOIN nodes sn ON sn.id = p.node_id
@@ -158,12 +209,12 @@ func admissibleMembers(ctx context.Context, q dbx.Querier, memberIDs []string) (
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]string{}
-	var memberID, rootID, status string
+	out := map[string]admittedMember{}
+	var memberID, rootID, kind, status string
 	var saNodeStatus *string
-	if _, err := pgx.ForEachRow(rows, []any{&memberID, &rootID, &status, &saNodeStatus}, func() error {
+	if _, err := pgx.ForEachRow(rows, []any{&memberID, &rootID, &kind, &status, &saNodeStatus}, func() error {
 		if admissible(status, saNodeStatus) {
-			out[memberID] = rootID
+			out[memberID] = admittedMember{rootID: rootID, memberType: kind}
 		}
 		return nil
 	}); err != nil {

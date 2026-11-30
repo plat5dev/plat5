@@ -44,7 +44,7 @@ func (s *Store) CreateChild(ctx context.Context, snap *feed.Snapshot, parentID s
 		if err != nil {
 			return nil, nil, op.Fail(err)
 		}
-		if k, _ := snap.Kind(n.Kind); k.BindCreator && !snap.ExternalAuthz() {
+		if k, _ := snap.Kind(n.Kind); k.BindCreator && snap.ManagesRoles() {
 			if b, err = rbac.InsertMemberBindingTx(ctx, w.tx, m.id, n.ID, snap.CreatorRole, nil, s.now().UTC()); err != nil {
 				return nil, nil, op.Fail(err)
 			}
@@ -100,7 +100,7 @@ func (s *Store) CreateRoot(ctx context.Context, snap *feed.Snapshot, in nodes.Cr
 		if err != nil {
 			return nil, "", op.Fail(err)
 		}
-		if k, _ := snap.Kind(n.Kind); k.BindCreator && !snap.ExternalAuthz() {
+		if k, _ := snap.Kind(n.Kind); k.BindCreator && snap.ManagesRoles() {
 			if _, err := rbac.InsertMemberBindingTx(ctx, w.tx, memberID, n.ID, snap.CreatorRole, nil, s.now().UTC()); err != nil {
 				return nil, "", op.Fail(err)
 			}
@@ -122,7 +122,8 @@ func (s *Store) CreateRoot(ctx context.Context, snap *feed.Snapshot, in nodes.Cr
 // external PDP policies decide it.
 type listed struct {
 	*nodes.Node
-	memberID string
+	memberID   string
+	memberType string
 }
 
 // ListChildren is the children of kind under parentID, live or, with
@@ -142,22 +143,23 @@ func (s *Store) ListChildren(ctx context.Context, snap *feed.Snapshot, parentID,
 	if k, ok := snap.Kind(kind); !ok || k.Parent != parent.Kind {
 		return nil, false, op.Expected("invalid", nodes.KindNotHere(kind))
 	}
+	var callerType string
 	if callerID != "" {
 		var callerOK bool
 		if id.Valid(callerID) {
 			err := s.pool.QueryRow(ctx, `
-				SELECT EXISTS (
-					SELECT 1
-					FROM members m
-					JOIN principals p ON p.id = m.principal_id
-					LEFT JOIN nodes sn ON sn.id = p.node_id
-					WHERE m.id = $1 AND m.root_id = $2
-					  AND m.removed_at IS NULL AND m.suspended_at IS NULL
-					  AND p.status = 'active'
-					  AND (sn.id IS NULL OR sn.status = 'active')
-				)
-			`, callerID, parent.RootID).Scan(&callerOK)
-			if err != nil {
+				SELECT p.kind
+				FROM members m
+				JOIN principals p ON p.id = m.principal_id
+				LEFT JOIN nodes sn ON sn.id = p.node_id
+				WHERE m.id = $1 AND m.root_id = $2
+				  AND m.removed_at IS NULL AND m.suspended_at IS NULL
+				  AND p.status = 'active'
+				  AND (sn.id IS NULL OR sn.status = 'active')
+			`, callerID, parent.RootID).Scan(&callerType)
+			if err == nil {
+				callerOK = true
+			} else if !dbx.IsNoRows(err) {
 				return nil, false, op.Fail(err)
 			}
 		}
@@ -167,14 +169,14 @@ func (s *Store) ListChildren(ctx context.Context, snap *feed.Snapshot, parentID,
 	}
 	fetch := func(after string, n int) ([]*listed, error) {
 		rows, err := s.pool.Query(ctx, `
-			SELECT `+nodes.Columns("n")+`, $6::text
+			SELECT `+nodes.Columns("n")+`, $6::text, $7::text
 			FROM nodes n
 			WHERE n.parent_id = $1 AND n.kind = $2 AND n.status = $3 AND n.id > $4
 			  AND NOT EXISTS (
 			      SELECT 1 FROM node_ancestors a JOIN nodes an ON an.id = a.ancestor_id
 			      WHERE a.node_id = n.id AND a.depth > 0 AND an.status <> 'active')
 			ORDER BY n.id LIMIT $5
-		`, parent.ID, kind, statusOf(deleted), after, n, callerID)
+		`, parent.ID, kind, statusOf(deleted), after, n, callerID, callerType)
 		if err != nil {
 			return nil, err
 		}
@@ -205,7 +207,7 @@ func (s *Store) ListUserNodes(ctx context.Context, snap *feed.Snapshot, userID, 
 	}
 	fetch := func(after string, n int) ([]*listed, error) {
 		rows, err := s.pool.Query(ctx, `
-			SELECT `+nodes.Columns("n")+`, m.id
+			SELECT `+nodes.Columns("n")+`, m.id, 'user'::text
 			FROM nodes n
 			JOIN members m ON m.root_id = n.root_id AND m.principal_id = $1 AND m.removed_at IS NULL AND m.suspended_at IS NULL
 			WHERE ($2 = '' OR n.kind = $2) AND n.status = $3 AND n.id > $4
@@ -237,7 +239,7 @@ func statusOf(deleted bool) string {
 func collectListed(rows pgx.Rows) ([]*listed, error) {
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (*listed, error) {
 		l := &listed{}
-		n, err := nodes.ScanNode(r, &l.memberID)
+		n, err := nodes.ScanNode(r, &l.memberID, &l.memberType)
 		l.Node = n
 		return l, err
 	})
@@ -303,21 +305,49 @@ func (s *Store) visible(ctx context.Context, snap *feed.Snapshot, cands []*liste
 		if err != nil {
 			return nil, err
 		}
-		reqs := make([]access.AuthzenRequest, len(extCands))
+		hybrid := snap.HybridAuthz()
+		var held [][]string
+		if hybrid {
+			targets := make([]access.MemberTarget, len(extCands))
+			for i, c := range extCands {
+				targets[i] = access.MemberTarget{MemberID: c.memberID, NodeID: c.ID}
+			}
+			held, _, err = access.HeldOnTargets(ctx, s.pool, snap, targets, true, s.now().UTC())
+			if err != nil {
+				return nil, err
+			}
+		}
+		pdpCands := make([]*listed, 0, len(extCands))
+		reqs := make([]access.AuthzenRequest, 0, len(extCands))
 		for i, c := range extCands {
+			var roles []string
+			rolesProp := ""
+			if hybrid {
+				roles = access.ResolveRoles(snap, held[i])
+				if len(roles) == 0 {
+					continue
+				}
+				rolesProp = snap.Authorizer.RolesProperty
+			}
 			anc := ancestors[c.ID]
 			chain := make([]access.ChainNode, 0, len(anc)+1)
 			for _, a := range anc {
 				chain = append(chain, access.ChainNode{Kind: a.Kind, ID: a.ID})
 			}
 			chain = append(chain, access.ChainNode{Kind: c.Kind, ID: c.ID})
-			reqs[i] = access.BuildNodeAuthzenRequest(c.memberID, c.RootID, actions[i], c.Kind, c.ID, chain)
+			req := access.BuildNodeAuthzenRequest(c.memberID, c.RootID, actions[i], c.Kind, c.ID, chain)
+			req = access.WithSubjectContext(req, c.memberType, rolesProp, roles)
+			pdpCands = append(pdpCands, c)
+			reqs = append(reqs, req)
+		}
+		if len(reqs) == 0 {
+			return out, nil
 		}
 		decisions, err := access.EvaluateAuthorizerBatch(ctx, snap, s.pdp, reqs)
 		if err != nil {
 			return nil, err
 		}
-		for i, c := range extCands {
+		for i, c := range pdpCands {
 			out[c.ID] = decisions[i]
 		}
 		return out, nil

@@ -116,7 +116,7 @@ func (s *Store) createBinding(
 	defer cancel()
 	defer op.End()
 
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return nil, op.Expected("disabled", ErrDisabled)
 	}
 	if expiresAt != nil && !expiresAt.After(s.now().UTC()) {
@@ -181,7 +181,7 @@ func (s *Store) ListBindings(ctx context.Context, snap *feed.Snapshot, nodeID st
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "list_bindings", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return nil, false, op.Expected("disabled", ErrDisabled)
 	}
 	if _, err := s.nodes.Get(ctx, nodeID); err != nil {
@@ -208,7 +208,7 @@ func (s *Store) PatchBinding(ctx context.Context, snap *feed.Snapshot, nodeID, b
 	defer cancel()
 	defer op.End()
 
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return nil, nil, op.Expected("disabled", ErrDisabled)
 	}
 	if patch.Role == nil && !patch.ExpiresAtSet {
@@ -319,7 +319,7 @@ func (s *Store) DeleteBinding(ctx context.Context, snap *feed.Snapshot, nodeID, 
 	defer cancel()
 	defer op.End()
 
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return nil, op.Expected("disabled", ErrDisabled)
 	}
 	w, err := s.begin(ctx)
@@ -372,7 +372,7 @@ func (s *Store) Membership(ctx context.Context, snap *feed.Snapshot, nodeID, mem
 	defer cancel()
 	defer op.End()
 
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return nil, op.Expected("disabled", ErrDisabled)
 	}
 
@@ -408,7 +408,7 @@ func (s *Store) Membership(ctx context.Context, snap *feed.Snapshot, nodeID, mem
 	}
 
 	perms := []string{}
-	if !m.Removed && !m.Suspended {
+	if !m.Removed && !m.Suspended && !snap.ExternalAuthz() {
 		var chainLive, principalActive bool
 		err := tx.QueryRow(ctx, `
 			SELECT

@@ -183,7 +183,7 @@ type PatchBindingRequest struct {
 
 func (h *Handler) ListBindings(c fiber.Ctx) error {
 	snap := h.src.Current()
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return errors.NotFoundError("binding", nil)
 	}
 	limit, after, err := httpx.ParseListParams(c)
@@ -207,7 +207,7 @@ func (h *Handler) ListBindings(c fiber.Ctx) error {
 
 func (h *Handler) CreateBinding(c fiber.Ctx) error {
 	snap := h.src.Current()
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return errors.NotFoundError("binding", nil)
 	}
 	var req CreateBindingRequest
@@ -242,7 +242,7 @@ func (h *Handler) CreateBinding(c fiber.Ctx) error {
 
 func (h *Handler) PatchBinding(c fiber.Ctx) error {
 	snap := h.src.Current()
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return errors.NotFoundError("binding", nil)
 	}
 	var req PatchBindingRequest
@@ -277,7 +277,7 @@ func (h *Handler) PatchBinding(c fiber.Ctx) error {
 
 func (h *Handler) DeleteBinding(c fiber.Ctx) error {
 	snap := h.src.Current()
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return errors.NotFoundError("binding", nil)
 	}
 	bindingID := httpx.PathParam(c, "binding_id")
@@ -327,7 +327,7 @@ type AddGroupMemberRequest struct {
 
 func (h *Handler) ListGroups(c fiber.Ctx) error {
 	snap := h.src.Current()
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return errors.NotFoundError("group", nil)
 	}
 	limit, after, err := httpx.ParseListParams(c)
@@ -347,7 +347,7 @@ func (h *Handler) ListGroups(c fiber.Ctx) error {
 
 func (h *Handler) CreateGroup(c fiber.Ctx) error {
 	snap := h.src.Current()
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return errors.NotFoundError("group", nil)
 	}
 	var req GroupNameRequest
@@ -365,7 +365,7 @@ func (h *Handler) CreateGroup(c fiber.Ctx) error {
 
 func (h *Handler) GetGroup(c fiber.Ctx) error {
 	snap := h.src.Current()
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return errors.NotFoundError("group", nil)
 	}
 	groupID := httpx.PathParam(c, "group_id")
@@ -378,7 +378,7 @@ func (h *Handler) GetGroup(c fiber.Ctx) error {
 
 func (h *Handler) RenameGroup(c fiber.Ctx) error {
 	snap := h.src.Current()
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return errors.NotFoundError("group", nil)
 	}
 	var req GroupNameRequest
@@ -398,7 +398,7 @@ func (h *Handler) RenameGroup(c fiber.Ctx) error {
 
 func (h *Handler) DeleteGroup(c fiber.Ctx) error {
 	snap := h.src.Current()
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return errors.NotFoundError("group", nil)
 	}
 	groupID := httpx.PathParam(c, "group_id")
@@ -414,7 +414,7 @@ func (h *Handler) DeleteGroup(c fiber.Ctx) error {
 
 func (h *Handler) ListGroupMembers(c fiber.Ctx) error {
 	snap := h.src.Current()
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return errors.NotFoundError("group", nil)
 	}
 	limit, after, err := httpx.ParseListParams(c)
@@ -435,7 +435,7 @@ func (h *Handler) ListGroupMembers(c fiber.Ctx) error {
 
 func (h *Handler) AddGroupMember(c fiber.Ctx) error {
 	snap := h.src.Current()
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return errors.NotFoundError("group", nil)
 	}
 	var req AddGroupMemberRequest
@@ -454,7 +454,7 @@ func (h *Handler) AddGroupMember(c fiber.Ctx) error {
 
 func (h *Handler) RemoveGroupMember(c fiber.Ctx) error {
 	snap := h.src.Current()
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return errors.NotFoundError("group", nil)
 	}
 	groupID := httpx.PathParam(c, "group_id")
@@ -473,7 +473,7 @@ func (h *Handler) RemoveGroupMember(c fiber.Ctx) error {
 
 func (h *Handler) Roles(c fiber.Ctx) error {
 	snap := h.src.Current()
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return errors.NotFoundError("role", nil)
 	}
 	all := false
@@ -534,7 +534,7 @@ func (h *Handler) CreateRole(c fiber.Ctx) error {
 
 func (h *Handler) GetRole(c fiber.Ctx) error {
 	snap := h.src.Current()
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return errors.NotFoundError("role", nil)
 	}
 	roleID := httpx.PathParam(c, "role_id")

@@ -370,3 +370,82 @@ func TestFollowerQueryReportsReplicaLoadedAndRefused(t *testing.T) {
 		t.Fatalf("recovered query: %v", q)
 	}
 }
+
+func TestParseHybridAuthorizer(t *testing.T) {
+	env := &Authorizer{URL: "http://cerbos:3592", Timeout: 2 * time.Second}
+	s, err := ParseWithAuthorizer([]byte(`{
+		"revision": 2, "deletion_grace": "30d",
+		"kinds": {
+			"organization": { "list_permission": "organization:read" },
+			"project": { "parent": "organization", "list_permission": "project:read" }
+		},
+		"authorizer": { "mode": "authzen", "roles_property": "cerbos.roles" },
+		"roles": {
+			"admin": { "includes": ["editor"], "bindable_at": ["organization", "project"] },
+			"editor": { "includes": ["viewer"], "bindable_at": ["organization", "project"] },
+			"viewer": { "bindable_at": ["organization", "project"] }
+		},
+		"creator_role": "admin"
+	}`), env)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !s.ExternalAuthz() || !s.ManagesRoles() || !s.HybridAuthz() {
+		t.Fatalf("expected hybrid authz flags true, got ext=%v roles=%v hybrid=%v", s.ExternalAuthz(), s.ManagesRoles(), s.HybridAuthz())
+	}
+	if s.Authorizer.RolesProperty != "cerbos.roles" {
+		t.Fatalf("expected cerbos.roles, got %q", s.Authorizer.RolesProperty)
+	}
+	wantExpanded := []string{"admin", "editor", "viewer"}
+	if got := s.Roles["admin"].ExpandedRoles; len(got) != 3 || got[0] != wantExpanded[0] || got[1] != wantExpanded[1] || got[2] != wantExpanded[2] {
+		t.Fatalf("expected expanded %v, got %v", wantExpanded, got)
+	}
+
+	// Default roles_property is "roles".
+	sDef, err := ParseWithAuthorizer([]byte(`{
+		"revision": 3, "deletion_grace": "30d",
+		"kinds": { "organization": { "list_permission": "organization:read" } },
+		"authorizer": { "mode": "authzen" },
+		"roles": { "admin": { "bindable_at": ["organization"] } },
+		"creator_role": "admin"
+	}`), env)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if sDef.Authorizer.RolesProperty != "roles" {
+		t.Fatalf("expected default roles_property 'roles', got %q", sDef.Authorizer.RolesProperty)
+	}
+
+	// Hybrid rejects permissions on roles, missing creator_role, and reserved roles_property.
+	for name, body := range map[string]string{
+		"role_permissions": `{
+			"revision": 1, "deletion_grace": "30d",
+			"kinds": { "organization": { "list_permission": "organization:read" } },
+			"authorizer": { "mode": "authzen" },
+			"roles": { "admin": { "permissions": ["*"], "bindable_at": ["organization"] } },
+			"creator_role": "admin"
+		}`,
+		"missing_creator_role": `{
+			"revision": 1, "deletion_grace": "30d",
+			"kinds": { "organization": { "list_permission": "organization:read" } },
+			"authorizer": { "mode": "authzen" },
+			"roles": { "admin": { "bindable_at": ["organization"] } }
+		}`,
+		"reserved_roles_property": `{
+			"revision": 1, "deletion_grace": "30d",
+			"kinds": { "organization": { "list_permission": "organization:read" } },
+			"authorizer": { "mode": "authzen", "roles_property": "root_id" },
+			"roles": { "admin": { "bindable_at": ["organization"] } },
+			"creator_role": "admin"
+		}`,
+		"full_external_roles_property": `{
+			"revision": 1, "deletion_grace": "30d",
+			"kinds": { "organization": { "list_permission": "organization:read" } },
+			"authorizer": { "mode": "authzen", "roles_property": "cerbos.roles" }
+		}`,
+	} {
+		if _, err := ParseWithAuthorizer([]byte(body), env); err == nil {
+			t.Fatalf("%s: expected parse error", name)
+		}
+	}
+}

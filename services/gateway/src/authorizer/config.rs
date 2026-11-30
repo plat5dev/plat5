@@ -12,6 +12,8 @@ use crate::route_map::Upstream;
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct AuthorizerDoc {
     pub mode: String,
+    #[serde(default)]
+    pub roles_property: Option<String>,
 }
 
 /// Compiled deployment-wide authorizer (from process environment, activated
@@ -24,6 +26,9 @@ pub struct AuthorizerSpec {
     pub negative_cache_ttl: Duration,
     /// Optional bearer token from `AUTHORIZER_TOKEN`.
     pub token: Option<String>,
+    /// Dotted `subject.properties` path for Plat5-resolved roles in hybrid mode
+    /// (`authorizer` + `roles`). `None` in full external mode.
+    pub roles_property: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -54,13 +59,29 @@ pub fn resolve_authorizer(
             doc.mode
         ));
     }
+    if let Some(prop) = doc.roles_property.as_deref() {
+        let mut parts = prop.split('.');
+        let first = parts.next().unwrap_or("");
+        if prop.is_empty() || parts.clone().any(str::is_empty) || first.is_empty() {
+            return Err(format!(
+                "authorizer.roles_property {prop:?} must be a dot-separated property path"
+            ));
+        }
+        if matches!(first, "root_id" | "member_type") {
+            return Err(format!(
+                "authorizer.roles_property {prop:?} cannot start with reserved property {first:?}"
+            ));
+        }
+    }
     let Some(spec) = env_spec else {
         return Err(
             "snapshot enables external authorizer (mode: authzen) but AUTHORIZER_URL is not set"
                 .to_string(),
         );
     };
-    Ok(Some(spec.clone()))
+    let mut resolved = spec.clone();
+    resolved.roles_property = doc.roles_property.clone();
+    Ok(Some(resolved))
 }
 
 #[cfg(test)]
@@ -74,6 +95,7 @@ mod tests {
             cache_ttl: Duration::ZERO,
             negative_cache_ttl: Duration::from_secs(5),
             token: Some("secret-123".into()),
+            roles_property: None,
         }
     }
 
@@ -81,17 +103,32 @@ mod tests {
     fn resolve_authorizer_requires_env_spec_when_enabled() {
         let doc = AuthorizerDoc {
             mode: "authzen".into(),
+            roles_property: None,
         };
         let env = sample_spec();
         assert_eq!(resolve_authorizer(Some(&doc), Some(&env)).unwrap(), Some(env.clone()));
         assert!(resolve_authorizer(None, Some(&env)).unwrap().is_none());
         assert!(resolve_authorizer(None, None).unwrap().is_none());
 
+        let hybrid = AuthorizerDoc {
+            mode: "authzen".into(),
+            roles_property: Some("cerbos.roles".into()),
+        };
+        let resolved = resolve_authorizer(Some(&hybrid), Some(&env)).unwrap().unwrap();
+        assert_eq!(resolved.roles_property.as_deref(), Some("cerbos.roles"));
+
+        let reserved = AuthorizerDoc {
+            mode: "authzen".into(),
+            roles_property: Some("root_id".into()),
+        };
+        assert!(resolve_authorizer(Some(&reserved), Some(&env)).is_err());
+
         let err = resolve_authorizer(Some(&doc), None).unwrap_err();
         assert!(err.contains("AUTHORIZER_URL"), "{err}");
 
         let bad = AuthorizerDoc {
             mode: "unknown".into(),
+            roles_property: None,
         };
         assert!(resolve_authorizer(Some(&bad), Some(&env)).is_err());
     }

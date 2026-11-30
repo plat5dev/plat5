@@ -15,7 +15,7 @@
     },
     "creator_role": {
       "title": "creator_role",
-      "description": "Required in built-in RBAC mode (forbidden with `authorizer`). What the creator of a node gets on it, where its kind binds its creator (`bind_creator`). Bindable at every kind.",
+      "description": "Required whenever `roles` is configured (built-in RBAC and hybrid authorizer modes; forbidden in full external authorizer mode). What the creator of a node gets on it, where its kind binds its creator (`bind_creator`). Bindable at every kind.",
       "$ref": "#/$defs/role_slug"
     },
     "custom_roles": {
@@ -97,7 +97,7 @@
         },
         "permissions": {
           "title": "permissions",
-          "description": "`[a-z0-9:._-]+`, max 64 chars, unique, max 64 permissions. `[\"*\"]` grants every permission; `*` is valid only alone.",
+          "description": "`[a-z0-9:._-]+`, max 64 chars, unique, max 64 permissions. `[\"*\"]` grants every permission; `*` is valid only alone. Forbidden in hybrid mode (`authorizer` + `roles`), where the external PDP evaluates role permissions.",
           "anyOf": [
             { "const": ["*"] },
             { "type": "array", "maxItems": 64, "uniqueItems": true, "items": { "$ref": "#/$defs/permission" } }
@@ -105,7 +105,7 @@
         },
         "includes": {
           "title": "includes",
-          "description": "Other roles whose permissions this one grants too, transitively. Only permissions are included: `bindable_at` stays the role's own.",
+          "description": "Other roles included by this role, transitively. In built-in RBAC mode this unions their permissions; in hybrid mode (`authorizer` + `roles`) the included role slugs are added to the resolved roles sent to the PDP. `bindable_at` stays the role's own.",
           "type": "array",
           "uniqueItems": true,
           "items": { "$ref": "#/$defs/role_slug" }

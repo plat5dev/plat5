@@ -67,11 +67,12 @@ func (s *Store) SearchResources(ctx context.Context, snap *feed.Snapshot, in Res
 	if err != nil {
 		return nil, op.Fail(err)
 	}
-	rootID, ok := members[in.MemberID]
+	member, ok := members[in.MemberID]
 	if !ok {
 		op.OK("no member")
 		return &ResourceSearchResult{}, nil
 	}
+	rootID := member.rootID
 
 	scopeID := in.ScopeNodeID
 	if scopeID == "" {
@@ -96,7 +97,7 @@ func (s *Store) SearchResources(ctx context.Context, snap *feed.Snapshot, in Res
 	if snap.ExternalAuthz() {
 		// Release the repeatable-read transaction before making outbound PDP calls.
 		_ = tx.Rollback(ctx)
-		res, err := s.searchWithAuthorizer(ctx, snap, in, scopeID, rootID, limit)
+		res, err := s.searchWithAuthorizer(ctx, snap, in, scopeID, rootID, member.memberType, limit)
 		if err != nil {
 			return nil, op.Reject(err)
 		}
@@ -184,10 +185,12 @@ func (s *Store) searchWithAuthorizer(
 	in ResourceSearch,
 	scopeID string,
 	rootID string,
+	memberType string,
 	limit int,
 ) (*ResourceSearchResult, error) {
 	after := in.After
 	var out []string
+	hybrid := snap.HybridAuthz()
 	for {
 		rows, err := s.pool.Query(ctx, `
 			SELECT n.id
@@ -220,15 +223,41 @@ func (s *Store) searchWithAuthorizer(
 			return nil, err
 		}
 		// Skip candidates deleted between the candidate query and liveChains.
-		liveIDs := make([]string, 0, len(cands))
-		reqs := make([]AuthzenRequest, 0, len(cands))
+		liveCands := make([]string, 0, len(cands))
 		for _, cid := range cands {
-			chain := chains[cid]
-			if len(chain) == 0 {
-				continue
+			if len(chains[cid]) > 0 {
+				liveCands = append(liveCands, cid)
 			}
+		}
+
+		var held [][]string
+		if hybrid && len(liveCands) > 0 {
+			targets := make([]MemberTarget, len(liveCands))
+			for i, cid := range liveCands {
+				targets[i] = MemberTarget{MemberID: in.MemberID, NodeID: cid}
+			}
+			held, _, err = HeldOnTargets(ctx, s.pool, snap, targets, false, s.now().UTC())
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		liveIDs := make([]string, 0, len(liveCands))
+		reqs := make([]AuthzenRequest, 0, len(liveCands))
+		for i, cid := range liveCands {
+			var roles []string
+			rolesProp := ""
+			if hybrid {
+				roles = ResolveRoles(snap, held[i])
+				if len(roles) == 0 {
+					continue
+				}
+				rolesProp = snap.Authorizer.RolesProperty
+			}
+			req := BuildNodeAuthzenRequest(in.MemberID, rootID, in.Permission, in.Kind, cid, chains[cid])
+			req = WithSubjectContext(req, memberType, rolesProp, roles)
 			liveIDs = append(liveIDs, cid)
-			reqs = append(reqs, BuildNodeAuthzenRequest(in.MemberID, rootID, in.Permission, in.Kind, cid, chain))
+			reqs = append(reqs, req)
 		}
 		if len(reqs) > 0 {
 			decisions, err := EvaluateAuthorizerBatch(ctx, snap, s.pdp, reqs)

@@ -303,6 +303,7 @@ mod tests {
             cache_ttl: Duration::from_secs(cache_secs),
             negative_cache_ttl: Duration::from_secs(cache_secs),
             token: None,
+            roles_property: None,
         }
     }
 

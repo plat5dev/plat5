@@ -219,7 +219,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
                     routes,
                     check,
                     credential,
-                    authorizer.is_some(),
+                    authorizer,
                     ip,
                     request_id,
                     key_id_out,
@@ -288,7 +288,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         routes: &RouteMap,
         check: &Check,
         credential: &AdmitCredential,
-        external_authz: bool,
+        authorizer: Option<&AuthorizerSpec>,
         ip: &str,
         request_id: &str,
         key_id: &mut Option<String>,
@@ -318,7 +318,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
                 return Ok(CheckOutcome::Decided(false));
             }
         };
-        match prepare_authorization(&matched, &caller, external_authz, ip, request_id) {
+        match prepare_authorization(&matched, &caller, authorizer, ip, request_id) {
             Ok(AuthzDecision::Allow) => Ok(CheckOutcome::Decided(true)),
             Ok(AuthzDecision::Deny) | Err(_) => Ok(CheckOutcome::Decided(false)),
             Ok(AuthzDecision::External { requests }) => Ok(CheckOutcome::External(requests)),

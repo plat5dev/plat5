@@ -82,7 +82,7 @@ func (s *Store) CreateServiceAccount(ctx context.Context, snap *feed.Snapshot, n
 	if err != nil {
 		return nil, nil, op.Reject(err, nodes.ErrNotFound)
 	}
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		if strings.TrimSpace(role) != "" {
 			return nil, nil, op.Expected("invalid", errors.FieldError("role", "Roles are managed by the external authorizer."))
 		}
@@ -104,7 +104,7 @@ func (s *Store) CreateServiceAccount(ctx context.Context, snap *feed.Snapshot, n
 		return nil, nil, op.Fail(err)
 	}
 	var b *rbac.Binding
-	if !snap.ExternalAuthz() {
+	if snap.ManagesRoles() {
 		b, err = rbac.InsertMemberBindingTx(ctx, w.tx, memberID, n.ID, role, nil, now)
 		if err != nil {
 			return nil, nil, op.Fail(err)

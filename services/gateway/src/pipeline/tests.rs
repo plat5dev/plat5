@@ -1840,6 +1840,7 @@ fn authorizer_snapshot() -> Snapshot {
         cache_ttl: std::time::Duration::ZERO,
         negative_cache_ttl: std::time::Duration::ZERO,
         token: None,
+        roles_property: None,
     };
     feed["services"]["docs"] = json!({
         "url": "http://docs:3000",
@@ -2285,4 +2286,113 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
     assert!(matches!(err, Rejection::RateLimited { .. }));
     assert_eq!(key_admit.calls.load(Ordering::SeqCst), calls_before + 1);
     assert_eq!(k2.as_deref(), Some(KEY_ID));
+}
+
+#[tokio::test]
+async fn hybrid_authzen_passes_nested_roles_and_short_circuits_empty_roles() {
+    let mut feed = fixture("catalog/gateway-feed.json");
+    feed["authorizer"] = json!({
+        "mode": "authzen",
+        "roles_property": "cerbos.roles"
+    });
+    feed["services"]["plans"] = json!({
+        "url": "http://plans:3000",
+        "timeouts": { "connect": "2s", "read": "30s" },
+        "max_body_bytes": 1048576,
+        "routes": [{
+            "path": "/orgs/{organization}/projects/{project}/plans",
+            "method": "GET",
+            "scope": "project",
+            "upstream": "/projects/{project.id}/plans",
+            "permissions": ["project:read"],
+            "rate_limit": [],
+            "audit": false,
+            "allow_deleted": false
+        }]
+    });
+    let env_spec = crate::authorizer::AuthorizerSpec {
+        url: "http://cerbos:3592".into(),
+        timeout: std::time::Duration::from_secs(2),
+        cache_ttl: std::time::Duration::ZERO,
+        negative_cache_ttl: std::time::Duration::ZERO,
+        token: None,
+        roles_property: None,
+    };
+    let snapshot = crate::control_plane::build_with_authorizer(feed, Some(&env_spec)).unwrap();
+    let get_plans = snapshot
+        .routes
+        .find_route("/orgs/acme/projects/web/plans", "GET")
+        .unwrap();
+
+    // Member with resolved roles gets roles nested at subject.properties.cerbos.roles
+    // alongside root_id and member_type.
+    let mut with_roles = answer_for(&get_plans.route, &[]);
+    with_roles.roles = vec!["admin".into(), "viewer".into()];
+    with_roles.member_type = Some("service_account".into());
+    let pdp = Arc::new(FakePdp::default());
+    pdp.grant("project:read", "project", "01nproject");
+    let p = Pipeline::with_authorizer(
+        AdmitCache::new(
+            Arc::new(FakeAdmit::new(Ok(with_roles))),
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+        ),
+        Arc::new(MemCounter::default()),
+        AUTH_FAILURE,
+        crate::authorizer::AuthorizerCache::new(pdp.clone()),
+    );
+    let mut cred = RequestCredential::default();
+    p.decide_with_authorizer(
+        &get_plans,
+        IP,
+        Ok(Presented::Key("k".into())),
+        &mut cred,
+        snapshot.authorizer.as_ref(),
+        "r-hyb-1",
+    )
+    .await
+    .unwrap();
+    let seen = pdp.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].subject.properties.get("root_id"),
+        Some(&json!("01norganization"))
+    );
+    assert_eq!(
+        seen[0].subject.properties.get("member_type"),
+        Some(&json!("service_account"))
+    );
+    assert_eq!(
+        seen[0].subject.properties.get("cerbos"),
+        Some(&json!({ "roles": ["admin", "viewer"] }))
+    );
+
+    // Member with zero roles on the node is denied immediately without calling the PDP.
+    let no_roles = answer_for(&get_plans.route, &[]);
+    let pdp_empty = Arc::new(FakePdp::default());
+    pdp_empty.grant("project:read", "project", "01nproject");
+    let p_empty = Pipeline::with_authorizer(
+        AdmitCache::new(
+            Arc::new(FakeAdmit::new(Ok(no_roles))),
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+        ),
+        Arc::new(MemCounter::default()),
+        AUTH_FAILURE,
+        crate::authorizer::AuthorizerCache::new(pdp_empty.clone()),
+    );
+    let mut cred2 = RequestCredential::default();
+    let denied = p_empty
+        .decide_with_authorizer(
+            &get_plans,
+            IP,
+            Ok(Presented::Key("k".into())),
+            &mut cred2,
+            snapshot.authorizer.as_ref(),
+            "r-hyb-2",
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(denied.rejection, Rejection::Denied));
+    assert!(pdp_empty.seen.lock().unwrap().is_empty());
 }

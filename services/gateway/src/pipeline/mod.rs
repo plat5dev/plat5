@@ -64,10 +64,14 @@ pub enum CallerIdentity {
     /// Caller on a kind route: guaranteed member of the tree.
     Member {
         member_id: String,
+        /// `"user"` or `"service_account"`, from admit.
+        member_type: Option<String>,
         /// The route's chain, root first.
         nodes: Vec<NodeRef>,
         /// The caller's built-in permissions on the route's node. Log only: never sent on.
         permissions: Vec<String>,
+        /// The caller's resolved role slugs on the route's node (when Plat5 manages roles).
+        roles: Vec<String>,
         /// Optional explicit credential scopes when a key or JWT is scope-narrowed.
         credential_scopes: Option<Vec<String>>,
         /// Optional opaque rate-limit tier from the root node.
@@ -120,6 +124,20 @@ impl Caller {
         match &self.identity {
             CallerIdentity::Member { permissions, .. } => permissions,
             CallerIdentity::User { .. } => &[],
+        }
+    }
+
+    pub fn roles(&self) -> &[String] {
+        match &self.identity {
+            CallerIdentity::Member { roles, .. } => roles,
+            CallerIdentity::User { .. } => &[],
+        }
+    }
+
+    pub fn member_type(&self) -> Option<&str> {
+        match &self.identity {
+            CallerIdentity::Member { member_type, .. } => member_type.as_deref(),
+            CallerIdentity::User { .. } => None,
         }
     }
 
@@ -378,7 +396,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         let Admitted::Caller(caller) = admitted else {
             return Ok(());
         };
-        match prepare_authorization(matched, caller, authorizer.is_some(), ip, request_id)? {
+        match prepare_authorization(matched, caller, authorizer, ip, request_id)? {
             AuthzDecision::Allow => Ok(()),
             AuthzDecision::Deny => Err(Rejection::Denied),
             AuthzDecision::External { requests } => {
@@ -582,8 +600,10 @@ fn caller_from_answer(
     } else {
         CallerIdentity::Member {
             member_id: answer.member_id.clone().unwrap_or_default(),
+            member_type: answer.member_type.clone(),
             nodes: answer.nodes.clone(),
             permissions: answer.permissions.clone(),
+            roles: answer.roles.clone(),
             credential_scopes: answer.credential_scopes.clone(),
             rate_limit_tier: answer.rate_limit_tier.clone(),
         }
@@ -596,13 +616,12 @@ fn caller_from_answer(
     }
 }
 
-/// Evaluates authorization (all-or-nothing: either built-in RBAC or the
-/// deployment-wide external AuthZEN PDP), shared by request execution and
-/// `POST /access/routes`.
+/// Evaluates authorization (built-in RBAC, hybrid authorizer + roles, or full
+/// external AuthZEN PDP), shared by request execution and `POST /access/routes`.
 pub(super) fn prepare_authorization(
     matched: &Matched,
     caller: &Caller,
-    external_authz: bool,
+    authorizer: Option<&AuthorizerSpec>,
     ip: &str,
     request_id: &str,
 ) -> Result<AuthzDecision, Rejection> {
@@ -615,14 +634,17 @@ pub(super) fn prepare_authorization(
     if actions.is_empty() {
         return Ok(AuthzDecision::Deny);
     }
-    if !external_authz {
+    let Some(spec) = authorizer else {
         return Ok(if permitted(&Required::AnyOf(actions), caller.permissions()) {
             AuthzDecision::Allow
         } else {
             AuthzDecision::Deny
         });
+    };
+    if spec.roles_property.is_some() && caller.roles().is_empty() {
+        return Ok(AuthzDecision::Deny);
     }
-    let requests = build_authzen_requests(matched, caller, &actions, ip, request_id)?;
+    let requests = build_authzen_requests(matched, caller, spec, &actions, ip, request_id)?;
     Ok(AuthzDecision::External { requests })
 }
 
@@ -784,9 +806,38 @@ fn effective_actions(route: &Route, credential_scopes: Option<&[String]>) -> Vec
         .collect()
 }
 
+fn insert_nested_property(props: &mut BTreeMap<String, Value>, dotted_path: &str, val: Value) {
+    let segments: Vec<&str> = dotted_path.split('.').filter(|s| !s.is_empty()).collect();
+    let Some((&last, parents)) = segments.split_last() else {
+        return;
+    };
+    if parents.is_empty() {
+        props.insert(last.to_string(), val);
+        return;
+    }
+    let entry = props
+        .entry(parents[0].to_string())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if !entry.is_object() {
+        *entry = Value::Object(serde_json::Map::new());
+    }
+    let mut cur = entry.as_object_mut().expect("object");
+    for &seg in &parents[1..] {
+        let next = cur
+            .entry(seg.to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if !next.is_object() {
+            *next = Value::Object(serde_json::Map::new());
+        }
+        cur = next.as_object_mut().expect("object");
+    }
+    cur.insert(last.to_string(), val);
+}
+
 fn build_authzen_requests(
     matched: &Matched,
     caller: &Caller,
+    spec: &AuthorizerSpec,
     actions: &[String],
     ip: &str,
     request_id: &str,
@@ -815,6 +866,12 @@ fn build_authzen_requests(
     let mut subj_props = BTreeMap::new();
     if let Some(root_id) = caller.root_id() {
         subj_props.insert("root_id".into(), json!(root_id));
+    }
+    if let Some(member_type) = caller.member_type() {
+        subj_props.insert("member_type".into(), json!(member_type));
+    }
+    if let Some(roles_prop) = spec.roles_property.as_deref() {
+        insert_nested_property(&mut subj_props, roles_prop, json!(caller.roles()));
     }
     let subject = AuthzenSubject {
         r#type: "member".to_string(),

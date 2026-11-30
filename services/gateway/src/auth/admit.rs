@@ -84,9 +84,13 @@ pub struct AdmitAnswer {
     pub nodes: Vec<NodeRef>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub member_id: Option<String>,
+    #[serde(default)]
+    pub member_type: Option<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub user_id: Option<String>,
     pub permissions: Vec<String>,
+    #[serde(default)]
+    pub roles: Vec<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub credential_scopes: Option<Vec<String>>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -542,8 +546,10 @@ pub mod tests {
                 })
                 .collect(),
             member_id: Some(MEMBER.into()),
+            member_type: Some("user".into()),
             user_id: None,
             permissions: permissions.iter().map(|p| p.to_string()).collect(),
+            roles: vec![],
             credential_scopes: None,
             rate_limit_tier: None,
             expires_at: None,
@@ -561,8 +567,10 @@ pub mod tests {
             root_allowed_cidrs: vec![],
             nodes: vec![],
             member_id: None,
+            member_type: None,
             user_id: Some(USER.into()),
             permissions: vec![],
+            roles: vec![],
             credential_scopes: None,
             rate_limit_tier: None,
             expires_at: None,
@@ -580,8 +588,10 @@ pub mod tests {
             root_allowed_cidrs: vec![],
             nodes: vec![],
             member_id: None,
+            member_type: None,
             user_id: None,
             permissions: vec![],
+            roles: vec![],
             credential_scopes: None,
             rate_limit_tier: None,
             expires_at: None,
@@ -599,8 +609,10 @@ pub mod tests {
             root_allowed_cidrs: vec![],
             nodes: vec![],
             member_id: None,
+            member_type: None,
             user_id: None,
             permissions: vec![],
+            roles: vec![],
             credential_scopes: None,
             rate_limit_tier: None,
             expires_at: None,
@@ -617,8 +629,10 @@ pub mod tests {
             root_allowed_cidrs: vec![],
             nodes: vec![],
             member_id: None,
+            member_type: None,
             user_id: None,
             permissions: vec![],
+            roles: vec![],
             credential_scopes: None,
             rate_limit_tier: None,
             expires_at: None,

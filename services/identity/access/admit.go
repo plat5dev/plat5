@@ -59,8 +59,10 @@ type Admitted struct {
 	RootAllowedCIDRs []string
 	Nodes            []ChainNode
 	MemberID         string
+	MemberType       string
 	UserID           string
 	Permissions      []string
+	Roles            []string
 	CredentialScopes *[]string
 	RateLimitTier    *string
 	ExpiresAt        *time.Time
@@ -213,13 +215,18 @@ func (s *Store) Admit(ctx context.Context, snap *feed.Snapshot, in AdmitInput) (
 	}
 
 	var perms []string
+	var resolvedRoles []string
+	if snap.ManagesRoles() {
+		resolvedRoles = ResolveRoles(snap, roles)
+	}
 	if !snap.ExternalAuthz() {
 		perms = ResolveWithCustom(snap, roles, customPerms).List()
 	}
 
-	out.Nodes, out.MemberID, out.RateLimitTier = chain, memberID, rootTier
+	out.Nodes, out.MemberID, out.MemberType, out.RateLimitTier = chain, memberID, p.kind, rootTier
 	out.ExpiresAt = earliestTime(p.expiresAt, minBindingExp)
 	out.Permissions = perms
+	out.Roles = resolvedRoles
 	op.OK("admitted")
 	return out, nil
 }
@@ -373,7 +380,7 @@ func (s *Store) resolveAdmitChain(
 	}
 	bindKinds, bindRoles := snap.BindablePairs()
 	customRolesOn := snap != nil && snap.CustomRoles
-	externalAuthz := snap.ExternalAuthz()
+	skipRoles := !snap.ManagesRoles()
 	now := s.now().UTC()
 
 	var nodeIDs []string
@@ -481,7 +488,7 @@ func (s *Store) resolveAdmitChain(
 			(SELECT allowed_cidrs FROM policy),
 			(SELECT required_idp_claims FROM policy),
 			`+lifecycle.InvalidationHeadSQL+`
-	`, pos, kinds, refVals, isIDs, n, allowDeleted, principalID, bindKinds, bindRoles, now, customRolesOn, externalAuthz).Scan(
+	`, pos, kinds, refVals, isIDs, n, allowDeleted, principalID, bindKinds, bindRoles, now, customRolesOn, skipRoles).Scan(
 		&nodeIDs, &memberID, &roles, &customPerms, &rootTier, &minExpiresAt,
 		&allowPersonalKeys, &rootAllowedCIDRs, &requiredClaimsRaw, &invSeq,
 	)

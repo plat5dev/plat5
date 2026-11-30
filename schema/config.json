@@ -11,9 +11,30 @@
       "if": { "required": ["authorizer"] },
       "then": {
         "properties": {
-          "roles": false,
-          "creator_role": false,
           "custom_roles": false
+        },
+        "if": { "required": ["roles"] },
+        "then": {
+          "required": ["creator_role"],
+          "properties": {
+            "roles": {
+              "additionalProperties": {
+                "properties": {
+                  "permissions": false
+                }
+              }
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "creator_role": false,
+            "authorizer": {
+              "properties": {
+                "roles_property": false
+              }
+            }
+          }
         }
       },
       "else": {

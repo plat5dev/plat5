@@ -2,12 +2,12 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://plat5.com/schema/authorizer.json",
   "title": "Authorizer",
-  "description": "Optional external OpenID AuthZEN 1.0 policy decision point (PDP) replacing Plat5's built-in RBAC for the whole deployment.",
+  "description": "Optional external OpenID AuthZEN 1.0 policy decision point (PDP) for the whole deployment, either standalone (external ReBAC) or combined with Plat5-stored `roles` (hybrid mode).",
   "type": "object",
   "properties": {
     "authorizer": {
       "title": "authorizer",
-      "description": "External OpenID AuthZEN 1.0 PDP configuration. Mutually exclusive with `roles`, `creator_role`, and `custom_roles`.",
+      "description": "External OpenID AuthZEN 1.0 PDP configuration. Combine with `roles` + `creator_role` (without `permissions` or `custom_roles`) for hybrid mode where Plat5 stores bindings and passes resolved roles to the PDP, or omit `roles` for full external authorization.",
       "$ref": "#/$defs/authorizer"
     }
   },
@@ -23,6 +23,14 @@
           "description": "External authorization protocol. Currently only `authzen` (OpenID AuthZEN 1.0). Runtime PDP wiring (`AUTHORIZER_URL`, `AUTHORIZER_TOKEN`, `AUTHORIZER_TIMEOUT`, `AUTHORIZER_CACHE_TTL`, `AUTHORIZER_NEGATIVE_CACHE_TTL`) belongs to gateway and identity process environment.",
           "type": "string",
           "enum": ["authzen"]
+        },
+        "roles_property": {
+          "title": "roles_property",
+          "description": "Optional dot-separated path inside AuthZEN `subject.properties` where Plat5 places the member's resolved role slugs in hybrid mode (`authorizer` + `roles`). Defaults to `roles`. Example: `cerbos.roles` produces `{\"cerbos\": {\"roles\": [...]}}`. Valid only when `roles` is configured; the top-level segment cannot be `root_id` or `member_type`.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z_][A-Za-z0-9_-]*(\\.[A-Za-z_][A-Za-z0-9_-]*)*$"
         }
       }
     },

@@ -63,7 +63,7 @@ func (s *Store) CreateGroup(ctx context.Context, snap *feed.Snapshot, rootID, na
 	defer cancel()
 	defer op.End()
 
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return nil, op.Expected("disabled", ErrDisabled)
 	}
 	name, err := normalizeName(name)
@@ -102,7 +102,7 @@ func (s *Store) ListGroups(ctx context.Context, snap *feed.Snapshot, rootID stri
 	defer cancel()
 	defer op.End()
 
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return nil, false, op.Expected("disabled", ErrDisabled)
 	}
 	if err := s.checkRoot(ctx, rootID); err != nil {
@@ -128,7 +128,7 @@ func (s *Store) GetGroup(ctx context.Context, snap *feed.Snapshot, rootID, group
 	defer cancel()
 	defer op.End()
 
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return nil, op.Expected("disabled", ErrDisabled)
 	}
 	if err := s.checkRoot(ctx, rootID); err != nil {
@@ -148,7 +148,7 @@ func (s *Store) RenameGroup(ctx context.Context, snap *feed.Snapshot, rootID, gr
 	defer cancel()
 	defer op.End()
 
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return "", nil, op.Expected("disabled", ErrDisabled)
 	}
 	name, err := normalizeName(name)
@@ -193,7 +193,7 @@ func (s *Store) DeleteGroup(ctx context.Context, snap *feed.Snapshot, rootID, gr
 	defer cancel()
 	defer op.End()
 
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return nil, op.Expected("disabled", ErrDisabled)
 	}
 	w, err := s.begin(ctx)
@@ -230,7 +230,7 @@ func (s *Store) ListGroupMembers(ctx context.Context, snap *feed.Snapshot, rootI
 	defer cancel()
 	defer op.End()
 
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return nil, false, op.Expected("disabled", ErrDisabled)
 	}
 	if err := s.checkRoot(ctx, rootID); err != nil {
@@ -263,7 +263,7 @@ func (s *Store) AddGroupMember(ctx context.Context, snap *feed.Snapshot, rootID,
 	defer cancel()
 	defer op.End()
 
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return nil, op.Expected("disabled", ErrDisabled)
 	}
 	w, err := s.begin(ctx)
@@ -313,7 +313,7 @@ func (s *Store) RemoveGroupMember(ctx context.Context, snap *feed.Snapshot, root
 	defer cancel()
 	defer op.End()
 
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		return false, op.Expected("disabled", ErrDisabled)
 	}
 	w, err := s.begin(ctx)

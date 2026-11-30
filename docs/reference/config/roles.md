@@ -29,7 +29,7 @@ An example role set for organization > project > environment, where an environme
 | Field | Rule |
 |-------|------|
 | `roles` | Map of slug → role. At least one role |
-| `creator_role` | Required in built-in RBAC mode (forbidden with `authorizer`). What the creator of a node gets on it, where its kind binds its creator (`bind_creator`). Bindable at every kind |
+| `creator_role` | Required whenever `roles` is configured (built-in RBAC and hybrid authorizer modes; forbidden in full external authorizer mode). What the creator of a node gets on it, where its kind binds its creator (`bind_creator`). Bindable at every kind |
 | `custom_roles` | Optional. Enables root-scoped custom roles managed through identity's API alongside predefined roles (`true`, or `{ permissions: { … } }` with catalog metadata and guardrails). Default `false` |
 | `permissions` | Optional map of permission → metadata (`description`, `bindable_at`, `assignable`) augmenting the permission catalog derived from routes, kinds, and predefined roles |
 <!-- end generated -->
@@ -42,8 +42,8 @@ An example role set for organization > project > environment, where an environme
 | slug | `[a-z][a-z0-9:._-]*`, max 64. Starts with a letter so predefined slugs never collide with custom role ULIDs. Opaque to Plat5 |
 | `display_name` | Optional human-readable name returned by identity's roles API. Defaults to the role slug when omitted |
 | `description` | Optional human-readable description returned by identity's roles API |
-| `permissions` | `[a-z0-9:._-]+`, max 64 chars, unique, max 64 permissions. `["*"]` grants every permission; `*` is valid only alone |
-| `includes` | Other roles whose permissions this one grants too, transitively. Only permissions are included: `bindable_at` stays the role's own |
+| `permissions` | `[a-z0-9:._-]+`, max 64 chars, unique, max 64 permissions. `["*"]` grants every permission; `*` is valid only alone. Forbidden in hybrid mode (`authorizer` + `roles`), where the external PDP evaluates role permissions |
+| `includes` | Other roles included by this role, transitively. In built-in RBAC mode this unions their permissions; in hybrid mode (`authorizer` + `roles`) the included role slugs are added to the resolved roles sent to the PDP. `bindable_at` stays the role's own |
 | `bindable_at` | Required. The kinds this role can be bound at |
 <!-- end generated -->
 

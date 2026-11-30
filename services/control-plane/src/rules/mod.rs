@@ -218,49 +218,75 @@ fn check_policies(config: &Config, errs: &mut Vec<FieldError>) {
     }
 }
 
-/// Rule 2: all-or-nothing authz mode — either built-in RBAC (`roles` +
-/// `creator_role`) or external `authorizer`, mutually exclusive.
+/// Rule 2: authz modes —
+/// 1. Built-in RBAC (`roles` + `creator_role`, no `authorizer`),
+/// 2. Hybrid (`authorizer` + `roles` + `creator_role`, no `roles.*.permissions`, no `custom_roles`),
+/// 3. Full external (`authorizer` only, no `roles` / `creator_role` / `custom_roles` / `bind_creator` / `roles_property`).
 fn check_authz_mode(config: &Config, errs: &mut Vec<FieldError>) {
-    if config.authorizer.is_some() {
-        if !config.roles.is_empty() {
-            errs.push(FieldError::new(
-                "roles",
-                "cannot be set when authorizer is configured",
-            ));
-        }
-        if config.creator_role.is_some() {
-            errs.push(FieldError::new(
-                "creator_role",
-                "cannot be set when authorizer is configured",
-            ));
-        }
+    if let Some(authz) = &config.authorizer {
         if config.custom_roles.enabled {
             errs.push(FieldError::new(
                 "custom_roles",
                 "cannot be set when authorizer is configured",
             ));
         }
-        for (name, kind) in &config.kinds {
-            if kind.bind_creator.is_some() {
+        if config.roles.is_empty() {
+            if config.creator_role.is_some() {
                 errs.push(FieldError::new(
-                    format!("kinds.{name}.bind_creator"),
-                    "cannot be set when authorizer is configured",
+                    "creator_role",
+                    "cannot be set when authorizer is configured without roles",
+                ));
+            }
+            if authz.roles_property.is_some() {
+                errs.push(FieldError::new(
+                    "authorizer.roles_property",
+                    "requires top-level roles (hybrid mode)",
+                ));
+            }
+            for (name, kind) in &config.kinds {
+                if kind.bind_creator.is_some() {
+                    errs.push(FieldError::new(
+                        format!("kinds.{name}.bind_creator"),
+                        "cannot be set when authorizer is configured without roles",
+                    ));
+                }
+            }
+            return;
+        }
+
+        // Hybrid mode: authorizer + roles.
+        if let Some(prop) = authz.roles_property.as_deref() {
+            let first = prop.split('.').next().unwrap_or("");
+            if matches!(first, "root_id" | "member_type") {
+                errs.push(FieldError::new(
+                    "authorizer.roles_property",
+                    format!("cannot start with reserved subject property {first:?}"),
                 ));
             }
         }
-        return;
-    }
-
-    if config.roles.is_empty() {
+        for (slug, role) in &config.roles {
+            if !role.permissions.is_empty() {
+                errs.push(FieldError::new(
+                    format!("roles.{slug}.permissions"),
+                    "cannot be set when authorizer is configured (external authorizer evaluates role permissions)",
+                ));
+            }
+        }
+    } else if config.roles.is_empty() {
         errs.push(FieldError::new(
             "roles",
             "required unless authorizer is configured",
         ));
     }
+
     match config.creator_role.as_deref() {
         None => errs.push(FieldError::new(
             "creator_role",
-            "required unless authorizer is configured",
+            if config.authorizer.is_some() {
+                "required when roles is configured"
+            } else {
+                "required unless authorizer is configured"
+            },
         )),
         Some(creator_role) => {
             if !config.roles.is_empty() {
@@ -315,7 +341,9 @@ fn check_authz_mode(config: &Config, errs: &mut Vec<FieldError>) {
             format!("includes form a cycle: {}", cycle.join(" → ")),
         ));
     }
-    check_custom_roles(config, errs);
+    if config.authorizer.is_none() {
+        check_custom_roles(config, errs);
+    }
 }
 
 fn check_custom_roles(config: &Config, errs: &mut Vec<FieldError>) {

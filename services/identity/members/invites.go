@@ -116,7 +116,7 @@ func (s *Store) CreateInvite(ctx context.Context, snap *feed.Snapshot, rootID st
 	roleStr := strings.TrimSpace(in.Role)
 	var role *string
 	var grants []Grant
-	if snap.ExternalAuthz() {
+	if !snap.ManagesRoles() {
 		if roleStr != "" {
 			return nil, op.Expected("invalid", errors.FieldError("role", "Roles are managed by the external authorizer."))
 		}
@@ -394,7 +394,7 @@ func (s *Store) Redeem(ctx context.Context, snap *feed.Snapshot, userID, token s
 	}
 
 	var granted bool
-	if !snap.ExternalAuthz() {
+	if snap.ManagesRoles() {
 		now := s.now().UTC()
 		if inv.Role != nil && *inv.Role != "" {
 			if out.Binding, err = rbac.BindIfNotHeldTx(ctx, w.tx, out.MemberID, root.ID, *inv.Role, now); err != nil {

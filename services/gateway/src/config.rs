@@ -586,6 +586,7 @@ fn parse_authorizer_env(
         cache_ttl,
         negative_cache_ttl,
         token,
+        roles_property: None,
     }))
 }
 

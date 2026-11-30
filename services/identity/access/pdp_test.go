@@ -193,3 +193,51 @@ func TestHTTPPDPWireAndFailClosed(t *testing.T) {
 		t.Fatalf("expected ErrPDPUnavailable on missing batch decision, got %v", err)
 	}
 }
+
+func TestWithSubjectContextAndNestedRolesProperty(t *testing.T) {
+	req := BuildNodeAuthzenRequest("01m1", "01org", "project:read", "project", "01p1", []ChainNode{
+		{Kind: "organization", ID: "01org"},
+		{Kind: "project", ID: "01p1"},
+	})
+	req = WithSubjectContext(req, "user", "cerbos.roles", []string{"admin", "viewer"})
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	props := got["subject"].(map[string]any)["properties"].(map[string]any)
+	if props["root_id"] != "01org" || props["member_type"] != "user" {
+		t.Fatalf("unexpected subject properties: %#v", props)
+	}
+	cerbos, ok := props["cerbos"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected nested cerbos map, got %#v", props)
+	}
+	roles, ok := cerbos["roles"].([]any)
+	if !ok || len(roles) != 2 || roles[0] != "admin" || roles[1] != "viewer" {
+		t.Fatalf("unexpected cerbos.roles: %#v", cerbos["roles"])
+	}
+
+	// ResolveRoles expands transitive includes and sorts/deduplicates.
+	snap, err := feed.ParseWithAuthorizer([]byte(`{
+		"revision": 1, "deletion_grace": "30d",
+		"kinds": { "organization": { "list_permission": "organization:read" } },
+		"authorizer": { "mode": "authzen", "roles_property": "cerbos.roles" },
+		"roles": {
+			"admin": { "includes": ["editor"], "bindable_at": ["organization"] },
+			"editor": { "includes": ["viewer"], "bindable_at": ["organization"] },
+			"viewer": { "bindable_at": ["organization"] }
+		},
+		"creator_role": "admin"
+	}`), &feed.Authorizer{URL: "http://cerbos:3592"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotRoles := ResolveRoles(snap, []string{"admin", "viewer", "unknown"})
+	if len(gotRoles) != 3 || gotRoles[0] != "admin" || gotRoles[1] != "editor" || gotRoles[2] != "viewer" {
+		t.Fatalf("unexpected ResolveRoles: %v", gotRoles)
+	}
+}

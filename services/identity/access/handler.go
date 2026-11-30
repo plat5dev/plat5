@@ -80,8 +80,10 @@ type AdmitResponse struct {
 	RootAllowedCIDRs []string    `json:"root_allowed_cidrs"`
 	Nodes            []AdmitNode `json:"nodes"`
 	MemberID         *string     `json:"member_id"`
+	MemberType       *string     `json:"member_type"`
 	UserID           *string     `json:"user_id"`
 	Permissions      []string    `json:"permissions"`
+	Roles            []string    `json:"roles"`
 	CredentialScopes *[]string   `json:"credential_scopes"`
 	RateLimitTier    *string     `json:"rate_limit_tier"`
 	ExpiresAt        *string     `json:"expires_at"`
@@ -129,8 +131,10 @@ func admitResponse(a *Admitted) AdmitResponse {
 		RootAllowedCIDRs: a.RootAllowedCIDRs,
 		Nodes:            make([]AdmitNode, 0, len(a.Nodes)),
 		MemberID:         nullable(a.MemberID),
+		MemberType:       nullable(a.MemberType),
 		UserID:           nullable(a.UserID),
 		Permissions:      a.Permissions,
+		Roles:            a.Roles,
 		CredentialScopes: a.CredentialScopes,
 		RateLimitTier:    a.RateLimitTier,
 		ExpiresAt:        httpx.FormatTimePtr(a.ExpiresAt),
@@ -145,6 +149,9 @@ func admitResponse(a *Admitted) AdmitResponse {
 	}
 	if out.Permissions == nil {
 		out.Permissions = []string{}
+	}
+	if out.Roles == nil {
+		out.Roles = []string{}
 	}
 	for _, n := range a.Nodes {
 		out.Nodes = append(out.Nodes, AdmitNode{Kind: n.Kind, ID: n.ID})

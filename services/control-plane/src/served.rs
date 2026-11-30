@@ -9,9 +9,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-use crate::config::Config;
+use crate::config::{Authorizer, Config, DEFAULT_ROLES_PROPERTY};
 use crate::expand::ExpandedService;
 use crate::rules::Checked;
+
+/// Served `authorizer` block for both gateway and identity feeds:
+/// fills in `roles_property` (default `"roles"`) in hybrid mode and omits it in
+/// full external mode.
+fn served_authorizer(c: &Config, authz: &Authorizer) -> Value {
+    if c.is_hybrid_authz() {
+        let prop = authz
+            .roles_property
+            .as_deref()
+            .unwrap_or(DEFAULT_ROLES_PROPERTY);
+        json!({ "mode": authz.mode, "roles_property": prop })
+    } else {
+        json!({ "mode": authz.mode })
+    }
+}
 
 /// A revision's two feed bodies, without their revision.
 #[derive(Clone, Debug, PartialEq)]
@@ -69,7 +84,7 @@ pub fn gateway_body_with(c: &Config, services: &BTreeMap<String, ExpandedService
         out.insert("policy_claims".into(), json!(claims));
     }
     if let Some(authz) = &c.authorizer {
-        out.insert("authorizer".into(), json!(authz));
+        out.insert("authorizer".into(), served_authorizer(c, authz));
     }
     Value::Object(out)
 }
@@ -175,24 +190,27 @@ pub fn identity_body_with(c: &Config, route_permissions: &BTreeSet<String>) -> V
         out.insert("rate_limit_tiers".into(), json!(tiers));
     }
     if let Some(authz) = &c.authorizer {
-        out.insert("authorizer".into(), json!(authz));
-    } else {
+        out.insert("authorizer".into(), served_authorizer(c, authz));
+    }
+    if c.manages_roles() {
         out.insert("roles".into(), json!(c.roles));
         if let Some(creator_role) = &c.creator_role {
             out.insert("creator_role".into(), json!(creator_role));
         }
-        if c.custom_roles.enabled {
+        if c.authorizer.is_none() {
+            if c.custom_roles.enabled {
+                out.insert(
+                    "custom_roles".into(),
+                    json!(ServedCustomRoles {
+                        permissions: declared_custom_permissions(c),
+                    }),
+                );
+            }
             out.insert(
-                "custom_roles".into(),
-                json!(ServedCustomRoles {
-                    permissions: declared_custom_permissions(c),
-                }),
+                "permission_catalog".into(),
+                json!(permission_catalog(c, route_permissions)),
             );
         }
-        out.insert(
-            "permission_catalog".into(),
-            json!(permission_catalog(c, route_permissions)),
-        );
     }
     Value::Object(out)
 }
@@ -312,6 +330,38 @@ mod tests {
         assert_eq!(
             get_plans["resource"],
             json!({ "type": "plan", "id": "{project.id}" })
+        );
+
+        // Hybrid mode: authorizer + roles (no permissions, no custom_roles).
+        let mut hybrid = base();
+        hybrid["authorizer"] = json!({
+            "mode": "authzen",
+            "roles_property": "cerbos.roles"
+        });
+        for role in hybrid["roles"].as_object_mut().unwrap().values_mut() {
+            role.as_object_mut().unwrap().remove("permissions");
+        }
+        let gw = gateway_feed(7, &hybrid);
+        assert_eq!(
+            gw["authorizer"],
+            json!({ "mode": "authzen", "roles_property": "cerbos.roles" })
+        );
+        let id = identity_feed(7, &hybrid);
+        assert_eq!(
+            id["authorizer"],
+            json!({ "mode": "authzen", "roles_property": "cerbos.roles" })
+        );
+        assert!(id.get("roles").is_some());
+        assert!(id.get("creator_role").is_some());
+        assert!(id.get("custom_roles").is_none());
+        assert!(id.get("permission_catalog").is_none());
+
+        // Hybrid mode defaults roles_property to "roles" when omitted.
+        hybrid["authorizer"] = json!({ "mode": "authzen" });
+        let gw_default = gateway_feed(8, &hybrid);
+        assert_eq!(
+            gw_default["authorizer"],
+            json!({ "mode": "authzen", "roles_property": "roles" })
         );
     }
 }

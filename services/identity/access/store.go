@@ -103,7 +103,7 @@ func HeldOnTargets(
 ) ([][]string, [][]string, error) {
 	outRoles := make([][]string, len(targets))
 	outCustom := make([][]string, len(targets))
-	if len(targets) == 0 || snap == nil || snap.ExternalAuthz() {
+	if len(targets) == 0 || snap == nil || !snap.ManagesRoles() {
 		return outRoles, outCustom, nil
 	}
 	idx := make([]int32, len(targets))
@@ -153,6 +153,38 @@ func HeldOnTargets(
 type Permissions struct {
 	All bool
 	Set map[string]bool
+}
+
+// ResolveRoles expands predefined role slugs held at a node through their
+// transitive `includes`, returning a sorted, deduplicated slice of role slugs.
+// Unknown slugs (e.g. removed from config or custom role ULIDs) are skipped.
+func ResolveRoles(snap *feed.Snapshot, roles []string) []string {
+	if snap == nil || len(roles) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(roles))
+	for _, slug := range roles {
+		role, ok := snap.Role(slug)
+		if !ok {
+			continue
+		}
+		if len(role.ExpandedRoles) > 0 {
+			for _, inc := range role.ExpandedRoles {
+				seen[inc] = true
+			}
+		} else {
+			seen[role.Slug] = true
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for slug := range seen {
+		out = append(out, slug)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Resolve unions the permissions of roles, which must already count

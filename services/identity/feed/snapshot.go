@@ -21,11 +21,13 @@ const (
 )
 
 // Authorizer is the deployment-wide external OpenID AuthZEN 1.0 PDP wiring
-// loaded from process environment (`AUTHORIZER_*`).
+// loaded from process environment (`AUTHORIZER_*`) plus snapshot policy
+// settings (`roles_property` in hybrid mode).
 type Authorizer struct {
-	URL     string
-	Timeout time.Duration
-	Token   string
+	URL           string
+	Timeout       time.Duration
+	Token         string
+	RolesProperty string
 }
 
 // Snapshot is one revision of the config. Read it once per request or sweep,
@@ -61,10 +63,22 @@ func (s *Snapshot) ensureRoleIndices() {
 	s.roleIdxOnce.Do(s.rebuildRoleIndices)
 }
 
-// ExternalAuthz reports whether the deployment delegates all authorization
-// decisions to an external AuthZEN 1.0 PDP instead of Plat5's built-in RBAC.
+// ExternalAuthz reports whether the deployment delegates authorization
+// decisions to an external AuthZEN 1.0 PDP (hybrid or full external mode).
 func (s *Snapshot) ExternalAuthz() bool {
 	return s != nil && s.Authorizer != nil
+}
+
+// ManagesRoles reports whether Plat5 stores and manages roles, bindings,
+// groups, and creator_role (built-in RBAC mode or hybrid authorizer + roles mode).
+func (s *Snapshot) ManagesRoles() bool {
+	return s != nil && len(s.Roles) > 0
+}
+
+// HybridAuthz reports whether Plat5 manages roles while an external AuthZEN
+// PDP evaluates decisions (`authorizer` + `roles`).
+func (s *Snapshot) HybridAuthz() bool {
+	return s.ExternalAuthz() && s.ManagesRoles()
 }
 
 // BindablePairs returns precomputed parallel (kind, role) arrays for every
@@ -165,9 +179,11 @@ type Role struct {
 	DisplayName string
 	Description string
 	// Permissions is what the role grants, its includes resolved, sorted, with
-	// * as written.
+	// * as written (empty in hybrid authorizer mode).
 	Permissions []string
-	BindableAt  []string
+	// ExpandedRoles is the transitive closure of {Slug} ∪ includes, sorted.
+	ExpandedRoles []string
+	BindableAt    []string
 }
 
 // BindableAtKind is whether r can be bound at a node of kind.
@@ -225,7 +241,8 @@ var (
 )
 
 type wireAuthorizer struct {
-	Mode string `json:"mode"`
+	Mode          string `json:"mode"`
+	RolesProperty string `json:"roles_property"`
 }
 
 type wireKind struct {
@@ -322,6 +339,7 @@ func ParseWithAuthorizer(body []byte, envAuthz *Authorizer) (*Snapshot, error) {
 			return nil, fmt.Errorf("snapshot enables external authorizer (mode: authzen) but AUTHORIZER_URL is not set")
 		}
 		a := *envAuthz
+		a.RolesProperty = strings.TrimSpace(w.Authorizer.RolesProperty)
 		s.Authorizer = &a
 	}
 	for perm, wm := range catalogWire {
@@ -361,8 +379,34 @@ func ParseWithAuthorizer(body []byte, envAuthz *Authorizer) (*Snapshot, error) {
 			return nil, fmt.Errorf("kinds.%s.parent: no kind %q", name, k.Parent)
 		}
 	}
-	if s.Authorizer != nil && (len(w.Roles) > 0 || w.CreatorRole != "" || w.CustomRoles != nil || len(w.PermissionCatalog) > 0) {
-		return nil, fmt.Errorf("authorizer: cannot be combined with roles, creator_role, custom_roles, or permission_catalog")
+	if s.Authorizer != nil {
+		if w.CustomRoles != nil || len(w.PermissionCatalog) > 0 {
+			return nil, fmt.Errorf("authorizer: cannot be combined with custom_roles or permission_catalog")
+		}
+		if len(w.Roles) == 0 {
+			if w.CreatorRole != "" {
+				return nil, fmt.Errorf("authorizer: creator_role cannot be set without roles")
+			}
+			if s.Authorizer.RolesProperty != "" {
+				return nil, fmt.Errorf("authorizer.roles_property: requires roles (hybrid mode)")
+			}
+		} else {
+			if w.CreatorRole == "" {
+				return nil, fmt.Errorf("creator_role: required when roles is configured")
+			}
+			for slug, wr := range w.Roles {
+				if len(wr.Permissions) > 0 {
+					return nil, fmt.Errorf("roles.%s.permissions: cannot be set when authorizer is configured", slug)
+				}
+			}
+			if s.Authorizer.RolesProperty == "" {
+				s.Authorizer.RolesProperty = "roles"
+			}
+			first := strings.SplitN(s.Authorizer.RolesProperty, ".", 2)[0]
+			if first == "root_id" || first == "member_type" {
+				return nil, fmt.Errorf("authorizer.roles_property: cannot start with reserved property %q", first)
+			}
+		}
 	}
 	roles, err := resolveRoles(w.Roles)
 	if err != nil {
@@ -374,7 +418,7 @@ func ParseWithAuthorizer(body []byte, envAuthz *Authorizer) (*Snapshot, error) {
 }
 
 // resolveRoles reads the roles document with each role's includes resolved,
-// transitively, into its permissions (docs/reference/config/roles.md).
+// transitively, into both its permissions and ExpandedRoles (docs/reference/config/roles.md).
 func resolveRoles(wire map[string]wireRole) (map[string]Role, error) {
 	out := make(map[string]Role, len(wire))
 	for slug, wr := range wire {
@@ -408,12 +452,18 @@ func resolveRoles(wire map[string]wireRole) (map[string]Role, error) {
 			perms = append(perms, p)
 		}
 		sort.Strings(perms)
+		expanded := make([]string, 0, len(seen))
+		for s := range seen {
+			expanded = append(expanded, s)
+		}
+		sort.Strings(expanded)
 		out[slug] = Role{
-			Slug:        slug,
-			DisplayName: strings.TrimSpace(wr.DisplayName),
-			Description: strings.TrimSpace(wr.Description),
-			Permissions: perms,
-			BindableAt:  wr.BindableAt,
+			Slug:          slug,
+			DisplayName:   strings.TrimSpace(wr.DisplayName),
+			Description:   strings.TrimSpace(wr.Description),
+			Permissions:   perms,
+			ExpandedRoles: expanded,
+			BindableAt:    wr.BindableAt,
 		}
 	}
 	return out, nil

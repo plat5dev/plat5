@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -243,6 +244,43 @@ func BuildNodeAuthzenRequest(memberID, rootID, action, kind, nodeID string, chai
 			Properties: resProps,
 		},
 	}
+}
+
+// SetNestedProperty sets a dotted path (e.g. "cerbos.roles") inside props,
+// creating nested map[string]any objects for intermediate segments.
+func SetNestedProperty(props map[string]any, dottedPath string, val any) {
+	if props == nil || dottedPath == "" {
+		return
+	}
+	parts := strings.Split(dottedPath, ".")
+	cur := props
+	for _, seg := range parts[:len(parts)-1] {
+		next, ok := cur[seg].(map[string]any)
+		if !ok {
+			next = map[string]any{}
+			cur[seg] = next
+		}
+		cur = next
+	}
+	cur[parts[len(parts)-1]] = val
+}
+
+// WithSubjectContext attaches optional member_type and hybrid-mode resolved
+// roles (at rolesProperty) to an AuthZEN request's subject.properties.
+func WithSubjectContext(req AuthzenRequest, memberType, rolesProperty string, roles []string) AuthzenRequest {
+	if req.Subject.Properties == nil {
+		req.Subject.Properties = map[string]any{}
+	}
+	if memberType != "" {
+		req.Subject.Properties["member_type"] = memberType
+	}
+	if rolesProperty != "" {
+		if roles == nil {
+			roles = []string{}
+		}
+		SetNestedProperty(req.Subject.Properties, rolesProperty, roles)
+	}
+	return req
 }
 
 // EvaluateAuthorizerBatch evaluates reqs via snap's deployment-wide authorizer,
