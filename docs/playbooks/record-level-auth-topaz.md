@@ -6,7 +6,7 @@ Authorization in Plat5 is all-or-nothing: a deployment uses either built-in RBAC
 
 ## 1. Topaz manifest (`topaz/manifest.yaml`)
 
-Define types matching Plat5's AuthZEN payloads (`member` subjects, node kinds, and your record types). Topaz permission identifiers cannot contain `:`, so use underscore-separated permission names (`organization_read`, `project_read`, `docs_read`, …) across your Topaz manifest, `plat5.yml` `list_permission` values, and service route files (the `topaz` authorizer plugin in [`plat5dev/registry`](https://github.com/plat5dev/registry) sets `routes.permission_separator: "_"` for `plat5 routes generate`, and pairs with `go-topaz-documents-api` in [`plat5dev/templates`](https://github.com/plat5dev/templates)):
+Define types matching Plat5's AuthZEN payloads (`member` subjects, node kinds, and your record types). Topaz permission identifiers cannot contain `:`, so use underscore-separated permission names (`organization_read`, `project_read`, `docs_read`, …) across your Topaz manifest, `plat5.yml` `list_permission` values, and service route files (the `topaz` authorizer integration in [`plat5dev/registry`](https://github.com/plat5dev/registry) sets `routes.permission_separator: "_"` for `plat5 routes generate`, and the standalone `topaz-documents` example in [`plat5dev/templates`](https://github.com/plat5dev/templates) puts the whole stack together via `plat5 init my-docs --example topaz-documents`):
 
 ```yaml
 model:

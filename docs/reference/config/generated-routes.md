@@ -158,6 +158,6 @@ A node's events include everything below it ([`reference/api/audit.md`](../api/a
 
 **These are a starting point, not rules.** The files can rename them, change them or drop routes. Identity's code depends on no permission name: lists use each kind's `list_permission` ([lists](../../concepts/access.md#lists)). Roles grant them like any permission; `*` grants all.
 
-> **Common gotcha:** Starter presets give the `member` role only `<p>:read` (not `<p>:bindings:read`), so calling `GET /<roots>/{root}/members`, `GET …/bindings`, or `GET …/groups` as a `member` returns **403**. Either add `<p>:bindings:read` to the role in `plat5.yml` or change the route's `permissions` in `services/identity.yml`.
+> **Common gotcha:** The default starting `plat5.yml` gives the `member` role only `<p>:read` (not `<p>:bindings:read`), so calling `GET /<roots>/{root}/members`, `GET …/bindings`, or `GET …/groups` as a `member` returns **403**. Either add `<p>:bindings:read` to the role in `plat5.yml` or change the route's `permissions` in `services/identity.yml`.
 
 Whoever holds `<p>:bindings:write` can create a service account with any role bindable there, and bind themselves any role: it's as strong as the strongest role ([who may assign](../../concepts/access.md#who-may-assign)).
