@@ -315,7 +315,7 @@ func TestCatalogEveryUpstreamIsServed(t *testing.T) {
 
 	e.walkNode("alice", "/orgs/gruow/projects/gatheroom/envs/prod", bob, "", "admin", "/orgs/gruow/projects/gatheroom/envs?status=deleted", false)
 	e.walkNode("alice", "/orgs/gruow/projects/gatheroom", bob, "", "developer", "/orgs/gruow/projects?status=deleted", false)
-	e.walkNode("alice", "/orgs/gruow", gus, "rita", "member", "/user/nodes?kind=organization&status=deleted", true)
+	e.walkNode("alice", "/orgs/gruow", gus, "rita", "developer", "/user/nodes?kind=organization&status=deleted", true)
 
 	members := e.listed("alice", "/orgs/gruow/members", "members")
 	for _, m := range []string{bob, gus} {

@@ -53,6 +53,8 @@ struct Inner {
     up: AtomicBool,
     reconnect: Arc<Notify>,
     key_prefix: String,
+    #[cfg(test)]
+    _shutdown: Option<watch::Sender<bool>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,14 +97,15 @@ impl RateLimiter {
         let client = Client::open(url)?;
         let conn = open_manager(client.clone()).await?;
         metrics::record_valkey_up(true);
+        let (tx, rx) = watch::channel(false);
         let inner = Arc::new(Inner {
             client,
             conn: ArcSwap::from_pointee(Some(conn)),
             up: AtomicBool::new(true),
             reconnect: Arc::new(Notify::new()),
             key_prefix,
+            _shutdown: Some(tx),
         });
-        let (_tx, rx) = watch::channel(false);
         spawn_reconnect_loop(&inner, &tokio::runtime::Handle::current(), rx);
         Ok(Self { inner: Some(inner) })
     }
@@ -138,6 +141,8 @@ impl RateLimiter {
             up: AtomicBool::new(up),
             reconnect: Arc::new(Notify::new()),
             key_prefix,
+            #[cfg(test)]
+            _shutdown: None,
         });
         spawn_reconnect_loop(&inner, runtime, shutdown);
         if !up {

@@ -143,7 +143,7 @@ func TestRedeemAtARoot(t *testing.T) {
 	if got := e.eventsAfter(before); !slices.Equal(got, []string{"member.created " + member + " " + org.ID}) {
 		t.Fatalf("events %v", got)
 	}
-	if r.headers[auditx.NodesHeader] != org.ID || r.headers[auditx.MemberHeader] != member {
+	if r.headers[auditx.NodesHeader] != org.ID+","+p.ID || r.headers[auditx.MemberHeader] != member {
 		t.Fatalf("named nodes %v", r.headers)
 	}
 	if e.count(`SELECT count(*) FROM bindings WHERE member_id = $1 AND node_id = $2 AND role = 'developer'`, member, org.ID) != 1 ||

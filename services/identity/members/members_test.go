@@ -529,7 +529,7 @@ func TestMemberKeysLifecycle(t *testing.T) {
 	org, aliceM := e.org(e.person("alice"), "Gruow")
 	folder := e.child(org, "folder", "Apps")
 	bobM := e.join(org, "bob", "developer")
-	saM, _ := e.serviceAccount(folder, "viewer")
+	saM, _ := e.serviceAccount(folder, "browser")
 
 	// Root-only route: child node is 404.
 	e.expect(e.call("GET", "/nodes/"+folder.ID+"/members/"+bobM+"/keys", "", ""), 404, "child node")
