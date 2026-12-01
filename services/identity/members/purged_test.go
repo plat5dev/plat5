@@ -39,7 +39,7 @@ func newPurgedTree(e *env) purgedTree {
 	}
 	tr.group = g.ID
 	tr.sa, _ = e.serviceAccount(tr.project, "viewer")
-	k, err := e.store.CreateKey(e.ctx, KeyOwner{NodeID: tr.project.ID, MemberID: tr.sa}, KeyCreate{Name: "ci"})
+	k, err := e.store.CreateServiceAccountKey(e.ctx, tr.project.ID, tr.sa, MemberKeyCreate{Name: "ci"})
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -201,7 +201,7 @@ func TestPurgeAfterTheGraceCleansMembersAndBindings(t *testing.T) {
 	if e.count(`SELECT count(*) FROM bindings WHERE node_id = $1`, folder.ID) != 0 {
 		t.Fatal("bindings on the purged node remain")
 	}
-	if e.count(`SELECT count(*) FROM principals WHERE id = $1`, saPrincipal) != 0 || e.count(`SELECT count(*) FROM api_keys WHERE principal_id = $1`, saPrincipal) != 0 {
+	if e.count(`SELECT count(*) FROM principals WHERE id = $1`, saPrincipal) != 0 || e.count(`SELECT count(*) FROM member_api_keys WHERE member_id = $1`, saMember) != 0 {
 		t.Fatal("the service account that belongs there remains")
 	}
 	if e.count(`SELECT count(*) FROM bindings WHERE member_id = $1`, saMember) != 0 {

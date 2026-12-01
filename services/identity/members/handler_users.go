@@ -203,34 +203,25 @@ func (h *Handler) DeleteServiceAccount(c fiber.Ctx) error {
 	return c.SendStatus(fiber.StatusNoContent)
 }
 
-// --- keys, on a service account or a user ---
+// --- personal user keys (/users/{user_id}/keys) ---
 
-func keyOwner(c fiber.Ctx) KeyOwner {
-	return KeyOwner{
-		NodeID:   httpx.PathParam(c, "node_id"),
-		MemberID: httpx.PathParam(c, "service_account_id"),
-		UserID:   httpx.PathParam(c, "user_id"),
-	}
-}
-
-func (h *Handler) ListKeys(c fiber.Ctx) error {
+func (h *Handler) ListUserKeys(c fiber.Ctx) error {
 	limit, after, err := httpx.ParseListParams(c)
 	if err != nil {
 		return err
 	}
-	owner := keyOwner(c)
-	list, hasMore, err := h.store.ListKeys(c.Context(), owner, limit, after)
+	list, hasMore, err := h.store.ListUserKeys(c.Context(), httpx.PathParam(c, "user_id"), limit, after)
 	if err != nil {
 		return mapErr(c, err, "failed to list keys", "key", "")
 	}
-	out := make([]KeyResponse, 0, len(list))
+	out := make([]UserKeyResponse, 0, len(list))
 	for _, k := range list {
-		out = append(out, keyResponse(k, owner.UserID != ""))
+		out = append(out, userKeyResponse(k))
 	}
 	return c.JSON(fiber.Map{"keys": out, "has_more": hasMore})
 }
 
-func (h *Handler) CreateKey(c fiber.Ctx) error {
+func (h *Handler) CreateUserKey(c fiber.Ctx) error {
 	var req struct {
 		Name         string           `json:"name"`
 		AllowedCIDRs []string         `json:"allowed_cidrs"`
@@ -246,8 +237,7 @@ func (h *Handler) CreateKey(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	owner := keyOwner(c)
-	k, err := h.store.CreateKey(c.Context(), owner, KeyCreate{
+	k, err := h.store.CreateUserKey(c.Context(), httpx.PathParam(c, "user_id"), UserKeyCreate{
 		Name:         req.Name,
 		AllowedCIDRs: req.AllowedCIDRs,
 		Scopes:       req.Scopes,
@@ -259,7 +249,7 @@ func (h *Handler) CreateKey(c fiber.Ctx) error {
 	}
 	auditx.Set(c, auditx.Details{"key_id": k.ID, "key_prefix": k.KeyPrefix})
 	auditx.SetCreated(c, k.ID)
-	return c.Status(fiber.StatusCreated).JSON(keyResponse(k, owner.UserID != ""))
+	return c.Status(fiber.StatusCreated).JSON(userKeyResponse(k))
 }
 
 func decodeSlicePatch(f httpx.PatchField, field string) (*[]string, error) {
@@ -274,7 +264,7 @@ func decodeSlicePatch(f httpx.PatchField, field string) (*[]string, error) {
 	return v, nil
 }
 
-func (h *Handler) PatchKey(c fiber.Ctx) error {
+func (h *Handler) PatchUserKey(c fiber.Ctx) error {
 	var req struct {
 		Name         httpx.PatchField `json:"name"`
 		AllowedCIDRs httpx.PatchField `json:"allowed_cidrs"`
@@ -289,7 +279,7 @@ func (h *Handler) PatchKey(c fiber.Ctx) error {
 	if !req.Name.Set && !req.AllowedCIDRs.Set && !req.Scopes.Set && !req.AllowedRoots.Set && !req.ExpiresAt.Set && !req.ExpiresIn.Set {
 		return errors.FieldError("", "Nothing to update.")
 	}
-	var patch KeyPatch
+	var patch UserKeyPatch
 	if req.Name.Set {
 		name, err := httpx.DecodeRequiredPatch[string](req.Name, "name")
 		if err != nil {
@@ -326,8 +316,7 @@ func (h *Handler) PatchKey(c fiber.Ctx) error {
 	patch.ExpiresAt = expVal
 
 	keyID := httpx.PathParam(c, "key_id")
-	owner := keyOwner(c)
-	before, after, err := h.store.UpdateKey(c.Context(), owner, keyID, patch)
+	before, after, err := h.store.UpdateUserKey(c.Context(), httpx.PathParam(c, "user_id"), keyID, patch)
 	if err != nil {
 		return mapErr(c, err, "failed to update key", "key", keyID)
 	}
@@ -344,12 +333,211 @@ func (h *Handler) PatchKey(c fiber.Ctx) error {
 	}
 	d.ChangedPtr("expires_at", httpx.FormatTimePtr(before.ExpiresAt), httpx.FormatTimePtr(after.ExpiresAt))
 	auditx.Set(c, d)
-	return c.JSON(keyResponse(after, owner.UserID != ""))
+	return c.JSON(userKeyResponse(after))
 }
 
-func (h *Handler) RevokeKey(c fiber.Ctx) error {
+func (h *Handler) RevokeUserKey(c fiber.Ctx) error {
 	keyID := httpx.PathParam(c, "key_id")
-	k, changed, err := h.store.RevokeKey(c.Context(), keyOwner(c), keyID)
+	k, changed, err := h.store.RevokeUserKey(c.Context(), httpx.PathParam(c, "user_id"), keyID)
+	if err != nil {
+		return mapErr(c, err, "failed to revoke key", "key", keyID)
+	}
+	if changed {
+		d := auditx.Details{"key_id": k.ID, "key_prefix": k.KeyPrefix}
+		d.ChangedPtr("revoked_at", nil, httpx.FormatTimePtr(k.RevokedAt))
+		auditx.Set(c, d)
+	}
+	return c.SendStatus(fiber.StatusNoContent)
+}
+
+// --- member & service account keys (member_api_keys) ---
+
+func (h *Handler) parseMemberKeyCreate(c fiber.Ctx) (MemberKeyCreate, error) {
+	var req struct {
+		Name         string           `json:"name"`
+		AllowedCIDRs []string         `json:"allowed_cidrs"`
+		Scopes       []string         `json:"scopes"`
+		ExpiresAt    httpx.PatchField `json:"expires_at"`
+		ExpiresIn    httpx.PatchField `json:"expires_in"`
+	}
+	if err := httpx.OptionalBody(c, &req); err != nil {
+		return MemberKeyCreate{}, err
+	}
+	_, expiresAt, err := httpx.ParseExpiry(req.ExpiresAt, req.ExpiresIn, h.store.now().UTC(), feed.ParseDuration)
+	if err != nil {
+		return MemberKeyCreate{}, err
+	}
+	return MemberKeyCreate{
+		Name:         req.Name,
+		AllowedCIDRs: req.AllowedCIDRs,
+		Scopes:       req.Scopes,
+		ExpiresAt:    expiresAt,
+	}, nil
+}
+
+func (h *Handler) parseMemberKeyPatch(c fiber.Ctx) (MemberKeyPatch, error) {
+	var req struct {
+		Name         httpx.PatchField `json:"name"`
+		AllowedCIDRs httpx.PatchField `json:"allowed_cidrs"`
+		Scopes       httpx.PatchField `json:"scopes"`
+		ExpiresAt    httpx.PatchField `json:"expires_at"`
+		ExpiresIn    httpx.PatchField `json:"expires_in"`
+	}
+	if err := httpx.Body(c, &req); err != nil {
+		return MemberKeyPatch{}, err
+	}
+	if !req.Name.Set && !req.AllowedCIDRs.Set && !req.Scopes.Set && !req.ExpiresAt.Set && !req.ExpiresIn.Set {
+		return MemberKeyPatch{}, errors.FieldError("", "Nothing to update.")
+	}
+	var patch MemberKeyPatch
+	if req.Name.Set {
+		name, err := httpx.DecodeRequiredPatch[string](req.Name, "name")
+		if err != nil {
+			return MemberKeyPatch{}, err
+		}
+		patch.Name = &name
+	}
+	if req.AllowedCIDRs.Set {
+		cidrs, err := decodeSlicePatch(req.AllowedCIDRs, "allowed_cidrs")
+		if err != nil {
+			return MemberKeyPatch{}, err
+		}
+		patch.AllowedCIDRs = cidrs
+	}
+	if req.Scopes.Set {
+		scopes, err := decodeSlicePatch(req.Scopes, "scopes")
+		if err != nil {
+			return MemberKeyPatch{}, err
+		}
+		patch.Scopes = scopes
+	}
+	expSet, expVal, err := httpx.ParseExpiry(req.ExpiresAt, req.ExpiresIn, h.store.now().UTC(), feed.ParseDuration)
+	if err != nil {
+		return MemberKeyPatch{}, err
+	}
+	patch.ExpiresAtSet = expSet
+	patch.ExpiresAt = expVal
+	return patch, nil
+}
+
+func respondMemberKeyList(c fiber.Ctx, list []*MemberKey, hasMore bool) error {
+	out := make([]MemberKeyResponse, 0, len(list))
+	for _, k := range list {
+		out = append(out, memberKeyResponse(k))
+	}
+	return c.JSON(fiber.Map{"keys": out, "has_more": hasMore})
+}
+
+func setMemberKeyPatchAudit(c fiber.Ctx, before, after *MemberKey) {
+	d := auditx.Details{}
+	d.Changed("name", before.Name, after.Name)
+	if !slices.Equal(before.AllowedCIDRs, after.AllowedCIDRs) {
+		d["allowed_cidrs"] = auditx.Change{From: before.AllowedCIDRs, To: after.AllowedCIDRs}
+	}
+	if !slices.Equal(before.Scopes, after.Scopes) {
+		d["scopes"] = auditx.Change{From: before.Scopes, To: after.Scopes}
+	}
+	d.ChangedPtr("expires_at", httpx.FormatTimePtr(before.ExpiresAt), httpx.FormatTimePtr(after.ExpiresAt))
+	auditx.Set(c, d)
+}
+
+func (h *Handler) ListMemberKeys(c fiber.Ctx) error {
+	limit, after, err := httpx.ParseListParams(c)
+	if err != nil {
+		return err
+	}
+	list, hasMore, err := h.store.ListMemberKeys(c.Context(), httpx.PathParam(c, "node_id"), httpx.PathParam(c, "member_id"), limit, after)
+	if err != nil {
+		return mapErr(c, err, "failed to list keys", "key", "")
+	}
+	return respondMemberKeyList(c, list, hasMore)
+}
+
+func (h *Handler) CreateMemberKey(c fiber.Ctx) error {
+	in, err := h.parseMemberKeyCreate(c)
+	if err != nil {
+		return err
+	}
+	k, err := h.store.CreateMemberKey(c.Context(), httpx.PathParam(c, "node_id"), httpx.PathParam(c, "member_id"), in)
+	if err != nil {
+		return mapErr(c, err, "failed to create key", "key", "")
+	}
+	auditx.Set(c, auditx.Details{"key_id": k.ID, "key_prefix": k.KeyPrefix})
+	auditx.SetCreated(c, k.ID)
+	return c.Status(fiber.StatusCreated).JSON(memberKeyResponse(k))
+}
+
+func (h *Handler) PatchMemberKey(c fiber.Ctx) error {
+	patch, err := h.parseMemberKeyPatch(c)
+	if err != nil {
+		return err
+	}
+	keyID := httpx.PathParam(c, "key_id")
+	before, after, err := h.store.UpdateMemberKey(c.Context(), httpx.PathParam(c, "node_id"), httpx.PathParam(c, "member_id"), keyID, patch)
+	if err != nil {
+		return mapErr(c, err, "failed to update key", "key", keyID)
+	}
+	setMemberKeyPatchAudit(c, before, after)
+	return c.JSON(memberKeyResponse(after))
+}
+
+func (h *Handler) RevokeMemberKey(c fiber.Ctx) error {
+	keyID := httpx.PathParam(c, "key_id")
+	k, changed, err := h.store.RevokeMemberKey(c.Context(), httpx.PathParam(c, "node_id"), httpx.PathParam(c, "member_id"), keyID)
+	if err != nil {
+		return mapErr(c, err, "failed to revoke key", "key", keyID)
+	}
+	if changed {
+		d := auditx.Details{"key_id": k.ID, "key_prefix": k.KeyPrefix}
+		d.ChangedPtr("revoked_at", nil, httpx.FormatTimePtr(k.RevokedAt))
+		auditx.Set(c, d)
+	}
+	return c.SendStatus(fiber.StatusNoContent)
+}
+
+func (h *Handler) ListServiceAccountKeys(c fiber.Ctx) error {
+	limit, after, err := httpx.ParseListParams(c)
+	if err != nil {
+		return err
+	}
+	list, hasMore, err := h.store.ListServiceAccountKeys(c.Context(), httpx.PathParam(c, "node_id"), httpx.PathParam(c, "service_account_id"), limit, after)
+	if err != nil {
+		return mapErr(c, err, "failed to list keys", "key", "")
+	}
+	return respondMemberKeyList(c, list, hasMore)
+}
+
+func (h *Handler) CreateServiceAccountKey(c fiber.Ctx) error {
+	in, err := h.parseMemberKeyCreate(c)
+	if err != nil {
+		return err
+	}
+	k, err := h.store.CreateServiceAccountKey(c.Context(), httpx.PathParam(c, "node_id"), httpx.PathParam(c, "service_account_id"), in)
+	if err != nil {
+		return mapErr(c, err, "failed to create key", "key", "")
+	}
+	auditx.Set(c, auditx.Details{"key_id": k.ID, "key_prefix": k.KeyPrefix})
+	auditx.SetCreated(c, k.ID)
+	return c.Status(fiber.StatusCreated).JSON(memberKeyResponse(k))
+}
+
+func (h *Handler) PatchServiceAccountKey(c fiber.Ctx) error {
+	patch, err := h.parseMemberKeyPatch(c)
+	if err != nil {
+		return err
+	}
+	keyID := httpx.PathParam(c, "key_id")
+	before, after, err := h.store.UpdateServiceAccountKey(c.Context(), httpx.PathParam(c, "node_id"), httpx.PathParam(c, "service_account_id"), keyID, patch)
+	if err != nil {
+		return mapErr(c, err, "failed to update key", "key", keyID)
+	}
+	setMemberKeyPatchAudit(c, before, after)
+	return c.JSON(memberKeyResponse(after))
+}
+
+func (h *Handler) RevokeServiceAccountKey(c fiber.Ctx) error {
+	keyID := httpx.PathParam(c, "key_id")
+	k, changed, err := h.store.RevokeServiceAccountKey(c.Context(), httpx.PathParam(c, "node_id"), httpx.PathParam(c, "service_account_id"), keyID)
 	if err != nil {
 		return mapErr(c, err, "failed to revoke key", "key", keyID)
 	}

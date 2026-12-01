@@ -383,18 +383,17 @@ func (s *Store) SetMemberStatus(ctx context.Context, rootID, memberID, status st
 			if userID != "" {
 				w.invalidate(lifecycle.InvalidateUser(userID))
 			}
-		} else if m.memberType == MemberTypeServiceAccount && m.principalID != nil {
-			rows, err := w.tx.Query(ctx, `SELECT id FROM api_keys WHERE principal_id = $1 AND revoked_at IS NULL`, *m.principalID)
-			if err != nil {
-				return "", nil, op.Fail(err)
-			}
-			keyIDs, err := pgx.CollectRows(rows, pgx.RowTo[string])
-			if err != nil {
-				return "", nil, op.Fail(err)
-			}
-			for _, kid := range keyIDs {
-				w.invalidate(lifecycle.InvalidateKey(kid))
-			}
+		}
+		rows, err := w.tx.Query(ctx, `SELECT id FROM member_api_keys WHERE member_id = $1 AND revoked_at IS NULL`, m.id)
+		if err != nil {
+			return "", nil, op.Fail(err)
+		}
+		keyIDs, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return "", nil, op.Fail(err)
+		}
+		for _, kid := range keyIDs {
+			w.invalidate(lifecycle.InvalidateKey(kid))
 		}
 	}
 	after, err := s.getMember(ctx, w.tx, m.id)

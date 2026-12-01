@@ -69,6 +69,7 @@ With the kinds in [kinds](kinds.md), the versions route is `GET` and `POST /orgs
 | `rate_limit` | `string \| array<string> \| false?` | Policies from `rate_limits` (single policy name or list; [rate limits](rate-limits.md)). Omitted: `defaults.rate_limit` if set, else unlimited. `false`: unlimited |
 | `audit` | `bool?` | Omitted: the method default. Not in `public` |
 | `allow_deleted` | `bool?` | Default `false`. `true` lets the route's node be deleted (not purged); its own bindings are kept until purge and still count here, so whoever managed the node can restore it. For identity's restore route ([`reference/api/internal.md`](../api/internal.md#admit)). Kind scopes only |
+| `user_credential` | `bool?` | Default `false`. `true` requires an un-narrowed user credential (the same eligibility as a `user` route: an unscoped IdP JWT or an unscoped, root-unrestricted personal user key; refuses member keys, service accounts, and narrowed credentials). Used on self-service member key routes to prevent scope escalation. Kind scopes only |
 | `resource` | `resource?` | Optional AuthZEN resource override (`{ type, id }`) when top-level `authorizer` is configured (kind scopes only, [authorizer](authorizer.md)) |
 <!-- end generated -->
 

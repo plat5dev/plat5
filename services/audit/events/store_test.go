@@ -54,7 +54,7 @@ func testIntent(requestID string, at time.Time) *Intent {
 		OccurredAt: at.UTC().Truncate(time.Millisecond),
 		RootID:     strPtr("01o"),
 		Nodes:      []Node{{Kind: "organization", ID: "01o"}, {Kind: "project", ID: "01p"}},
-		Actor: Actor{MemberID: strPtr("01m"), AuthType: strPtr(AuthAPIKey),
+		Actor: Actor{MemberID: strPtr("01m"), AuthType: strPtr(AuthMemberKey),
 			KeyID: strPtr("01k")},
 		Service: "identity",
 		Method:  strPtr("PATCH"),

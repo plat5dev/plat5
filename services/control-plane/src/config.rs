@@ -308,6 +308,8 @@ pub struct Route {
     #[serde(default)]
     pub allow_deleted: Option<bool>,
     #[serde(default)]
+    pub user_credential: Option<bool>,
+    #[serde(default)]
     pub resource: Option<Resource>,
 }
 

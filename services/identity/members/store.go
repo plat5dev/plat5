@@ -197,10 +197,10 @@ func (s *Store) insertMember(ctx context.Context, w *write, principalID, memberT
 	return memberID, nil
 }
 
-// removeMember removes an active member: its direct bindings and group
-// memberships go, removed_at is set, and member.removed is written. For a
-// service account member, its principal and keys are also deleted and active
-// keys invalidated. Final.
+// removeMember removes an active member: its direct bindings, group
+// memberships, and member API keys go, removed_at is set, and member.removed
+// is written. For a service account member, its principal is also deleted.
+// Final.
 func (s *Store) removeMember(ctx context.Context, w *write, m *memberRow) error {
 	if _, err := w.tx.Exec(ctx, `DELETE FROM bindings WHERE member_id = $1`, m.id); err != nil {
 		return err
@@ -208,21 +208,24 @@ func (s *Store) removeMember(ctx context.Context, w *write, m *memberRow) error 
 	if _, err := w.tx.Exec(ctx, `DELETE FROM group_members WHERE member_id = $1`, m.id); err != nil {
 		return err
 	}
+	keyRows, err := w.tx.Query(ctx, `SELECT id FROM member_api_keys WHERE member_id = $1 AND revoked_at IS NULL`, m.id)
+	if err != nil {
+		return err
+	}
+	keyIDs, err := pgx.CollectRows(keyRows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	for _, kid := range keyIDs {
+		w.invalidate(lifecycle.InvalidateKey(kid))
+	}
+	if _, err := w.tx.Exec(ctx, `DELETE FROM member_api_keys WHERE member_id = $1`, m.id); err != nil {
+		return err
+	}
 	if _, err := w.tx.Exec(ctx, `UPDATE members SET removed_at = $2, suspended_at = NULL WHERE id = $1`, m.id, s.now().UTC()); err != nil {
 		return err
 	}
 	if m.memberType == MemberTypeServiceAccount && m.principalID != nil {
-		keyRows, err := w.tx.Query(ctx, `SELECT id FROM api_keys WHERE principal_id = $1 AND revoked_at IS NULL`, *m.principalID)
-		if err != nil {
-			return err
-		}
-		keyIDs, err := pgx.CollectRows(keyRows, pgx.RowTo[string])
-		if err != nil {
-			return err
-		}
-		for _, kid := range keyIDs {
-			w.invalidate(lifecycle.InvalidateKey(kid))
-		}
 		if _, err := w.tx.Exec(ctx, `DELETE FROM principals WHERE id = $1`, *m.principalID); err != nil {
 			return err
 		}

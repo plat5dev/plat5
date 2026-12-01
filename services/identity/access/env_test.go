@@ -163,9 +163,18 @@ func (e *env) bindingOf(memberID, nodeID string) string {
 	return id
 }
 
-func (e *env) key(owner members.KeyOwner) string {
+func (e *env) userKey(userID string) string {
 	e.t.Helper()
-	k, err := e.members.CreateKey(e.ctx, owner, members.KeyCreate{})
+	k, err := e.members.CreateUserKey(e.ctx, userID, members.UserKeyCreate{})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return k.Secret
+}
+
+func (e *env) memberKey(rootID, memberID string) string {
+	e.t.Helper()
+	k, err := e.members.CreateMemberKey(e.ctx, rootID, memberID, members.MemberKeyCreate{})
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -178,7 +187,11 @@ func (e *env) serviceAccount(n *nodes.Node, role string) (string, string) {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	return sa.ID, e.key(members.KeyOwner{NodeID: n.ID, MemberID: sa.ID})
+	k, err := e.members.CreateServiceAccountKey(e.ctx, n.ID, sa.ID, members.MemberKeyCreate{})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return sa.ID, k.Secret
 }
 
 func (e *env) invite(n *nodes.Node, role string, grants ...members.Grant) *members.Invite {

@@ -788,6 +788,20 @@ func (s *Store) purgeTree(ctx context.Context, rootID string, now time.Time) (in
 		}
 	}
 	if len(removedIDs) > 0 {
+		mkRows, err := tx.Query(ctx, `SELECT id FROM member_api_keys WHERE member_id = ANY($1) AND revoked_at IS NULL`, removedIDs)
+		if err != nil {
+			return 0, err
+		}
+		mkIDs, err := pgx.CollectRows(mkRows, pgx.RowTo[string])
+		if err != nil {
+			return 0, err
+		}
+		for _, kid := range mkIDs {
+			invs = append(invs, lifecycle.InvalidateKey(kid))
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM member_api_keys WHERE member_id = ANY($1)`, removedIDs); err != nil {
+			return 0, err
+		}
 		if _, err := tx.Exec(ctx, `DELETE FROM group_members WHERE member_id = ANY($1)`, removedIDs); err != nil {
 			return 0, err
 		}
@@ -959,8 +973,9 @@ func nodeInvalidations(ctx context.Context, tx pgx.Tx, rootID string, changed []
 		nodeIDs[i] = c.id
 	}
 	rows, err := tx.Query(ctx, `
-		SELECT k.id FROM api_keys k
-		JOIN principals p ON p.id = k.principal_id
+		SELECT k.id FROM member_api_keys k
+		JOIN members m ON m.id = k.member_id
+		JOIN principals p ON p.id = m.principal_id
 		WHERE p.kind = 'service_account' AND p.node_id = ANY($1) AND k.revoked_at IS NULL
 	`, nodeIDs)
 	if err != nil {

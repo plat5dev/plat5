@@ -88,16 +88,13 @@ func TestNormalizeScopesAndAllowedRootsAndExpiry(t *testing.T) {
 	}
 
 	r1, r2 := id.New(), id.New()
-	roots, err := normalizeAllowedRoots([]string{r2, r1, r1}, false)
+	roots, err := normalizeAllowedRoots([]string{r2, r1, r1})
 	wantRoots := []string{r1, r2}
 	slices.Sort(wantRoots)
 	if err != nil || !slices.Equal(roots, wantRoots) {
 		t.Fatalf("allowed_roots: got %v, want %v, err %v", roots, wantRoots, err)
 	}
-	if _, err := normalizeAllowedRoots([]string{r1}, true); err == nil {
-		t.Fatal("service account key must reject allowed_roots")
-	}
-	if _, err := normalizeAllowedRoots([]string{"not-a-ulid"}, false); err == nil {
+	if _, err := normalizeAllowedRoots([]string{"not-a-ulid"}); err == nil {
 		t.Fatal("invalid ULID must be rejected")
 	}
 

@@ -15,7 +15,7 @@ var testNow = time.Date(2026, 10, 8, 18, 30, 0, 0, time.UTC)
 const validIntent = `{
 	"occurred_at": "2026-10-08T18:30:00.123456Z",
 	"nodes": [{"kind": "organization", "id": "01j9zx4k7m2p5q8r1s3t6v9w0y"}, {"kind": "project", "id": "01j9zx5a"}],
-	"actor": {"member_id": "01j9zx5b8c1d4e7f0g3h6j9k2m", "user_id": null, "auth_type": "apikey", "key_id": "01j9zx5c"},
+	"actor": {"member_id": "01j9zx5b8c1d4e7f0g3h6j9k2m", "user_id": null, "auth_type": "member_key", "key_id": "01j9zx5c"},
 	"service": "identity",
 	"method": "PATCH",
 	"route": "/orgs/{organization}/projects/{project}/bindings/{binding_id}",
@@ -76,13 +76,14 @@ func TestParseIntentAcceptsWhatItCanStore(t *testing.T) {
 	for name, tc := range map[string]struct{ from, to string }{
 		"unknown fields":           {`"ip": "203.0.113.7",`, `"ip": "203.0.113.7", "region": "eu", "actor_v2": {"x": 1},`},
 		"far from now":             {`2026-10-08T18:30:00.123456Z`, `2019-01-01T00:00:00Z`},
-		"service account jwt":      {`"auth_type": "apikey"`, `"auth_type": "jwt"`},
-		"a new auth_type":          {`"apikey"`, `"mtls"`},
+		"service account jwt":      {`"auth_type": "member_key"`, `"auth_type": "jwt"`},
+		"user key":                 {`"auth_type": "member_key"`, `"auth_type": "user_key"`},
+		"a new auth_type":          {`"member_key"`, `"mtls"`},
 		"member and user":          {`"user_id": null`, `"user_id": "01u"`},
 		"any method":               {`"PATCH"`, `"PROPFIND"`},
 		"param with slash":         {`"01j9zx6n2p5q8r1s4t7v0w3x6y"`, `"a/b"`},
 		"long user agent":          {`"curl/8.7.1"`, `"` + strings.Repeat("a", 2000) + `"`},
-		"no actor":                 {`"actor": {"member_id": "01j9zx5b8c1d4e7f0g3h6j9k2m", "user_id": null, "auth_type": "apikey", "key_id": "01j9zx5c"},`, ``},
+		"no actor":                 {`"actor": {"member_id": "01j9zx5b8c1d4e7f0g3h6j9k2m", "user_id": null, "auth_type": "member_key", "key_id": "01j9zx5c"},`, ``},
 		"no params, no user agent": {`"params": {"binding_id": "01j9zx6n2p5q8r1s4t7v0w3x6y"},`, ``},
 	} {
 		t.Run(name, func(t *testing.T) {

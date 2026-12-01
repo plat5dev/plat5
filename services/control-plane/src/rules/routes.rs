@@ -148,6 +148,13 @@ pub(super) fn check_spec(config: &Config, spec: &Spec, errs: &mut Vec<FieldError
             format!("only in a kind scope; this is {}", spec.scope),
         );
     }
+    if let (Scope::User | Scope::Public, Some(u)) = (&scope, &spec.user_credential) {
+        err(
+            errs,
+            &u.at,
+            format!("only in a kind scope; this is {}", spec.scope),
+        );
+    }
     ok
 }
 

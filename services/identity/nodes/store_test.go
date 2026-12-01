@@ -178,10 +178,21 @@ func (e *env) principal(kind string, node, root *Node, nodes ...*Node) (principa
 	return principalID, memberID
 }
 
-func (e *env) key(principalID string) string {
+func (e *env) memberKey(memberID string) string {
 	e.t.Helper()
 	keyID := id.New()
-	e.exec(`INSERT INTO api_keys (id, principal_id, name, key_prefix, key_hash) VALUES ($1, $2, 'k', 'plat5-k-2-AAAA', $1)`, keyID, principalID)
+	e.exec(`INSERT INTO member_api_keys (id, member_id, name, key_prefix, key_hash) VALUES ($1, $2, 'k', 'plat5-mk-1-AAAA', $1)`, keyID, memberID)
+	return keyID
+}
+
+func (e *env) userKey(principalID string) string {
+	e.t.Helper()
+	var userID string
+	if err := e.pool.QueryRow(e.ctx, `SELECT user_id FROM principals WHERE id = $1`, principalID).Scan(&userID); err != nil {
+		e.t.Fatal(err)
+	}
+	keyID := id.New()
+	e.exec(`INSERT INTO user_api_keys (id, user_id, name, key_prefix, key_hash) VALUES ($1, $2, 'k', 'plat5-uk-1-AAAA', $1)`, keyID, userID)
 	return keyID
 }
 
@@ -432,18 +443,19 @@ func TestDeleteRevokesNothing(t *testing.T) {
 	e := setup(t)
 	org := e.create(nil, "organization", "Gruow")
 	folder := e.create(org, "folder", "Web")
-	sa, _ := e.principal("service_account", folder, org, folder)
-	saKey := e.key(sa)
+	_, saMember := e.principal("service_account", folder, org, folder)
+	saKey := e.memberKey(saMember)
 	person, _ := e.principal("user", nil, org, folder)
-	personKey := e.key(person)
+	personKey := e.userKey(person)
 	inviteID := id.New()
-	e.exec(`INSERT INTO invites (id, node_id, role, token_hash, token_prefix, status, max_uses, expires_at)
-		VALUES ($1, $2, 'admin', $1, 'plat5-i-1-AAAA', 'active', 1, $3)`, inviteID, folder.ID, e.clock.t.Add(24*time.Hour))
+	e.exec(`INSERT INTO invites (id, root_id, role, token_hash, token_prefix, status, max_uses, expires_at)
+		VALUES ($1, $2, 'admin', $1, 'plat5-i-1-AAAA', 'active', 1, $3)`, inviteID, org.ID, e.clock.t.Add(24*time.Hour))
 
 	e.delete(folder)
 	kept := func() {
 		t.Helper()
-		if e.count(`SELECT count(*) FROM api_keys WHERE id = ANY($1) AND revoked_at IS NULL`, []string{saKey, personKey}) != 2 {
+		if e.count(`SELECT count(*) FROM member_api_keys WHERE id = $1 AND revoked_at IS NULL`, saKey) != 1 ||
+			e.count(`SELECT count(*) FROM user_api_keys WHERE id = $1 AND revoked_at IS NULL`, personKey) != 1 {
 			t.Fatal("a key was revoked")
 		}
 		if e.count(`SELECT count(*) FROM invites WHERE id = $1 AND status = 'active'`, inviteID) != 1 {

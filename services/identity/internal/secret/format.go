@@ -5,16 +5,24 @@ import "strings"
 // The kinds of secret identity mints, each with its format's version
 // (docs/reference/api/identity.md#secrets).
 const (
-	keyKind       = "k"
-	keyVersion    = "2"
-	inviteKind    = "i"
-	inviteVersion = "1"
-	secretLen     = 43 // RandomBytes, base64url without padding
+	userKeyKind      = "uk"
+	userKeyVersion   = "1"
+	memberKeyKind    = "mk"
+	memberKeyVersion = "1"
+	inviteKind       = "i"
+	inviteVersion    = "1"
+	secretLen        = 43 // RandomBytes, base64url without padding
 )
 
-// KeyPrefix is the wire prefix of the API keys identity mints: {brand}-k-2-.
-func KeyPrefix(brand string) string {
-	return brand + "-" + keyKind + "-" + keyVersion + "-"
+// UserKeyPrefix is the wire prefix of personal user API keys: {brand}-uk-1-.
+func UserKeyPrefix(brand string) string {
+	return brand + "-" + userKeyKind + "-" + userKeyVersion + "-"
+}
+
+// MemberKeyPrefix is the wire prefix of org-scoped member API keys (user
+// members and service accounts): {brand}-mk-1-.
+func MemberKeyPrefix(brand string) string {
+	return brand + "-" + memberKeyKind + "-" + memberKeyVersion + "-"
 }
 
 // InvitePrefix is the wire prefix of the invite tokens identity mints:

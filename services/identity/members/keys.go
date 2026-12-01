@@ -25,14 +25,14 @@ const (
 	MaxAllowedCIDRs = 50
 	// MaxKeyScopes is the most permission scopes an API key may hold.
 	MaxKeyScopes = 64
-	// MaxAllowedRoots is the most root node IDs a personal API key may allow.
+	// MaxAllowedRoots is the most root node IDs a personal user API key may allow.
 	MaxAllowedRoots = 50
 )
 
 var scopePermRe = regexp.MustCompile(`^[a-z0-9:._-]{1,64}$`)
 
-// Key is an API key, on a person or a service account.
-type Key struct {
+// UserKey is a personal API key belonging to a user across trees (user_api_keys).
+type UserKey struct {
 	ID           string
 	Name         string
 	KeyPrefix    string
@@ -46,8 +46,8 @@ type Key struct {
 	Secret string
 }
 
-// KeyCreate is what POST .../keys accepts.
-type KeyCreate struct {
+// UserKeyCreate is what POST /users/{user_id}/keys accepts.
+type UserKeyCreate struct {
 	Name         string
 	AllowedCIDRs []string
 	Scopes       []string
@@ -55,8 +55,8 @@ type KeyCreate struct {
 	ExpiresAt    *time.Time
 }
 
-// KeyPatch is what PATCH .../keys/{key_id} changes. A nil field is left alone.
-type KeyPatch struct {
+// UserKeyPatch is what PATCH /users/{user_id}/keys/{key_id} changes. A nil field is left alone.
+type UserKeyPatch struct {
 	Name         *string
 	AllowedCIDRs *[]string
 	Scopes       *[]string
@@ -65,18 +65,55 @@ type KeyPatch struct {
 	ExpiresAt    *time.Time
 }
 
-const keyColumns = `id, name, key_prefix, allowed_cidrs, scopes, allowed_roots, expires_at, created_at, revoked_at`
+// MemberKey is an org-scoped API key belonging to one member — a user member
+// or a service account member (member_api_keys).
+type MemberKey struct {
+	ID           string
+	Name         string
+	KeyPrefix    string
+	AllowedCIDRs []string
+	Scopes       []string
+	ExpiresAt    *time.Time
+	CreatedAt    time.Time
+	RevokedAt    *time.Time
+	// Secret is set once, on create.
+	Secret string
+}
 
-func scanKey(row dbx.Scannable) (*Key, error) {
-	var k Key
+// MemberKeyCreate is what POST .../members/{member_id}/keys and
+// POST .../service-accounts/{id}/keys accept.
+type MemberKeyCreate struct {
+	Name         string
+	AllowedCIDRs []string
+	Scopes       []string
+	ExpiresAt    *time.Time
+}
+
+// MemberKeyPatch is what PATCH .../keys/{key_id} changes on a member or
+// service account key. A nil field is left alone.
+type MemberKeyPatch struct {
+	Name         *string
+	AllowedCIDRs *[]string
+	Scopes       *[]string
+	ExpiresAtSet bool
+	ExpiresAt    *time.Time
+}
+
+const (
+	userKeyColumns   = `id, name, key_prefix, allowed_cidrs, scopes, allowed_roots, expires_at, created_at, revoked_at`
+	memberKeyColumns = `id, name, key_prefix, allowed_cidrs, scopes, expires_at, created_at, revoked_at`
+)
+
+func scanUserKey(row dbx.Scannable) (*UserKey, error) {
+	var k UserKey
 	if err := row.Scan(&k.ID, &k.Name, &k.KeyPrefix, &k.AllowedCIDRs, &k.Scopes, &k.AllowedRoots, &k.ExpiresAt, &k.CreatedAt, &k.RevokedAt); err != nil {
 		return nil, err
 	}
-	normalizeKeySlices(&k)
+	normalizeUserKeySlices(&k)
 	return &k, nil
 }
 
-func normalizeKeySlices(k *Key) {
+func normalizeUserKeySlices(k *UserKey) {
 	if k.AllowedCIDRs == nil {
 		k.AllowedCIDRs = []string{}
 	}
@@ -86,6 +123,35 @@ func normalizeKeySlices(k *Key) {
 	if k.AllowedRoots == nil {
 		k.AllowedRoots = []string{}
 	}
+}
+
+func scanMemberKey(row dbx.Scannable) (*MemberKey, error) {
+	var k MemberKey
+	if err := row.Scan(&k.ID, &k.Name, &k.KeyPrefix, &k.AllowedCIDRs, &k.Scopes, &k.ExpiresAt, &k.CreatedAt, &k.RevokedAt); err != nil {
+		return nil, err
+	}
+	normalizeMemberKeySlices(&k)
+	return &k, nil
+}
+
+func normalizeMemberKeySlices(k *MemberKey) {
+	if k.AllowedCIDRs == nil {
+		k.AllowedCIDRs = []string{}
+	}
+	if k.Scopes == nil {
+		k.Scopes = []string{}
+	}
+}
+
+func normalizeKeyCreateName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return secret.DefaultName, nil
+	}
+	if utf8.RuneCountInString(name) > secret.MaxNameLen {
+		return "", errors.FieldError("name", "Name is too long.")
+	}
+	return name, nil
 }
 
 // normalizeScopes validates, deduplicates, and sorts a key's permission scopes.
@@ -117,14 +183,11 @@ func normalizeScopes(raw []string) ([]string, error) {
 	return out, nil
 }
 
-// normalizeAllowedRoots validates, deduplicates, and sorts a personal key's
-// root node ID allowlist. Service account keys cannot set allowed_roots.
-func normalizeAllowedRoots(raw []string, isServiceAccount bool) ([]string, error) {
+// normalizeAllowedRoots validates, deduplicates, and sorts a personal user
+// key's root node ID allowlist.
+func normalizeAllowedRoots(raw []string) ([]string, error) {
 	if len(raw) == 0 {
 		return []string{}, nil
-	}
-	if isServiceAccount {
-		return nil, errors.FieldError("allowed_roots", "Service account keys are already scoped to their own tree.")
 	}
 	if len(raw) > MaxAllowedRoots {
 		return nil, errors.FieldError("allowed_roots", fmt.Sprintf("At most %d roots are allowed.", MaxAllowedRoots))
@@ -189,53 +252,23 @@ func normalizeAllowedCIDRs(raw []string) ([]string, error) {
 	return out, nil
 }
 
-// KeyOwner is whose keys a request addresses: a service account that belongs to a
-// node, by its member id, or a person, by their user id.
-type KeyOwner struct {
-	NodeID   string
-	MemberID string
-	UserID   string
-}
+// --- Personal user keys (user_api_keys) ---
 
-func (s *Store) keyPrincipal(ctx context.Context, q dbx.Querier, owner KeyOwner) (string, error) {
-	if owner.UserID != "" {
-		u, err := s.user(ctx, q, owner.UserID)
-		if err != nil {
-			return "", err
-		}
-		return u.principalID, nil
-	}
-	_, principalID, err := s.serviceAccount(ctx, q, owner.NodeID, owner.MemberID)
-	return principalID, err
-}
-
-// lockedKeyPrincipal is keyPrincipal for a write: a service account's keys
-// are what hangs off its node, so the node is locked and must not be purged.
-func (s *Store) lockedKeyPrincipal(ctx context.Context, w *write, owner KeyOwner) (string, error) {
-	if owner.UserID == "" {
-		if _, err := s.nodes.LockedWritable(ctx, w.tx, owner.NodeID); err != nil {
-			return "", err
-		}
-	}
-	return s.keyPrincipal(ctx, w.tx, owner)
-}
-
-// ListKeys is the owner's keys, revoked ones included, id ascending.
-func (s *Store) ListKeys(ctx context.Context, owner KeyOwner, limit int, startingAfter string) ([]*Key, bool, error) {
-	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "list_keys", dbx.DefaultTimeout)
+// ListUserKeys returns a user's personal keys, revoked ones included, id ascending.
+func (s *Store) ListUserKeys(ctx context.Context, userID string, limit int, startingAfter string) ([]*UserKey, bool, error) {
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "list_user_keys", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
-	principalID, err := s.keyPrincipal(ctx, s.pool, owner)
-	if err != nil {
+	if _, err := s.user(ctx, s.pool, userID); err != nil {
 		return nil, false, op.Reject(err, ErrNotFound)
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT `+keyColumns+` FROM api_keys WHERE principal_id = $1 AND id > $2 ORDER BY id LIMIT $3
-	`, principalID, startingAfter, limit+1)
+		SELECT `+userKeyColumns+` FROM user_api_keys WHERE user_id = $1 AND id > $2 ORDER BY id LIMIT $3
+	`, userID, startingAfter, limit+1)
 	if err != nil {
 		return nil, false, op.Fail(err)
 	}
-	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (*Key, error) { return scanKey(r) })
+	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (*UserKey, error) { return scanUserKey(r) })
 	if err != nil {
 		return nil, false, op.Fail(err)
 	}
@@ -244,18 +277,15 @@ func (s *Store) ListKeys(ctx context.Context, owner KeyOwner, limit int, startin
 	return out, hasMore, nil
 }
 
-// CreateKey mints a key for the owner. The secret is returned once and stored
-// only as its hash.
-func (s *Store) CreateKey(ctx context.Context, owner KeyOwner, in KeyCreate) (*Key, error) {
-	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "create_key", dbx.DefaultTimeout)
+// CreateUserKey mints a personal key for a user. The secret is returned once
+// and stored only as its hash.
+func (s *Store) CreateUserKey(ctx context.Context, userID string, in UserKeyCreate) (*UserKey, error) {
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "create_user_key", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
-	name := strings.TrimSpace(in.Name)
-	if name == "" {
-		name = secret.DefaultName
-	}
-	if utf8.RuneCountInString(name) > secret.MaxNameLen {
-		return nil, op.Expected("invalid", errors.FieldError("name", "Name is too long."))
+	name, err := normalizeKeyCreateName(in.Name)
+	if err != nil {
+		return nil, op.Expected("invalid", err)
 	}
 	cidrs, err := normalizeAllowedCIDRs(in.AllowedCIDRs)
 	if err != nil {
@@ -265,7 +295,7 @@ func (s *Store) CreateKey(ctx context.Context, owner KeyOwner, in KeyCreate) (*K
 	if err != nil {
 		return nil, op.Expected("invalid", err)
 	}
-	allowedRoots, err := normalizeAllowedRoots(in.AllowedRoots, owner.UserID == "")
+	allowedRoots, err := normalizeAllowedRoots(in.AllowedRoots)
 	if err != nil {
 		return nil, op.Expected("invalid", err)
 	}
@@ -277,23 +307,22 @@ func (s *Store) CreateKey(ctx context.Context, owner KeyOwner, in KeyCreate) (*K
 		return nil, op.Fail(err)
 	}
 	defer w.rollback(ctx)
-	principalID, err := s.lockedKeyPrincipal(ctx, w, owner)
-	if err != nil {
-		return nil, op.Reject(err, ErrNotFound, nodes.ErrNotFound)
+	if _, err := s.user(ctx, w.tx, userID); err != nil {
+		return nil, op.Reject(err, ErrNotFound)
 	}
-	prefix := secret.KeyPrefix(s.brand)
+	prefix := secret.UserKeyPrefix(s.brand)
 	key, err := secret.Generate(prefix)
 	if err != nil {
 		return nil, op.Fail(err)
 	}
-	k, err := scanKey(w.tx.QueryRow(ctx, `
-		INSERT INTO api_keys (id, principal_id, name, key_prefix, key_hash, allowed_cidrs, scopes, allowed_roots, expires_at, created_at)
+	k, err := scanUserKey(w.tx.QueryRow(ctx, `
+		INSERT INTO user_api_keys (id, user_id, name, key_prefix, key_hash, allowed_cidrs, scopes, allowed_roots, expires_at, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		RETURNING `+keyColumns,
-		id.New(), principalID, name, secret.DisplayPrefix(key, prefix), secret.Hash(key),
+		RETURNING `+userKeyColumns,
+		id.New(), userID, name, secret.DisplayPrefix(key, prefix), secret.Hash(key),
 		cidrs, scopes, allowedRoots, in.ExpiresAt, s.now().UTC()))
 	if dbx.IsForeignKeyViolation(err) {
-		return nil, op.Expected("not found", ErrNotFound) // the owner went meanwhile
+		return nil, op.Expected("not found", ErrNotFound)
 	}
 	if err != nil {
 		return nil, op.Fail(err)
@@ -306,10 +335,10 @@ func (s *Store) CreateKey(ctx context.Context, owner KeyOwner, in KeyCreate) (*K
 	return k, nil
 }
 
-// UpdateKey changes a live key's name, IP allowlist, scopes, allowed roots,
-// and/or expiry. Editing a revoked key returns 409 KEY_REVOKED.
-func (s *Store) UpdateKey(ctx context.Context, owner KeyOwner, keyID string, patch KeyPatch) (*Key, *Key, error) {
-	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "update_key", dbx.DefaultTimeout)
+// UpdateUserKey changes a live personal key's name, IP allowlist, scopes,
+// allowed roots, and/or expiry. Editing a revoked key returns 409 KEY_REVOKED.
+func (s *Store) UpdateUserKey(ctx context.Context, userID, keyID string, patch UserKeyPatch) (*UserKey, *UserKey, error) {
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "update_user_key", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
 	if patch.Name == nil && patch.AllowedCIDRs == nil && patch.Scopes == nil && patch.AllowedRoots == nil && !patch.ExpiresAtSet {
@@ -341,7 +370,7 @@ func (s *Store) UpdateKey(ctx context.Context, owner KeyOwner, keyID string, pat
 	}
 	var newAllowedRoots []string
 	if patch.AllowedRoots != nil {
-		roots, err := normalizeAllowedRoots(*patch.AllowedRoots, owner.UserID == "")
+		roots, err := normalizeAllowedRoots(*patch.AllowedRoots)
 		if err != nil {
 			return nil, nil, op.Expected("invalid", err)
 		}
@@ -355,16 +384,15 @@ func (s *Store) UpdateKey(ctx context.Context, owner KeyOwner, keyID string, pat
 		return nil, nil, op.Fail(err)
 	}
 	defer w.rollback(ctx)
-	principalID, err := s.lockedKeyPrincipal(ctx, w, owner)
-	if err == nil && !id.Valid(keyID) {
-		err = ErrNotFound
+	if _, err := s.user(ctx, w.tx, userID); err != nil {
+		return nil, nil, op.Reject(err, ErrNotFound)
 	}
-	if err != nil {
-		return nil, nil, op.Reject(err, ErrNotFound, nodes.ErrNotFound)
+	if !id.Valid(keyID) {
+		return nil, nil, op.Expected("not found", ErrNotFound)
 	}
-	before, err := scanKey(w.tx.QueryRow(ctx, `
-		SELECT `+keyColumns+` FROM api_keys WHERE id = $1 AND principal_id = $2 FOR UPDATE
-	`, keyID, principalID))
+	before, err := scanUserKey(w.tx.QueryRow(ctx, `
+		SELECT `+userKeyColumns+` FROM user_api_keys WHERE id = $1 AND user_id = $2 FOR UPDATE
+	`, keyID, userID))
 	if dbx.IsNoRows(err) {
 		return nil, nil, op.Expected("not found", ErrNotFound)
 	}
@@ -394,10 +422,10 @@ func (s *Store) UpdateKey(ctx context.Context, owner KeyOwner, keyID string, pat
 	if patch.ExpiresAtSet {
 		expiresAt = patch.ExpiresAt
 	}
-	after, err := scanKey(w.tx.QueryRow(ctx, `
-		UPDATE api_keys SET name = $3, allowed_cidrs = $4, scopes = $5, allowed_roots = $6, expires_at = $7
-		WHERE id = $1 AND principal_id = $2
-		RETURNING `+keyColumns, keyID, principalID, name, cidrs, scopes, allowedRoots, expiresAt))
+	after, err := scanUserKey(w.tx.QueryRow(ctx, `
+		UPDATE user_api_keys SET name = $3, allowed_cidrs = $4, scopes = $5, allowed_roots = $6, expires_at = $7
+		WHERE id = $1 AND user_id = $2
+		RETURNING `+userKeyColumns, keyID, userID, name, cidrs, scopes, allowedRoots, expiresAt))
 	if err != nil {
 		return nil, nil, op.Fail(err)
 	}
@@ -411,10 +439,10 @@ func (s *Store) UpdateKey(ctx context.Context, owner KeyOwner, keyID string, pat
 	return before, after, nil
 }
 
-// RevokeKey revokes one of the owner's keys. Revoking a revoked key changes
-// nothing: changed is false.
-func (s *Store) RevokeKey(ctx context.Context, owner KeyOwner, keyID string) (*Key, bool, error) {
-	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "revoke_key", dbx.DefaultTimeout)
+// RevokeUserKey revokes one of a user's personal keys. Revoking a revoked key
+// changes nothing: changed is false.
+func (s *Store) RevokeUserKey(ctx context.Context, userID, keyID string) (*UserKey, bool, error) {
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "revoke_user_key", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
 	w, err := s.begin(ctx)
@@ -422,21 +450,20 @@ func (s *Store) RevokeKey(ctx context.Context, owner KeyOwner, keyID string) (*K
 		return nil, false, op.Fail(err)
 	}
 	defer w.rollback(ctx)
-	principalID, err := s.lockedKeyPrincipal(ctx, w, owner)
-	if err == nil && !id.Valid(keyID) {
-		err = ErrNotFound
+	if _, err := s.user(ctx, w.tx, userID); err != nil {
+		return nil, false, op.Reject(err, ErrNotFound)
 	}
-	if err != nil {
-		return nil, false, op.Reject(err, ErrNotFound, nodes.ErrNotFound)
+	if !id.Valid(keyID) {
+		return nil, false, op.Expected("not found", ErrNotFound)
 	}
-	var k Key
+	var k UserKey
 	var changed bool
 	err = w.tx.QueryRow(ctx, `
-		UPDATE api_keys k SET revoked_at = COALESCE(k.revoked_at, $3)
-		FROM (SELECT id, revoked_at FROM api_keys WHERE id = $1 AND principal_id = $2 FOR UPDATE) old
+		UPDATE user_api_keys k SET revoked_at = COALESCE(k.revoked_at, $3)
+		FROM (SELECT id, revoked_at FROM user_api_keys WHERE id = $1 AND user_id = $2 FOR UPDATE) old
 		WHERE k.id = old.id
 		RETURNING k.id, k.name, k.key_prefix, k.allowed_cidrs, k.scopes, k.allowed_roots, k.expires_at, k.created_at, k.revoked_at, old.revoked_at IS NULL
-	`, keyID, principalID, s.now().UTC()).Scan(
+	`, keyID, userID, s.now().UTC()).Scan(
 		&k.ID, &k.Name, &k.KeyPrefix, &k.AllowedCIDRs, &k.Scopes, &k.AllowedRoots, &k.ExpiresAt, &k.CreatedAt, &k.RevokedAt, &changed,
 	)
 	if dbx.IsNoRows(err) {
@@ -445,7 +472,7 @@ func (s *Store) RevokeKey(ctx context.Context, owner KeyOwner, keyID string) (*K
 	if err != nil {
 		return nil, false, op.Fail(err)
 	}
-	normalizeKeySlices(&k)
+	normalizeUserKeySlices(&k)
 	if changed {
 		w.invalidate(lifecycle.InvalidateKey(k.ID))
 	}
@@ -454,4 +481,428 @@ func (s *Store) RevokeKey(ctx context.Context, owner KeyOwner, keyID string) (*K
 	}
 	op.OK("ok")
 	return &k, changed, nil
+}
+
+// --- Org-scoped member keys (member_api_keys) ---
+
+func (s *Store) listMemberKeys(ctx context.Context, memberID string, limit int, startingAfter string) ([]*MemberKey, bool, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT `+memberKeyColumns+` FROM member_api_keys WHERE member_id = $1 AND id > $2 ORDER BY id LIMIT $3
+	`, memberID, startingAfter, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (*MemberKey, error) { return scanMemberKey(r) })
+	if err != nil {
+		return nil, false, err
+	}
+	out, hasMore := dbx.Page(out, limit)
+	return out, hasMore, nil
+}
+
+func (s *Store) validateMemberKeyCreate(in MemberKeyCreate) (string, []string, []string, error) {
+	name, err := normalizeKeyCreateName(in.Name)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	cidrs, err := normalizeAllowedCIDRs(in.AllowedCIDRs)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	scopes, err := normalizeScopes(in.Scopes)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	if in.ExpiresAt != nil && !in.ExpiresAt.After(s.now().UTC()) {
+		return "", nil, nil, errors.FieldError("expires_at", "Expiry must be in the future.")
+	}
+	return name, cidrs, scopes, nil
+}
+
+func (s *Store) insertMemberKey(ctx context.Context, w *write, memberID, name string, cidrs, scopes []string, expiresAt *time.Time) (*MemberKey, error) {
+	prefix := secret.MemberKeyPrefix(s.brand)
+	key, err := secret.Generate(prefix)
+	if err != nil {
+		return nil, err
+	}
+	k, err := scanMemberKey(w.tx.QueryRow(ctx, `
+		INSERT INTO member_api_keys (id, member_id, name, key_prefix, key_hash, allowed_cidrs, scopes, expires_at, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		RETURNING `+memberKeyColumns,
+		id.New(), memberID, name, secret.DisplayPrefix(key, prefix), secret.Hash(key),
+		cidrs, scopes, expiresAt, s.now().UTC()))
+	if dbx.IsForeignKeyViolation(err) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	k.Secret = key
+	return k, nil
+}
+
+type validatedMemberKeyPatch struct {
+	name      *string
+	cidrs     []string
+	scopes    []string
+	patch     MemberKeyPatch
+}
+
+func (s *Store) validateMemberKeyPatch(patch MemberKeyPatch) (*validatedMemberKeyPatch, error) {
+	if patch.Name == nil && patch.AllowedCIDRs == nil && patch.Scopes == nil && !patch.ExpiresAtSet {
+		return nil, errors.FieldError("", "Nothing to update.")
+	}
+	v := &validatedMemberKeyPatch{patch: patch}
+	if patch.Name != nil {
+		n, err := normalizeName(*patch.Name)
+		if err != nil {
+			return nil, err
+		}
+		v.name = &n
+	}
+	if patch.AllowedCIDRs != nil {
+		cidrs, err := normalizeAllowedCIDRs(*patch.AllowedCIDRs)
+		if err != nil {
+			return nil, err
+		}
+		v.cidrs = cidrs
+	}
+	if patch.Scopes != nil {
+		scopes, err := normalizeScopes(*patch.Scopes)
+		if err != nil {
+			return nil, err
+		}
+		v.scopes = scopes
+	}
+	if patch.ExpiresAtSet && patch.ExpiresAt != nil && !patch.ExpiresAt.After(s.now().UTC()) {
+		return nil, errors.FieldError("expires_at", "Expiry must be in the future.")
+	}
+	return v, nil
+}
+
+func (s *Store) applyMemberKeyPatch(ctx context.Context, w *write, memberID, keyID string, v *validatedMemberKeyPatch) (*MemberKey, *MemberKey, error) {
+	if !id.Valid(keyID) {
+		return nil, nil, ErrNotFound
+	}
+	before, err := scanMemberKey(w.tx.QueryRow(ctx, `
+		SELECT `+memberKeyColumns+` FROM member_api_keys WHERE id = $1 AND member_id = $2 FOR UPDATE
+	`, keyID, memberID))
+	if dbx.IsNoRows(err) {
+		return nil, nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if before.RevokedAt != nil {
+		return nil, nil, errors.KeyRevokedError()
+	}
+	name := before.Name
+	if v.name != nil {
+		name = *v.name
+	}
+	cidrs := before.AllowedCIDRs
+	if v.patch.AllowedCIDRs != nil {
+		cidrs = v.cidrs
+	}
+	scopes := before.Scopes
+	if v.patch.Scopes != nil {
+		scopes = v.scopes
+	}
+	expiresAt := before.ExpiresAt
+	if v.patch.ExpiresAtSet {
+		expiresAt = v.patch.ExpiresAt
+	}
+	after, err := scanMemberKey(w.tx.QueryRow(ctx, `
+		UPDATE member_api_keys SET name = $3, allowed_cidrs = $4, scopes = $5, expires_at = $6
+		WHERE id = $1 AND member_id = $2
+		RETURNING `+memberKeyColumns, keyID, memberID, name, cidrs, scopes, expiresAt))
+	if err != nil {
+		return nil, nil, err
+	}
+	if v.patch.AllowedCIDRs != nil || v.patch.Scopes != nil || v.patch.ExpiresAtSet {
+		w.invalidate(lifecycle.InvalidateKey(keyID))
+	}
+	return before, after, nil
+}
+
+func (s *Store) applyMemberKeyRevoke(ctx context.Context, w *write, memberID, keyID string) (*MemberKey, bool, error) {
+	if !id.Valid(keyID) {
+		return nil, false, ErrNotFound
+	}
+	var k MemberKey
+	var changed bool
+	err := w.tx.QueryRow(ctx, `
+		UPDATE member_api_keys k SET revoked_at = COALESCE(k.revoked_at, $3)
+		FROM (SELECT id, revoked_at FROM member_api_keys WHERE id = $1 AND member_id = $2 FOR UPDATE) old
+		WHERE k.id = old.id
+		RETURNING k.id, k.name, k.key_prefix, k.allowed_cidrs, k.scopes, k.expires_at, k.created_at, k.revoked_at, old.revoked_at IS NULL
+	`, keyID, memberID, s.now().UTC()).Scan(
+		&k.ID, &k.Name, &k.KeyPrefix, &k.AllowedCIDRs, &k.Scopes, &k.ExpiresAt, &k.CreatedAt, &k.RevokedAt, &changed,
+	)
+	if dbx.IsNoRows(err) {
+		return nil, false, ErrNotFound
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	normalizeMemberKeySlices(&k)
+	if changed {
+		w.invalidate(lifecycle.InvalidateKey(k.ID))
+	}
+	return &k, changed, nil
+}
+
+// ListMemberKeys returns the keys of a non-removed member (user or service
+// account, active or suspended) in rootID, revoked ones included, id ascending.
+func (s *Store) ListMemberKeys(ctx context.Context, rootID, memberID string, limit int, startingAfter string) ([]*MemberKey, bool, error) {
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "list_member_keys", dbx.DefaultTimeout)
+	defer cancel()
+	defer op.End()
+	if err := s.checkRoot(ctx, rootID); err != nil {
+		return nil, false, op.Reject(err, nodes.ErrNotFound)
+	}
+	m, err := s.getMember(ctx, s.pool, memberID)
+	if err == nil && (m.RootID != rootID || m.Removed) {
+		err = ErrNotFound
+	}
+	if err != nil {
+		return nil, false, op.Reject(err, ErrNotFound)
+	}
+	out, hasMore, err := s.listMemberKeys(ctx, memberID, limit, startingAfter)
+	if err != nil {
+		return nil, false, op.Fail(err)
+	}
+	op.OK("ok")
+	return out, hasMore, nil
+}
+
+// CreateMemberKey mints an org-scoped key for an active, unsuspended user
+// member in rootID. Service accounts manage keys under their owning node.
+func (s *Store) CreateMemberKey(ctx context.Context, rootID, memberID string, in MemberKeyCreate) (*MemberKey, error) {
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "create_member_key", dbx.DefaultTimeout)
+	defer cancel()
+	defer op.End()
+	name, cidrs, scopes, err := s.validateMemberKeyCreate(in)
+	if err != nil {
+		return nil, op.Expected("invalid", err)
+	}
+	w, err := s.begin(ctx)
+	if err != nil {
+		return nil, op.Fail(err)
+	}
+	defer w.rollback(ctx)
+	root, err := s.lockedRoot(ctx, w, rootID)
+	if err != nil {
+		return nil, op.Reject(err, nodes.ErrNotFound)
+	}
+	if err := nodes.Writable(root); err != nil {
+		return nil, op.Reject(err)
+	}
+	m, err := s.lockedMember(ctx, w, memberID)
+	if err == nil && (m.rootID != root.ID || m.removed || m.memberType != MemberTypeUser) {
+		err = ErrNotFound
+	}
+	if err != nil {
+		return nil, op.Reject(err, ErrNotFound)
+	}
+	if m.suspended {
+		return nil, op.Expected("suspended", errors.FieldError("member_id", "A suspended member's keys can't be created."))
+	}
+	k, err := s.insertMemberKey(ctx, w, m.id, name, cidrs, scopes, in.ExpiresAt)
+	if err != nil {
+		return nil, op.Reject(err, ErrNotFound)
+	}
+	if err := w.commit(ctx); err != nil {
+		return nil, op.Fail(err)
+	}
+	op.OK("created")
+	return k, nil
+}
+
+// UpdateMemberKey changes a live member key's name, IP allowlist, scopes,
+// and/or expiry for an active, unsuspended user member in rootID.
+func (s *Store) UpdateMemberKey(ctx context.Context, rootID, memberID, keyID string, patch MemberKeyPatch) (*MemberKey, *MemberKey, error) {
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "update_member_key", dbx.DefaultTimeout)
+	defer cancel()
+	defer op.End()
+	v, err := s.validateMemberKeyPatch(patch)
+	if err != nil {
+		return nil, nil, op.Expected("invalid", err)
+	}
+	w, err := s.begin(ctx)
+	if err != nil {
+		return nil, nil, op.Fail(err)
+	}
+	defer w.rollback(ctx)
+	root, err := s.lockedRoot(ctx, w, rootID)
+	if err != nil {
+		return nil, nil, op.Reject(err, nodes.ErrNotFound)
+	}
+	if err := nodes.Writable(root); err != nil {
+		return nil, nil, op.Reject(err)
+	}
+	m, err := s.lockedMember(ctx, w, memberID)
+	if err == nil && (m.rootID != root.ID || m.removed || m.memberType != MemberTypeUser) {
+		err = ErrNotFound
+	}
+	if err != nil {
+		return nil, nil, op.Reject(err, ErrNotFound)
+	}
+	if m.suspended {
+		return nil, nil, op.Expected("suspended", errors.FieldError("member_id", "A suspended member's keys can't be updated."))
+	}
+	before, after, err := s.applyMemberKeyPatch(ctx, w, m.id, keyID, v)
+	if err != nil {
+		return nil, nil, op.Reject(err, ErrNotFound)
+	}
+	if err := w.commit(ctx); err != nil {
+		return nil, nil, op.Fail(err)
+	}
+	op.OK("ok")
+	return before, after, nil
+}
+
+// RevokeMemberKey revokes a key belonging to any non-removed member (user or
+// service account, active or suspended) in rootID.
+func (s *Store) RevokeMemberKey(ctx context.Context, rootID, memberID, keyID string) (*MemberKey, bool, error) {
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "revoke_member_key", dbx.DefaultTimeout)
+	defer cancel()
+	defer op.End()
+	w, err := s.begin(ctx)
+	if err != nil {
+		return nil, false, op.Fail(err)
+	}
+	defer w.rollback(ctx)
+	root, err := s.lockedRoot(ctx, w, rootID)
+	if err != nil {
+		return nil, false, op.Reject(err, nodes.ErrNotFound)
+	}
+	if err := nodes.Writable(root); err != nil {
+		return nil, false, op.Reject(err)
+	}
+	m, err := s.lockedMember(ctx, w, memberID)
+	if err == nil && (m.rootID != root.ID || m.removed) {
+		err = ErrNotFound
+	}
+	if err != nil {
+		return nil, false, op.Reject(err, ErrNotFound)
+	}
+	k, changed, err := s.applyMemberKeyRevoke(ctx, w, m.id, keyID)
+	if err != nil {
+		return nil, false, op.Reject(err, ErrNotFound)
+	}
+	if err := w.commit(ctx); err != nil {
+		return nil, false, op.Fail(err)
+	}
+	op.OK("ok")
+	return k, changed, nil
+}
+
+// --- Service account keys (backed by member_api_keys, node-scoped) ---
+
+// ListServiceAccountKeys returns a service account's keys, revoked ones
+// included, id ascending.
+func (s *Store) ListServiceAccountKeys(ctx context.Context, nodeID, memberID string, limit int, startingAfter string) ([]*MemberKey, bool, error) {
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "list_service_account_keys", dbx.DefaultTimeout)
+	defer cancel()
+	defer op.End()
+	if _, _, err := s.serviceAccount(ctx, s.pool, nodeID, memberID); err != nil {
+		return nil, false, op.Reject(err, ErrNotFound)
+	}
+	out, hasMore, err := s.listMemberKeys(ctx, memberID, limit, startingAfter)
+	if err != nil {
+		return nil, false, op.Fail(err)
+	}
+	op.OK("ok")
+	return out, hasMore, nil
+}
+
+// CreateServiceAccountKey mints a key for a service account that belongs to nodeID.
+func (s *Store) CreateServiceAccountKey(ctx context.Context, nodeID, memberID string, in MemberKeyCreate) (*MemberKey, error) {
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "create_service_account_key", dbx.DefaultTimeout)
+	defer cancel()
+	defer op.End()
+	name, cidrs, scopes, err := s.validateMemberKeyCreate(in)
+	if err != nil {
+		return nil, op.Expected("invalid", err)
+	}
+	w, err := s.begin(ctx)
+	if err != nil {
+		return nil, op.Fail(err)
+	}
+	defer w.rollback(ctx)
+	if _, err := s.nodes.LockedWritable(ctx, w.tx, nodeID); err != nil {
+		return nil, op.Reject(err, nodes.ErrNotFound)
+	}
+	if _, _, err := s.serviceAccount(ctx, w.tx, nodeID, memberID); err != nil {
+		return nil, op.Reject(err, ErrNotFound)
+	}
+	k, err := s.insertMemberKey(ctx, w, memberID, name, cidrs, scopes, in.ExpiresAt)
+	if err != nil {
+		return nil, op.Reject(err, ErrNotFound)
+	}
+	if err := w.commit(ctx); err != nil {
+		return nil, op.Fail(err)
+	}
+	op.OK("created")
+	return k, nil
+}
+
+// UpdateServiceAccountKey changes a live service account key's name, IP
+// allowlist, scopes, and/or expiry.
+func (s *Store) UpdateServiceAccountKey(ctx context.Context, nodeID, memberID, keyID string, patch MemberKeyPatch) (*MemberKey, *MemberKey, error) {
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "update_service_account_key", dbx.DefaultTimeout)
+	defer cancel()
+	defer op.End()
+	v, err := s.validateMemberKeyPatch(patch)
+	if err != nil {
+		return nil, nil, op.Expected("invalid", err)
+	}
+	w, err := s.begin(ctx)
+	if err != nil {
+		return nil, nil, op.Fail(err)
+	}
+	defer w.rollback(ctx)
+	if _, err := s.nodes.LockedWritable(ctx, w.tx, nodeID); err != nil {
+		return nil, nil, op.Reject(err, nodes.ErrNotFound)
+	}
+	if _, _, err := s.serviceAccount(ctx, w.tx, nodeID, memberID); err != nil {
+		return nil, nil, op.Reject(err, ErrNotFound)
+	}
+	before, after, err := s.applyMemberKeyPatch(ctx, w, memberID, keyID, v)
+	if err != nil {
+		return nil, nil, op.Reject(err, ErrNotFound)
+	}
+	if err := w.commit(ctx); err != nil {
+		return nil, nil, op.Fail(err)
+	}
+	op.OK("ok")
+	return before, after, nil
+}
+
+// RevokeServiceAccountKey revokes one of a service account's keys.
+func (s *Store) RevokeServiceAccountKey(ctx context.Context, nodeID, memberID, keyID string) (*MemberKey, bool, error) {
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "revoke_service_account_key", dbx.DefaultTimeout)
+	defer cancel()
+	defer op.End()
+	w, err := s.begin(ctx)
+	if err != nil {
+		return nil, false, op.Fail(err)
+	}
+	defer w.rollback(ctx)
+	if _, err := s.nodes.LockedWritable(ctx, w.tx, nodeID); err != nil {
+		return nil, false, op.Reject(err, nodes.ErrNotFound)
+	}
+	if _, _, err := s.serviceAccount(ctx, w.tx, nodeID, memberID); err != nil {
+		return nil, false, op.Reject(err, ErrNotFound)
+	}
+	k, changed, err := s.applyMemberKeyRevoke(ctx, w, memberID, keyID)
+	if err != nil {
+		return nil, false, op.Reject(err, ErrNotFound)
+	}
+	if err := w.commit(ctx); err != nil {
+		return nil, false, op.Fail(err)
+	}
+	op.OK("ok")
+	return k, changed, nil
 }

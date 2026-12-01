@@ -76,6 +76,8 @@ type AdmitNode struct {
 type AdmitResponse struct {
 	Valid            bool        `json:"valid"`
 	KeyID            *string     `json:"key_id"`
+	KeyType          *string     `json:"key_type"`
+	UserCredential   bool        `json:"user_credential"`
 	AllowedCIDRs     []string    `json:"allowed_cidrs"`
 	RootAllowedCIDRs []string    `json:"root_allowed_cidrs"`
 	Nodes            []AdmitNode `json:"nodes"`
@@ -127,6 +129,8 @@ func admitResponse(a *Admitted) AdmitResponse {
 	out := AdmitResponse{
 		Valid:            a.Valid,
 		KeyID:            nullable(a.KeyID),
+		KeyType:          nullable(a.KeyType),
+		UserCredential:   a.UserCredential,
 		AllowedCIDRs:     a.AllowedCIDRs,
 		RootAllowedCIDRs: a.RootAllowedCIDRs,
 		Nodes:            make([]AdmitNode, 0, len(a.Nodes)),

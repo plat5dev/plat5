@@ -75,6 +75,7 @@ func (h *Handler) ListChildren(c fiber.Ctx) error {
 
 type PatchSecurityPolicyRequest struct {
 	AllowPersonalKeys *bool            `json:"allow_personal_keys"`
+	AllowMemberKeys   *bool            `json:"allow_member_keys"`
 	AllowedCIDRs      httpx.PatchField `json:"allowed_cidrs"`
 	RequiredIdPClaims httpx.PatchField `json:"required_idp_claims"`
 }
@@ -94,6 +95,7 @@ func (h *Handler) PatchSecurityPolicy(c fiber.Ctx) error {
 	}
 	var patch SecurityPolicyPatch
 	patch.AllowPersonalKeys = req.AllowPersonalKeys
+	patch.AllowMemberKeys = req.AllowMemberKeys
 	if req.AllowedCIDRs.Set {
 		patch.AllowedCIDRsSet = true
 		cidrs, err := httpx.DecodePatch[[]string](req.AllowedCIDRs, "allowed_cidrs")
@@ -121,6 +123,9 @@ func (h *Handler) PatchSecurityPolicy(c fiber.Ctx) error {
 	d := auditx.Details{}
 	if before.AllowPersonalKeys != after.AllowPersonalKeys {
 		d["allow_personal_keys"] = auditx.Change{From: before.AllowPersonalKeys, To: after.AllowPersonalKeys}
+	}
+	if before.AllowMemberKeys != after.AllowMemberKeys {
+		d["allow_member_keys"] = auditx.Change{From: before.AllowMemberKeys, To: after.AllowMemberKeys}
 	}
 	if !slices.Equal(before.AllowedCIDRs, after.AllowedCIDRs) {
 		d["allowed_cidrs"] = auditx.Change{From: before.AllowedCIDRs, To: after.AllowedCIDRs}

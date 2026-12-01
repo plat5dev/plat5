@@ -299,7 +299,10 @@ func TestMembership(t *testing.T) {
 	e.expect(e.call("GET", "/nodes/"+p.ID+"/memberships/nope", "", ""), 404, "malformed member")
 }
 
-var keyRe = regexp.MustCompile(`^plat5-k-2-[A-Za-z0-9_-]{43}$`)
+var (
+	userKeyRe   = regexp.MustCompile(`^plat5-uk-1-[A-Za-z0-9_-]{43}$`)
+	memberKeyRe = regexp.MustCompile(`^plat5-mk-1-[A-Za-z0-9_-]{43}$`)
+)
 
 func TestServiceAccountsAndKeys(t *testing.T) {
 	e := setup(t)
@@ -349,7 +352,7 @@ func TestServiceAccountsAndKeys(t *testing.T) {
 	r = e.call("POST", "/nodes/"+p.ID+"/service-accounts/"+sa+"/keys", "", ``)
 	e.expect(r, 201, "key")
 	secret, keyID := r.str("key"), r.str("id")
-	if !keyRe.MatchString(secret) || r.str("name") != "Unnamed key" || r.str("key_prefix") != secret[:len("plat5-k-2-")+4] || !id.Valid(keyID) {
+	if !memberKeyRe.MatchString(secret) || r.str("name") != "Unnamed key" || r.str("key_prefix") != secret[:len("plat5-mk-1-")+4] || !id.Valid(keyID) {
 		t.Fatalf("key %v", r.body)
 	}
 	if !strings.Contains(r.headers[auditx.Header], keyID) || strings.Contains(r.headers[auditx.Header], secret) {
@@ -359,7 +362,7 @@ func TestServiceAccountsAndKeys(t *testing.T) {
 	if keys := r.list("keys"); len(keys) != 1 || keys[0]["key"] != nil {
 		t.Fatalf("list keys %v", keys)
 	}
-	if n := e.count(`SELECT count(*) FROM api_keys WHERE key_hash = encode(sha256($1::bytea), 'hex')`, secret); n != 1 {
+	if n := e.count(`SELECT count(*) FROM member_api_keys WHERE key_hash = encode(sha256($1::bytea), 'hex')`, secret); n != 1 {
 		t.Fatal("key not stored as its hash")
 	}
 	e.expect(e.call("DELETE", "/nodes/"+p.ID+"/service-accounts/"+sa+"/keys/"+keyID, "", ""), 204, "revoke")
@@ -382,7 +385,7 @@ func TestServiceAccountsAndKeys(t *testing.T) {
 		t.Fatalf("events %v", got)
 	}
 	if e.count(`SELECT count(*) FROM principals WHERE kind = 'service_account' AND node_id = $1`, p.ID) != 0 ||
-		e.count(`SELECT count(*) FROM api_keys a JOIN members m ON m.principal_id = a.principal_id WHERE m.id = $1`, sa) != 0 {
+		e.count(`SELECT count(*) FROM member_api_keys WHERE member_id = $1`, sa) != 0 {
 		t.Fatal("principal or keys left behind")
 	}
 	r = e.call("GET", "/nodes/"+org.ID+"/members/"+sa, "", "")
@@ -443,7 +446,7 @@ func TestUsers(t *testing.T) {
 	// Personal keys.
 	r = e.call("POST", "/users/"+dana+"/keys", "", `{"name": "laptop"}`)
 	e.expect(r, 201, "personal key")
-	if !keyRe.MatchString(r.str("key")) {
+	if !userKeyRe.MatchString(r.str("key")) {
 		t.Fatal(r.str("key"))
 	}
 	k := r.str("id")
@@ -519,4 +522,66 @@ func TestDeleteAccountRace(t *testing.T) {
 			t.Fatalf("tree events %v, want %v", got, want)
 		}
 	}
+}
+
+func TestMemberKeysLifecycle(t *testing.T) {
+	e := setup(t)
+	org, aliceM := e.org(e.person("alice"), "Gruow")
+	folder := e.child(org, "folder", "Apps")
+	bobM := e.join(org, "bob", "developer")
+	saM, _ := e.serviceAccount(folder, "viewer")
+
+	// Root-only route: child node is 404.
+	e.expect(e.call("GET", "/nodes/"+folder.ID+"/members/"+bobM+"/keys", "", ""), 404, "child node")
+
+	// Create, list, patch, revoke for a user member.
+	r := e.call("POST", "/nodes/"+org.ID+"/members/"+bobM+"/keys", "", `{"name": "org-bot", "scopes": ["project:read"]}`)
+	e.expect(r, 201, "create member key")
+	secret, keyID := r.str("key"), r.str("id")
+	if !memberKeyRe.MatchString(secret) || r.str("name") != "org-bot" || r.str("key_prefix") != secret[:len("plat5-mk-1-")+4] {
+		t.Fatalf("member key %v", r.body)
+	}
+	if _, hasRoots := r.body["allowed_roots"]; hasRoots {
+		t.Fatalf("member key must not return allowed_roots: %v", r.body)
+	}
+	// allowed_roots is rejected on member keys (422).
+	e.expect(e.call("POST", "/nodes/"+org.ID+"/members/"+bobM+"/keys", "", `{"allowed_roots": ["`+org.ID+`"]}`), 422, "allowed_roots rejected")
+
+	// Patch live key.
+	r = e.call("PATCH", "/nodes/"+org.ID+"/members/"+bobM+"/keys/"+keyID, "", `{"name": "renamed-bot"}`)
+	e.expect(r, 200, "patch member key")
+	if r.str("name") != "renamed-bot" {
+		t.Fatalf("patched name: %v", r.body)
+	}
+
+	// Suspended member: GET/DELETE work, POST/PATCH return 422.
+	e.expect(e.call("PATCH", "/nodes/"+org.ID+"/members/"+bobM+"/status", "", `{"status": "suspended"}`), 200, "suspend bob")
+	e.expect(e.call("POST", "/nodes/"+org.ID+"/members/"+bobM+"/keys", "", `{"name": "blocked"}`), 422, "create on suspended")
+	e.expect(e.call("PATCH", "/nodes/"+org.ID+"/members/"+bobM+"/keys/"+keyID, "", `{"name": "blocked"}`), 422, "patch on suspended")
+	e.expect(e.call("GET", "/nodes/"+org.ID+"/members/"+bobM+"/keys", "", ""), 200, "list on suspended")
+	e.expect(e.call("DELETE", "/nodes/"+org.ID+"/members/"+bobM+"/keys/"+keyID, "", ""), 204, "revoke on suspended")
+	e.expect(e.call("PATCH", "/nodes/"+org.ID+"/members/"+bobM+"/status", "", `{"status": "active"}`), 200, "reactivate bob")
+
+	// Service account member: GET and DELETE work via /members/{id}/keys; POST and PATCH are 404.
+	e.expect(e.call("POST", "/nodes/"+org.ID+"/members/"+saM+"/keys", "", `{"name": "nope"}`), 404, "post on sa member")
+	saKeys := e.call("GET", "/nodes/"+org.ID+"/members/"+saM+"/keys", "", "")
+	e.expect(saKeys, 200, "list sa keys via member route")
+	if len(saKeys.list("keys")) != 1 {
+		t.Fatalf("expected 1 sa key, got %v", saKeys.list("keys"))
+	}
+	saKeyID := saKeys.list("keys")[0]["id"].(string)
+	e.expect(e.call("PATCH", "/nodes/"+org.ID+"/members/"+saM+"/keys/"+saKeyID, "", `{"name": "nope"}`), 404, "patch on sa member")
+	e.expect(e.call("DELETE", "/nodes/"+org.ID+"/members/"+saM+"/keys/"+saKeyID, "", ""), 204, "revoke sa key via member route")
+
+	// Removing a user member deletes its member_api_keys rows.
+	e.expect(e.call("POST", "/nodes/"+org.ID+"/members/"+bobM+"/keys", "", `{"name": "live-bot"}`), 201, "live key before remove")
+	if e.count(`SELECT count(*) FROM member_api_keys WHERE member_id = $1`, bobM) != 2 {
+		t.Fatal("expected 2 member_api_keys before removal")
+	}
+	e.expect(e.call("DELETE", "/nodes/"+org.ID+"/members/"+bobM, "", ""), 204, "remove bob")
+	if e.count(`SELECT count(*) FROM member_api_keys WHERE member_id = $1`, bobM) != 0 {
+		t.Fatal("member_api_keys must be deleted on member removal")
+	}
+	e.expect(e.call("GET", "/nodes/"+org.ID+"/members/"+bobM+"/keys", "", ""), 404, "removed member keys")
+	_ = aliceM
 }

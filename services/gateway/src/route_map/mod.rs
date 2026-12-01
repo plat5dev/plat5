@@ -45,6 +45,8 @@ pub struct RouteDoc {
     pub audit: bool,
     pub allow_deleted: bool,
     #[serde(default)]
+    pub user_credential: bool,
+    #[serde(default)]
     pub resource: Option<RouteResourceDoc>,
 }
 
@@ -185,6 +187,7 @@ pub struct Route {
     pub policies: Vec<Policy>,
     pub audit: bool,
     pub allow_deleted: bool,
+    pub user_credential: bool,
     pub resource: Option<RouteResource>,
     pub timeouts: Timeouts,
     pub max_body_bytes: u64,
@@ -477,6 +480,7 @@ fn build_route(
             policies,
             audit: doc.audit,
             allow_deleted: doc.allow_deleted,
+            user_credential: doc.user_credential,
             resource,
             timeouts,
             max_body_bytes: service.max_body_bytes,

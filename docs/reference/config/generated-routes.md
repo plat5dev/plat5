@@ -85,6 +85,8 @@ Tenancy, tree, members, service accounts, invites, security policy, and user rou
 | `K` | `/restore` | `POST` `<p>:delete`, with `allow_deleted: true` | `/nodes/{K.id}/restore` |
 | `P`, for a `K` that isn't a root | `<collection>` | `GET` `any_member`, [filtered](../../concepts/access.md#lists); `POST` `<p>:create` | `/nodes/{P.id}/children/K` |
 | `K`, a root | `/membership` | `DELETE` `any_member` (leave the tree) | `/nodes/{K.id}/members/{member.id}` |
+| `K`, a root | `/membership/keys` | `GET`, `POST` `any_member` (`user_credential: true`) | `/nodes/{K.id}/members/{member.id}/keys` |
+| `K`, a root | `/membership/keys/{key_id}` | `PATCH`, `DELETE` `any_member` (`user_credential: true`) | `/nodes/{K.id}/members/{member.id}/keys/{key_id}` |
 | `K` | `/service-accounts` | `GET` `<p>:bindings:read`; `POST` `<p>:bindings:write` | `/nodes/{K.id}/service-accounts` |
 | `K` | `/service-accounts/{service_account_id}` | `GET` `<p>:bindings:read`; `PATCH`, `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/service-accounts/{service_account_id}` |
 | `K` | `/service-accounts/{service_account_id}/keys` | `GET`, `POST` `<p>:bindings:write` | `/nodes/{K.id}/service-accounts/{service_account_id}/keys` |
@@ -95,6 +97,8 @@ Tenancy, tree, members, service accounts, invites, security policy, and user rou
 | `K`, a root | `/members` | `GET` `<p>:bindings:read` | `/nodes/{K.id}/members` |
 | `K`, a root | `/members/{member_id}` | `GET` `any_member`; `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/members/{member_id}` |
 | `K`, a root | `/members/{member_id}/status` | `PATCH` `<p>:bindings:write` | `/nodes/{K.id}/members/{member_id}/status` |
+| `K`, a root | `/members/{member_id}/keys` | `GET` `<p>:bindings:read` | `/nodes/{K.id}/members/{member_id}/keys` |
+| `K`, a root | `/members/{member_id}/keys/{key_id}` | `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/members/{member_id}/keys/{key_id}` |
 | `user`, for a root `K` | `<collection>` | `POST` | `/roots/K` |
 | `user` | `/user` | `GET`, `PATCH`, `DELETE` | `/users/{user.id}` |
 | `user` | `/user/nodes` | `GET` | `/users/{user.id}/nodes` |

@@ -121,16 +121,16 @@ func TestAdmit(t *testing.T) {
 	// dave: a person in no tree. frank: suspended, with a personal key.
 	dave := e.person("dave")
 	frank := e.person("frank")
-	frankKey := e.key(members.KeyOwner{UserID: frank})
+	frankKey := e.userKey(frank)
 	if _, _, err := e.members.SetStatus(e.ctx, frank, members.StatusSuspended); err != nil {
 		t.Fatal(err)
 	}
-	aliceKey := e.key(members.KeyOwner{UserID: alice})
-	revoked, err := e.members.CreateKey(e.ctx, members.KeyOwner{UserID: alice}, members.KeyCreate{Name: "revoked"})
+	aliceKey := e.userKey(alice)
+	revoked, err := e.members.CreateUserKey(e.ctx, alice, members.UserKeyCreate{Name: "revoked"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := e.members.RevokeKey(e.ctx, members.KeyOwner{UserID: alice}, revoked.ID); err != nil {
+	if _, _, err := e.members.RevokeUserKey(e.ctx, alice, revoked.ID); err != nil {
 		t.Fatal(err)
 	}
 	// A service account that belongs to web with developer there, and one that
@@ -145,16 +145,16 @@ func TestAdmit(t *testing.T) {
 	}
 	e.exec(`UPDATE nodes SET status = 'purged' WHERE id = $1`, gone.ID)
 	var aliceKeyID string
-	if err := e.pool.QueryRow(e.ctx, `SELECT k.id FROM api_keys k JOIN principals p ON p.id = k.principal_id WHERE p.user_id = $1 AND k.revoked_at IS NULL`, alice).Scan(&aliceKeyID); err != nil {
+	if err := e.pool.QueryRow(e.ctx, `SELECT id FROM user_api_keys WHERE user_id = $1 AND revoked_at IS NULL`, alice).Scan(&aliceKeyID); err != nil {
 		t.Fatal(err)
 	}
 
 	var saKeyID string
-	if err := e.pool.QueryRow(e.ctx, `SELECT id FROM api_keys WHERE key_hash = $1`, secret.Hash(saKey)).Scan(&saKeyID); err != nil {
+	if err := e.pool.QueryRow(e.ctx, `SELECT id FROM member_api_keys WHERE key_hash = $1`, secret.Hash(saKey)).Scan(&saKeyID); err != nil {
 		t.Fatal(err)
 	}
 
-	unknownKey := "plat5-k-2-" + strings.Repeat("A", 43)
+	unknownKey := "plat5-uk-1-" + strings.Repeat("A", 43)
 	read := []string{"project:read"}
 	write := []string{"project:write"}
 	org := func(ref string) []string { return []string{"organization", ref} }
@@ -181,7 +181,7 @@ func TestAdmit(t *testing.T) {
 		// valid: false → 401
 		{"unknown key", keyBody(unknownKey, webChain...), read, want{status: 401}},
 		{"a value identity can't read", keyBody("not a key", webChain...), read, want{status: 401}},
-		{"key of another brand", keyBody("acme-k-2-"+strings.Repeat("A", 43), webChain...), read, want{status: 401}},
+		{"key of another brand", keyBody("acme-uk-1-"+strings.Repeat("A", 43), webChain...), read, want{status: 401}},
 		{"revoked key", keyBody(revoked.Secret, webChain...), read, want{status: 401}},
 		{"suspended person's key", keyBody(frankKey, org("gruow")...), "any_member", want{status: 401}},
 		{"suspended person's token", idpBody("frank"), nil, want{status: 401}},

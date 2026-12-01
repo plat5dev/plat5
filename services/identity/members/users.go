@@ -145,7 +145,7 @@ func (s *Store) SetStatus(ctx context.Context, userID, status string) (string, *
 		for _, mid := range memberIDs {
 			w.invalidate(lifecycle.InvalidateMember(mid))
 		}
-		kRows, err := w.tx.Query(ctx, `SELECT id FROM api_keys WHERE principal_id = $1 AND revoked_at IS NULL`, u.principalID)
+		kRows, err := w.tx.Query(ctx, `SELECT id FROM user_api_keys WHERE user_id = $1 AND revoked_at IS NULL`, u.ID)
 		if err != nil {
 			return "", nil, op.Fail(err)
 		}
@@ -155,6 +155,19 @@ func (s *Store) SetStatus(ctx context.Context, userID, status string) (string, *
 		}
 		for _, kid := range keyIDs {
 			w.invalidate(lifecycle.InvalidateKey(kid))
+		}
+		if len(memberIDs) > 0 {
+			mkRows, err := w.tx.Query(ctx, `SELECT id FROM member_api_keys WHERE member_id = ANY($1) AND revoked_at IS NULL`, memberIDs)
+			if err != nil {
+				return "", nil, op.Fail(err)
+			}
+			mKeyIDs, err := pgx.CollectRows(mkRows, pgx.RowTo[string])
+			if err != nil {
+				return "", nil, op.Fail(err)
+			}
+			for _, kid := range mKeyIDs {
+				w.invalidate(lifecycle.InvalidateKey(kid))
+			}
 		}
 	}
 	if err := w.commit(ctx); err != nil {
@@ -330,7 +343,7 @@ func (s *Store) deleteAccountOnce(ctx context.Context, userID string) (string, b
 			return "", false, err
 		}
 	}
-	keyRows, err := w.tx.Query(ctx, `SELECT id FROM api_keys WHERE principal_id = $1 AND revoked_at IS NULL`, u.principalID)
+	keyRows, err := w.tx.Query(ctx, `SELECT id FROM user_api_keys WHERE user_id = $1 AND revoked_at IS NULL`, u.ID)
 	if err != nil {
 		return "", false, err
 	}

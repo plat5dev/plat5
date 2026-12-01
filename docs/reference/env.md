@@ -59,7 +59,7 @@ Ready is **503** unless Postgres answers and every issuer configured in `AUTH_CO
 | `INTERNAL_PORT` | `3001` | `/health/*`, `/metrics`, admit, admit invalidations, plan counts, lifecycle log, access evaluation and resource search |
 | `DATABASE_URL` | required | Postgres; schema `identity` |
 | `CONTROL_PLANE_URL` | required | Control-plane internal URL (`/internal/identity`); public port waits for first config, `/health/*` binds immediately |
-| `SECRET_BRAND` | `plat5` | Prefix on minted API keys (`{brand}-k-2-…`) and invite tokens (`{brand}-i-1-…`); empty-but-set refuses boot |
+| `SECRET_BRAND` | `plat5` | Prefix on minted user keys (`{brand}-uk-1-…`), member keys (`{brand}-mk-1-…`), and invite tokens (`{brand}-i-1-…`); empty-but-set refuses boot |
 | `AUTHORIZER_URL` | unset | Optional base URL of an external OpenID AuthZEN 1.0 PDP (`http://` or `https://`). Required whenever the active config enables `authorizer: { mode: authzen }` |
 | `AUTHORIZER_TOKEN` | unset | Optional bearer token sent as `Authorization: Bearer <value>` to `AUTHORIZER_URL`. Refuses boot if non-empty without `AUTHORIZER_URL` |
 | `AUTHORIZER_TIMEOUT` | `2s` | HTTP timeout for each AuthZEN call (`>= 1s`) |

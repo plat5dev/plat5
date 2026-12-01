@@ -22,7 +22,12 @@ const MAX_NAME_CHARS: usize = 128;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthType {
     Jwt,
+    /// Pre-admit key token (format unknown until identity answers).
     ApiKey,
+    /// Personal user API key (`{brand}-uk-1-...`).
+    UserKey,
+    /// Org-scoped member API key (`{brand}-mk-1-...`, user member or service account).
+    MemberKey,
 }
 
 impl AuthType {
@@ -30,6 +35,16 @@ impl AuthType {
         match self {
             AuthType::Jwt => "jwt",
             AuthType::ApiKey => "apikey",
+            AuthType::UserKey => "user_key",
+            AuthType::MemberKey => "member_key",
+        }
+    }
+
+    pub fn from_key_type(key_type: Option<&str>, fallback: AuthType) -> AuthType {
+        match key_type {
+            Some("user_key") => AuthType::UserKey,
+            Some("member_key") => AuthType::MemberKey,
+            _ => fallback,
         }
     }
 }

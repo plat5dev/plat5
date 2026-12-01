@@ -67,7 +67,9 @@ Available whenever `roles` is configured (`roles` only or `authorizer` + `roles`
 | `POST` | `/nodes/{root_id}/members` | `{ idp: { issuer, subject }, role? }`. Resolves the user, creating them if the subject is new. When `roles` is configured (`roles` only or `authorizer` + `roles`), `role` is required and bound at the root; when `authorizer` is used without `roles`, `role` must be omitted (**422** if passed). **409** if already a member. Returns the member, **201** |
 | `GET` | `/nodes/{root_id}/members/{member_id}` | [Member](#member). A removed member answers with `status: removed`. **404** if not in this tree |
 | `PATCH` | `/nodes/{root_id}/members/{member_id}/status` | `{ status: active \| suspended }`. Reversibly suspends or reactivates a member within this tree without deleting bindings or rotating `member_id`. **422** on a removed member. Returns the member |
-| `DELETE` | `/nodes/{root_id}/members/{member_id}` | Remove a `user` or `service_account` member: bindings and group memberships deleted, `member.removed` emitted. For a `service_account` member, also deletes its service account and keys (same effect as deleting the service account). Final. **204**; already removed: **204**, no change |
+| `DELETE` | `/nodes/{root_id}/members/{member_id}` | Remove a `user` or `service_account` member: bindings, group memberships, and member API keys deleted, `member.removed` emitted. For a `service_account` member, also deletes its service account (same effect as deleting the service account). Final. **204**; already removed: **204**, no change |
+| `GET`, `POST` | `/nodes/{root_id}/members/{member_id}/keys` | Org-scoped [member keys](#key) (`{brand}-mk-1-…`), revoked ones included. `GET` works on active or suspended members (`user` or `service_account`). `POST { name?, allowed_cidrs?, scopes?, expires_at?, expires_in? }` mints a key for an active, unsuspended `user` member (**422** if suspended, **404** if removed or `service_account`) and returns the one-time secret in `"key"`, **201** |
+| `PATCH`, `DELETE` | `/nodes/{root_id}/members/{member_id}/keys/{key_id}` | `PATCH { name?, allowed_cidrs?, scopes?, expires_at?, expires_in? }` updates a live key on an active, unsuspended `user` member (**409** `KEY_REVOKED` if revoked, **422** if suspended, **404** if removed or `service_account`). `DELETE` revokes a key on any active or suspended member (`user` or `service_account`), **204** |
 | `GET` | `/members/{member_id}/user` | The [user](#user) behind a `user` member, removed members included. **404** for a `service_account` member or a deleted account |
 
 ## Users
@@ -82,7 +84,7 @@ End users, by user id. Not behind any generated public route except the caller's
 | `DELETE` | `/users/{user_id}` | [Delete the account](../../concepts/lifecycle.md#deleting-an-account). **204**; already deleted: **204** |
 | `PATCH` | `/users/{user_id}/status` | `{ status: active \| suspended }` |
 | `GET` | `/users/{user_id}/nodes` | `?kind=` across every tree (omitted: every kind), [filtered](../../concepts/access.md#lists) to what the user can read. `?status=deleted` for deleted ones. Nodes |
-| `GET`, `POST` | `/users/{user_id}/keys` | The user's personal [keys](#key). `POST { name?, allowed_cidrs?, scopes?, allowed_roots?, expires_at?, expires_in? }` returns the one-time secret in `"key"` (`"{brand}-k-2-…"`), **201** |
+| `GET`, `POST` | `/users/{user_id}/keys` | The user's personal [user keys](#key). `POST { name?, allowed_cidrs?, scopes?, allowed_roots?, expires_at?, expires_in? }` returns the one-time secret in `"key"` (`"{brand}-uk-1-…"`), **201** |
 | `PATCH` | `/users/{user_id}/keys/{key_id}` | `{ name?, allowed_cidrs?, scopes?, allowed_roots?, expires_at?, expires_in? }`, at least one required. `[]` or `null` clears list fields; `expires_at: null` clears expiry. Returns the key |
 | `DELETE` | `/users/{user_id}/keys/{key_id}` | Revoke. **204**, again **204** |
 | `POST` | `/users/{user_id}/invites/redeem` | `{ token }`. **200** `{ member_id, node }`: the user's member in the invite's tree, and the root [node](#node) |
@@ -94,8 +96,8 @@ End users, by user id. Not behind any generated public route except the caller's
 | `GET` | `/nodes/{node_id}/service-accounts` | [Service accounts](#service-account) that belong to this node |
 | `POST` | `/nodes/{node_id}/service-accounts` | `{ name, role? }`. One transaction: service account, member (`type: "service_account"`) in the node's tree, `member.created`, and (when `roles` is configured, where `role` is required) binding at the node. In full-external `authorizer` mode (without `roles`), `role` must be omitted (**422** if passed). Returns the service account, **201** |
 | `GET`, `PATCH`, `DELETE` | `/nodes/{node_id}/service-accounts/{service_account_id}` | Addressed by its member id. **404** if it doesn't belong to this node. `PATCH { name }`. Delete, **204**: the service account and its keys are deleted and the member removed with `member.removed`; a lookup shows the removed member with no name. Already deleted: **204** |
-| `GET`, `POST` | `/nodes/{node_id}/service-accounts/{service_account_id}/keys` | [Keys](#key), revoked ones included. `POST { name?, allowed_cidrs?, scopes?, expires_at?, expires_in? }` returns the one-time secret in `"key"` (`"{brand}-k-2-…"`), **201** |
-| `PATCH` | `/nodes/{node_id}/service-accounts/{service_account_id}/keys/{key_id}` | `{ name?, allowed_cidrs?, scopes?, expires_at?, expires_in? }`, at least one required (`allowed_roots` is not accepted on service-account keys). `[]` or `null` clears list fields; `expires_at: null` clears expiry. Returns the key |
+| `GET`, `POST` | `/nodes/{node_id}/service-accounts/{service_account_id}/keys` | [Member keys](#key) owned by the service account, revoked ones included. `POST { name?, allowed_cidrs?, scopes?, expires_at?, expires_in? }` returns the one-time secret in `"key"` (`"{brand}-mk-1-…"`), **201** |
+| `PATCH` | `/nodes/{node_id}/service-accounts/{service_account_id}/keys/{key_id}` | `{ name?, allowed_cidrs?, scopes?, expires_at?, expires_in? }`, at least one required (`allowed_roots` is not accepted on member/service-account keys). `[]` or `null` clears list fields; `expires_at: null` clears expiry. Returns the key |
 | `DELETE` | `/nodes/{node_id}/service-accounts/{service_account_id}/keys/{key_id}` | Revoke. **204**, again **204** |
 
 A service account gets a member in its tree: its bindings can sit anywhere in its own tree (`POST /nodes/{node_id}/bindings` with its member id), never outside it, and it can be queried or removed through the tree's `/members` routes.
@@ -149,7 +151,7 @@ Predefined roles appear first (sorted by `id`), followed by custom roles (sorted
 | Method | Path | Notes |
 |--------|------|--------|
 | `GET` | `/nodes/{root_id}/security-policy` | The root's [security policy](#security-policy-shape) (defaults when no row exists yet) |
-| `PATCH` | `/nodes/{root_id}/security-policy` | `{ allow_personal_keys?, allowed_cidrs?, required_idp_claims? }`, at least one required. `allowed_cidrs` accepts up to 50 IPv4/IPv6 addresses or CIDRs (`[]` or `null` clears). `required_idp_claims` is a map of up to 16 claim paths (each must be listed in top-level `policy_claims` in config, **422** otherwise) to non-empty arrays of allowed string values (`{}` or `null` clears). Returns the updated policy |
+| `PATCH` | `/nodes/{root_id}/security-policy` | `{ allow_personal_keys?, allow_member_keys?, allowed_cidrs?, required_idp_claims? }`, at least one required. `allowed_cidrs` accepts up to 50 IPv4/IPv6 addresses or CIDRs (`[]` or `null` clears). `required_idp_claims` is a map of up to 16 claim paths (each must be listed in top-level `policy_claims` in config, **422** otherwise) to non-empty arrays of allowed string values (`{}` or `null` clears). Returns the updated policy |
 
 ## Shapes
 
@@ -165,7 +167,7 @@ Lists are [paginated](../lists.md) under the plural key. Times are RFC 3339, UTC
 
 #### Security policy shape
 
-<a id="security-policy-shape"></a>`{ allow_personal_keys, allowed_cidrs, required_idp_claims, updated_at }`. Defaults: `allow_personal_keys: true`, `allowed_cidrs: []`, `required_idp_claims: {}`, `updated_at: null`.
+<a id="security-policy-shape"></a>`{ allow_personal_keys, allow_member_keys, allowed_cidrs, required_idp_claims, updated_at }`. Defaults: `allow_personal_keys: true`, `allow_member_keys: true`, `allowed_cidrs: []`, `required_idp_claims: {}`, `updated_at: null`.
 
 #### Group
 
@@ -189,7 +191,7 @@ Lists are [paginated](../lists.md) under the plural key. Times are RFC 3339, UTC
 
 #### Key
 
-`{ id, name, key_prefix, allowed_cidrs, scopes, allowed_roots?, expires_at, created_at, revoked_at }`. `allowed_cidrs` is the canonicalized IP/CIDR allowlist (`[]` when unrestricted); `scopes` is the sorted permission allowlist (`[]` when unrestricted); `allowed_roots` is present only on personal keys (`[]` when unrestricted) and omitted on service-account keys; `expires_at` is RFC 3339 UTC or `null`.
+`{ id, name, key_prefix, allowed_cidrs, scopes, allowed_roots?, expires_at, created_at, revoked_at }`. `allowed_cidrs` is the canonicalized IP/CIDR allowlist (`[]` when unrestricted); `scopes` is the sorted permission allowlist (`[]` when unrestricted); `allowed_roots` is present only on personal user keys (`[]` when unrestricted) and omitted on member and service-account keys; `expires_at` is RFC 3339 UTC or `null`.
 
 On create (**201**), the response includes the one-time secret in `"key"` (never returned again on `GET` or `PATCH`):
 
@@ -197,8 +199,8 @@ On create (**201**), the response includes the one-time secret in `"key"` (never
 {
   "id": "01jby…",
   "name": "CI deploy key",
-  "key": "plat5-k-2-…",
-  "key_prefix": "plat5-k-2-abcd",
+  "key": "plat5-uk-1-…",
+  "key_prefix": "plat5-uk-1-abcd",
   "allowed_cidrs": [],
   "scopes": [],
   "allowed_roots": [],
@@ -271,22 +273,23 @@ A user route that changes a tree names it, so the event lands in that tree's log
 
 ## Credentials
 
-Three credentials: an IdP token (users), a personal API key (users), and a service account key. There are no sessions. Clients send each as `Authorization: Bearer`; the gateway sends anything that isn't a JWT to identity, so identity alone owns the key format ([secrets](#secrets)).
+Three credentials: an IdP token (users), a personal user API key (`{brand}-uk-1-…`, users), and an org-scoped member API key (`{brand}-mk-1-…`, user members and service accounts). There are no sessions. Clients send each as `Authorization: Bearer`; the gateway sends anything that isn't a JWT to identity, so identity alone owns the key format ([secrets](#secrets)).
 
 ## Secrets
 
-Identity mints two kinds of secret, both in one format:
+Identity mints three kinds of secret, all in one format:
 
 ```
-{brand}-k-2-{secret}    API keys, personal and service account
+{brand}-uk-1-{secret}   personal user API keys
+{brand}-mk-1-{secret}   org-scoped member API keys (user members and service accounts)
 {brand}-i-1-{secret}    invite tokens
 ```
 
 | Part | |
 |------|--|
 | `brand` | `SECRET_BRAND`. `[a-z][a-z0-9]*`, max 32. Default `plat5`; empty-but-set refuses boot |
-| `k`, `i` | What the secret is: a key or an invite token |
-| `2`, `1` | The format's version for that kind of secret |
+| `uk`, `mk`, `i` | What the secret is: a user API key, a member API key, or an invite token |
+| `1` | The format's version for that kind of secret |
 | `secret` | 32 random bytes, base64url without padding (43 characters) |
 
 Both are hashed at rest (SHA-256 hex) and shown once. List responses carry `key_prefix` or `token_prefix` (the wire prefix plus 4 characters), never the secret. Changing the brand doesn't rewrite stored secrets: old keys stop authenticating and old invite tokens stop redeeming.

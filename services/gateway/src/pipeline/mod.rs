@@ -76,6 +76,8 @@ pub enum CallerIdentity {
         credential_scopes: Option<Vec<String>>,
         /// Optional opaque rate-limit tier from the root node.
         rate_limit_tier: Option<String>,
+        /// True when the credential is an un-narrowed user credential (unscoped JWT or unrestricted personal key).
+        user_credential: bool,
     },
 }
 
@@ -156,6 +158,15 @@ impl Caller {
                 rate_limit_tier, ..
             } => rate_limit_tier.as_deref(),
             CallerIdentity::User { .. } => None,
+        }
+    }
+
+    pub fn user_credential(&self) -> bool {
+        match &self.identity {
+            CallerIdentity::Member {
+                user_credential, ..
+            } => *user_credential,
+            CallerIdentity::User { .. } => true,
         }
     }
 }
@@ -492,6 +503,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         match outcome {
             AdmitOutcome::Admitted(caller) => {
                 let caller = *caller;
+                cred.auth_type = Some(caller.auth_type);
                 cred.member_id = caller.member_id().map(str::to_string);
                 cred.user_id = caller.user_id().map(str::to_string);
                 cred.root_id = caller.root_id().map(str::to_string);
@@ -593,6 +605,7 @@ fn caller_from_answer(
     auth_type: AuthType,
     kid: Option<String>,
 ) -> Caller {
+    let auth_type = AuthType::from_key_type(answer.key_type.as_deref(), auth_type);
     let identity = if req.chain.is_empty() {
         CallerIdentity::User {
             user_id: answer.user_id.clone().unwrap_or_default(),
@@ -606,6 +619,7 @@ fn caller_from_answer(
             roles: answer.roles.clone(),
             credential_scopes: answer.credential_scopes.clone(),
             rate_limit_tier: answer.rate_limit_tier.clone(),
+            user_credential: answer.user_credential,
         }
     };
     Caller {
@@ -626,6 +640,9 @@ pub(super) fn prepare_authorization(
     request_id: &str,
 ) -> Result<AuthzDecision, Rejection> {
     let route = &matched.route;
+    if route.user_credential && !caller.user_credential() {
+        return Ok(AuthzDecision::Deny);
+    }
     match &route.required {
         Required::Nothing | Required::AnyMember => return Ok(AuthzDecision::Allow),
         Required::AnyOf(_) => {}

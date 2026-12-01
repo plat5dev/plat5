@@ -115,9 +115,9 @@ CREATE UNIQUE INDEX bindings_member_role_uidx ON bindings (member_id, node_id, r
 CREATE UNIQUE INDEX bindings_group_role_uidx ON bindings (group_id, node_id, role) WHERE group_id IS NOT NULL;
 CREATE INDEX bindings_node_idx ON bindings (node_id);
 
-CREATE TABLE api_keys (
+CREATE TABLE user_api_keys (
     id            TEXT PRIMARY KEY,
-    principal_id  TEXT NOT NULL REFERENCES principals (id) ON DELETE CASCADE,
+    user_id       TEXT NOT NULL REFERENCES principals (user_id) ON DELETE CASCADE,
     name          TEXT NOT NULL,
     key_prefix    TEXT NOT NULL,
     key_hash      TEXT NOT NULL UNIQUE,
@@ -128,11 +128,26 @@ CREATE TABLE api_keys (
     revoked_at    TIMESTAMPTZ,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX api_keys_principal_idx ON api_keys (principal_id);
+CREATE INDEX user_api_keys_user_idx ON user_api_keys (user_id);
+
+CREATE TABLE member_api_keys (
+    id            TEXT PRIMARY KEY,
+    member_id     TEXT NOT NULL REFERENCES members (id) ON DELETE CASCADE,
+    name          TEXT NOT NULL,
+    key_prefix    TEXT NOT NULL,
+    key_hash      TEXT NOT NULL UNIQUE,
+    allowed_cidrs TEXT[] NOT NULL DEFAULT '{}',
+    scopes        TEXT[] NOT NULL DEFAULT '{}',
+    expires_at    TIMESTAMPTZ,
+    revoked_at    TIMESTAMPTZ,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX member_api_keys_member_idx ON member_api_keys (member_id);
 
 CREATE TABLE root_security_policies (
     root_id             TEXT PRIMARY KEY REFERENCES nodes (id),
     allow_personal_keys BOOLEAN NOT NULL DEFAULT true,
+    allow_member_keys   BOOLEAN NOT NULL DEFAULT true,
     allowed_cidrs       TEXT[]  NOT NULL DEFAULT '{}',
     required_idp_claims JSONB   NOT NULL DEFAULT '{}'::jsonb,
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()

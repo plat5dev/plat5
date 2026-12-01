@@ -22,16 +22,16 @@ On every request the gateway answers three questions: who is calling (the creden
 | **Role** | A named set of permissions, bindable at some kinds: predefined in the deployment's roles document, or (when `custom_roles` is enabled) defined per root via identity's API ([`concepts/access.md`](access.md)). Plat5 names no roles |
 | **Permission** | What a route can require, and what a service asks identity about outside a request |
 | **Authorizer** | An optional external OpenID AuthZEN 1.0 PDP configured at the top level in place of built-in RBAC, optionally paired with record-level `resource` templates on routes ([`reference/config/authorizer.md`](../reference/config/authorizer.md)) |
-| **Security policy** | Optional per-root guardrails enforced at admit: `allow_personal_keys`, root-wide `allowed_cidrs`, and `required_idp_claims` ([`concepts/access.md`](access.md#roles-and-bindings)) |
+| **Security policy** | Optional per-root guardrails enforced at admit: `allow_personal_keys`, `allow_member_keys`, root-wide `allowed_cidrs`, and `required_idp_claims` ([`concepts/access.md`](access.md#roles-and-bindings)) |
 | **Route scope** | `scope: <kind>` addresses a node of that kind; `scope: user` is the caller as a user, with no node; `scope: public` has no caller ([`reference/config/services.md`](../reference/config/services.md)) |
-| **Credential** | An IdP token or a personal API key (users), or a service account key. Credentials may be narrowed with `scopes`, `allowed_roots` (personal keys), `allowed_cidrs`, and `expires_at` |
+| **Credential** | An IdP token or personal user API key (`{brand}-uk-1-…`), or a single-tree member API key (`{brand}-mk-1-…`, for a user member or service account). Credentials may be narrowed with `scopes`, `allowed_roots` (personal user keys), `allowed_cidrs`, and `expires_at` |
 | **Front door** | Anything on the private network that calls services. Plat5's gateway is one; an operator plane is another |
 | **Audit log** | Per root, and per user for their user routes. Who did what, for reporting and compliance ([`concepts/audit.md`](audit.md)) |
 | **Lifecycle event** | What's created and what ends, in one log: a node created, deleted, restored or purged; a member joining or leaving a tree; a user coming to exist or their account deleted ([`concepts/lifecycle.md`](lifecycle.md#lifecycle-events)) |
 
 ## Ids and slugs
 
-Every id of a resource Plat5 stores in its database is a ULID, lowercase, with no type prefix: `01jbx9q3t5vk8m2n4p6r7s8t9w`. Those ids are stored, returned and accepted only in that form; an uppercase id isn't canonical and matches nothing. Config-defined entities (kinds, predefined roles, rate-limit policies) are identified by their configured slug rather than a ULID. Other ids take the form that fits them: a lifecycle event's `id` is a number from the log's sequence, a `request_id` is a UUIDv4, and an audit event's `created_id` is whatever the service sent. Secrets keep a prefix so leak scanners can find them: API keys (`{brand}-k-2-…`) and invite tokens (`{brand}-i-1-…`).
+Every id of a resource Plat5 stores in its database is a ULID, lowercase, with no type prefix: `01jbx9q3t5vk8m2n4p6r7s8t9w`. Those ids are stored, returned and accepted only in that form; an uppercase id isn't canonical and matches nothing. Config-defined entities (kinds, predefined roles, rate-limit policies) are identified by their configured slug rather than a ULID. Other ids take the form that fits them: a lifecycle event's `id` is a number from the log's sequence, a `request_id` is a UUIDv4, and an audit event's `created_id` is whatever the service sent. Secrets keep a prefix so leak scanners can find them: user API keys (`{brand}-uk-1-…`), member API keys (`{brand}-mk-1-…`), and invite tokens (`{brand}-i-1-…`).
 
 Every node has a slug, fixed at creation. Fixed rules, not config:
 

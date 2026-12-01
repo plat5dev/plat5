@@ -162,7 +162,7 @@ func TestListShape(t *testing.T) {
 			OccurredAt: time.Date(2026, 10, 8, 18, 30, 0, 120_000_000, time.UTC),
 			RootID:     strPtr("01o"),
 			Nodes:      []Node{{Kind: "organization", ID: "01o"}},
-			Actor: Actor{MemberID: strPtr("01m"), AuthType: strPtr(AuthAPIKey),
+			Actor: Actor{MemberID: strPtr("01m"), AuthType: strPtr(AuthMemberKey),
 				KeyID: strPtr("01k")},
 			Service: "identity",
 			Method:  strPtr("DELETE"),
@@ -204,7 +204,7 @@ func TestListShape(t *testing.T) {
 	}
 	actor := e["actor"].(map[string]any)
 	if actor["member_id"] != "01m" || actor["user_id"] != nil ||
-		actor["auth_type"] != "apikey" || actor["key_id"] != "01k" {
+		actor["auth_type"] != "member_key" || actor["key_id"] != "01k" {
 		t.Fatalf("actor: %s", body)
 	}
 	if _, ok := actor["principal"]; ok {

@@ -79,6 +79,10 @@ pub struct AdmitAnswer {
     pub valid: bool,
     #[serde(deserialize_with = "Option::deserialize")]
     pub key_id: Option<String>,
+    #[serde(default)]
+    pub key_type: Option<String>,
+    #[serde(default)]
+    pub user_credential: bool,
     pub allowed_cidrs: Vec<String>,
     pub root_allowed_cidrs: Vec<String>,
     pub nodes: Vec<NodeRef>,
@@ -536,6 +540,8 @@ pub mod tests {
         AdmitAnswer {
             valid: true,
             key_id: Some(KEY_ID.into()),
+            key_type: None,
+            user_credential: false,
             allowed_cidrs: vec![],
             root_allowed_cidrs: vec![],
             nodes: nodes
@@ -563,6 +569,8 @@ pub mod tests {
         AdmitAnswer {
             valid: true,
             key_id: None,
+            key_type: None,
+            user_credential: true,
             allowed_cidrs: vec![],
             root_allowed_cidrs: vec![],
             nodes: vec![],
@@ -579,11 +587,13 @@ pub mod tests {
         }
     }
 
-    /// A credential that cannot call user routes (service account, narrowed personal key, or scoped JWT).
+    /// A credential that cannot call user routes (service account, member key, narrowed personal key, or scoped JWT).
     pub fn user_route_forbidden() -> AdmitAnswer {
         AdmitAnswer {
             valid: true,
             key_id: Some(KEY_ID.into()),
+            key_type: Some("member_key".into()),
+            user_credential: false,
             allowed_cidrs: vec![],
             root_allowed_cidrs: vec![],
             nodes: vec![],
@@ -605,6 +615,8 @@ pub mod tests {
         AdmitAnswer {
             valid: true,
             key_id: Some(KEY_ID.into()),
+            key_type: None,
+            user_credential: false,
             allowed_cidrs: vec![],
             root_allowed_cidrs: vec![],
             nodes: vec![],
@@ -625,6 +637,8 @@ pub mod tests {
         AdmitAnswer {
             valid: false,
             key_id: None,
+            key_type: None,
+            user_credential: false,
             allowed_cidrs: vec![],
             root_allowed_cidrs: vec![],
             nodes: vec![],

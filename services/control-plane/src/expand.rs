@@ -28,6 +28,8 @@ pub struct ExpandedRoute {
     pub rate_limit: Vec<String>,
     pub audit: bool,
     pub allow_deleted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user_credential: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<Resource>,
     /// The field path of the route's path, for errors.
@@ -71,6 +73,7 @@ pub struct Spec {
     pub prefix: Option<At<String>>,
     pub verbs: Vec<VerbSpec>,
     pub allow_deleted: Option<At<bool>>,
+    pub user_credential: Option<At<bool>>,
     /// Route-level rate_limit / resource kept so shadowed declarations are validated too.
     pub route_rate_limit: Option<At<RateLimit>>,
     pub route_resource: Option<At<Resource>>,
@@ -141,6 +144,9 @@ fn route_specs(name: &str, service: &Service) -> Vec<Spec> {
                 allow_deleted: route
                     .allow_deleted
                     .map(|a| at(a, format!("{route_at}.allow_deleted"))),
+                user_credential: route
+                    .user_credential
+                    .map(|u| at(u, format!("{route_at}.user_credential"))),
                 route_rate_limit: route
                     .rate_limit
                     .clone()
@@ -274,6 +280,7 @@ pub fn expand_spec(config: &Config, spec: &Spec) -> Vec<ExpandedRoute> {
                     .as_ref()
                     .map_or(audited_by_default(&v.method), |a| a.value),
             allow_deleted: spec.allow_deleted.as_ref().is_some_and(|a| a.value),
+            user_credential: spec.user_credential.as_ref().is_some_and(|u| u.value),
             resource: if kind_scope {
                 v.resource.as_ref().map(|r| r.value.clone())
             } else {

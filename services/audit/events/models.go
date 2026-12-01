@@ -16,8 +16,9 @@ const (
 
 // Credential type used on an audited request.
 const (
-	AuthJWT    = "jwt"
-	AuthAPIKey = "apikey"
+	AuthJWT       = "jwt"
+	AuthUserKey   = "user_key"
+	AuthMemberKey = "member_key"
 )
 
 // Actor is who the gateway admitted. On a kind route MemberID is set; on a

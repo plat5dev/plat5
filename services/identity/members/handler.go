@@ -43,6 +43,10 @@ func (h *Handler) Mount(r fiber.Router) {
 	r.Get("/nodes/:node_id/members/:member_id", h.GetMember)
 	r.Patch("/nodes/:node_id/members/:member_id/status", h.SetMemberStatus)
 	r.Delete("/nodes/:node_id/members/:member_id", h.RemoveMember)
+	r.Get("/nodes/:node_id/members/:member_id/keys", h.ListMemberKeys)
+	r.Post("/nodes/:node_id/members/:member_id/keys", h.CreateMemberKey)
+	r.Patch("/nodes/:node_id/members/:member_id/keys/:key_id", h.PatchMemberKey)
+	r.Delete("/nodes/:node_id/members/:member_id/keys/:key_id", h.RevokeMemberKey)
 	r.Get("/members/:member_id/user", h.MemberUser)
 
 	r.Get("/users", h.LookupUser)
@@ -51,10 +55,10 @@ func (h *Handler) Mount(r fiber.Router) {
 	r.Delete("/users/:user_id", h.DeleteAccount)
 	r.Patch("/users/:user_id/status", h.SetStatus)
 	r.Get("/users/:user_id/nodes", h.UserNodes)
-	r.Get("/users/:user_id/keys", h.ListKeys)
-	r.Post("/users/:user_id/keys", h.CreateKey)
-	r.Patch("/users/:user_id/keys/:key_id", h.PatchKey)
-	r.Delete("/users/:user_id/keys/:key_id", h.RevokeKey)
+	r.Get("/users/:user_id/keys", h.ListUserKeys)
+	r.Post("/users/:user_id/keys", h.CreateUserKey)
+	r.Patch("/users/:user_id/keys/:key_id", h.PatchUserKey)
+	r.Delete("/users/:user_id/keys/:key_id", h.RevokeUserKey)
 	r.Post("/users/:user_id/invites/redeem", h.Redeem)
 
 	r.Get("/nodes/:node_id/service-accounts", h.ListServiceAccounts)
@@ -62,10 +66,10 @@ func (h *Handler) Mount(r fiber.Router) {
 	r.Get("/nodes/:node_id/service-accounts/:service_account_id", h.GetServiceAccount)
 	r.Patch("/nodes/:node_id/service-accounts/:service_account_id", h.RenameServiceAccount)
 	r.Delete("/nodes/:node_id/service-accounts/:service_account_id", h.DeleteServiceAccount)
-	r.Get("/nodes/:node_id/service-accounts/:service_account_id/keys", h.ListKeys)
-	r.Post("/nodes/:node_id/service-accounts/:service_account_id/keys", h.CreateKey)
-	r.Patch("/nodes/:node_id/service-accounts/:service_account_id/keys/:key_id", h.PatchKey)
-	r.Delete("/nodes/:node_id/service-accounts/:service_account_id/keys/:key_id", h.RevokeKey)
+	r.Get("/nodes/:node_id/service-accounts/:service_account_id/keys", h.ListServiceAccountKeys)
+	r.Post("/nodes/:node_id/service-accounts/:service_account_id/keys", h.CreateServiceAccountKey)
+	r.Patch("/nodes/:node_id/service-accounts/:service_account_id/keys/:key_id", h.PatchServiceAccountKey)
+	r.Delete("/nodes/:node_id/service-accounts/:service_account_id/keys/:key_id", h.RevokeServiceAccountKey)
 
 	r.Get("/nodes/:node_id/invites", h.ListInvites)
 	r.Post("/nodes/:node_id/invites", h.CreateInvite)
@@ -95,17 +99,29 @@ type ServiceAccountResponse struct {
 	UpdatedAt string `json:"updated_at"`
 }
 
-type KeyResponse struct {
-	ID           string    `json:"id"`
-	Name         string    `json:"name"`
-	KeyPrefix    string    `json:"key_prefix"`
-	AllowedCIDRs []string  `json:"allowed_cidrs"`
-	Scopes       []string  `json:"scopes"`
-	AllowedRoots *[]string `json:"allowed_roots,omitempty"`
-	ExpiresAt    *string   `json:"expires_at"`
-	CreatedAt    string    `json:"created_at"`
-	RevokedAt    *string   `json:"revoked_at"`
-	Key          string    `json:"key,omitempty"`
+type UserKeyResponse struct {
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	KeyPrefix    string   `json:"key_prefix"`
+	AllowedCIDRs []string `json:"allowed_cidrs"`
+	Scopes       []string `json:"scopes"`
+	AllowedRoots []string `json:"allowed_roots"`
+	ExpiresAt    *string  `json:"expires_at"`
+	CreatedAt    string   `json:"created_at"`
+	RevokedAt    *string  `json:"revoked_at"`
+	Key          string   `json:"key,omitempty"`
+}
+
+type MemberKeyResponse struct {
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	KeyPrefix    string   `json:"key_prefix"`
+	AllowedCIDRs []string `json:"allowed_cidrs"`
+	Scopes       []string `json:"scopes"`
+	ExpiresAt    *string  `json:"expires_at"`
+	CreatedAt    string   `json:"created_at"`
+	RevokedAt    *string  `json:"revoked_at"`
+	Key          string   `json:"key,omitempty"`
 }
 
 type InviteResponse struct {
@@ -124,6 +140,7 @@ type InviteResponse struct {
 
 type SecurityPolicyResponse struct {
 	AllowPersonalKeys bool                `json:"allow_personal_keys"`
+	AllowMemberKeys   bool                `json:"allow_member_keys"`
 	AllowedCIDRs      []string            `json:"allowed_cidrs"`
 	RequiredIdPClaims map[string][]string `json:"required_idp_claims"`
 	UpdatedAt         *string             `json:"updated_at"`
@@ -145,6 +162,7 @@ func securityPolicyResponse(p *RootSecurityPolicy) SecurityPolicyResponse {
 	}
 	return SecurityPolicyResponse{
 		AllowPersonalKeys: p.AllowPersonalKeys,
+		AllowMemberKeys:   p.AllowMemberKeys,
 		AllowedCIDRs:      cidrs,
 		RequiredIdPClaims: claims,
 		UpdatedAt:         httpx.FormatTimePtr(p.UpdatedAt),
@@ -164,7 +182,7 @@ func serviceAccountResponse(sa *ServiceAccount) ServiceAccountResponse {
 		CreatedAt: httpx.FormatTime(sa.CreatedAt), UpdatedAt: httpx.FormatTime(sa.UpdatedAt)}
 }
 
-func keyResponse(k *Key, isPersonal bool) KeyResponse {
+func userKeyResponse(k *UserKey) UserKeyResponse {
 	cidrs := k.AllowedCIDRs
 	if cidrs == nil {
 		cidrs = []string{}
@@ -173,17 +191,31 @@ func keyResponse(k *Key, isPersonal bool) KeyResponse {
 	if scopes == nil {
 		scopes = []string{}
 	}
-	var allowedRoots *[]string
-	if isPersonal {
-		roots := k.AllowedRoots
-		if roots == nil {
-			roots = []string{}
-		}
-		allowedRoots = &roots
+	roots := k.AllowedRoots
+	if roots == nil {
+		roots = []string{}
 	}
-	return KeyResponse{
+	return UserKeyResponse{
 		ID: k.ID, Name: k.Name, KeyPrefix: k.KeyPrefix,
-		AllowedCIDRs: cidrs, Scopes: scopes, AllowedRoots: allowedRoots,
+		AllowedCIDRs: cidrs, Scopes: scopes, AllowedRoots: roots,
+		ExpiresAt: httpx.FormatTimePtr(k.ExpiresAt),
+		CreatedAt: httpx.FormatTime(k.CreatedAt), RevokedAt: httpx.FormatTimePtr(k.RevokedAt),
+		Key: k.Secret,
+	}
+}
+
+func memberKeyResponse(k *MemberKey) MemberKeyResponse {
+	cidrs := k.AllowedCIDRs
+	if cidrs == nil {
+		cidrs = []string{}
+	}
+	scopes := k.Scopes
+	if scopes == nil {
+		scopes = []string{}
+	}
+	return MemberKeyResponse{
+		ID: k.ID, Name: k.Name, KeyPrefix: k.KeyPrefix,
+		AllowedCIDRs: cidrs, Scopes: scopes,
 		ExpiresAt: httpx.FormatTimePtr(k.ExpiresAt),
 		CreatedAt: httpx.FormatTime(k.CreatedAt), RevokedAt: httpx.FormatTimePtr(k.RevokedAt),
 		Key: k.Secret,

@@ -207,9 +207,18 @@ func (e *env) bindingOf(memberID, nodeID string) string {
 	return id
 }
 
-func (e *env) key(owner KeyOwner) string {
+func (e *env) userKey(userID string) string {
 	e.t.Helper()
-	k, err := e.store.CreateKey(e.ctx, owner, KeyCreate{})
+	k, err := e.store.CreateUserKey(e.ctx, userID, UserKeyCreate{})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return k.Secret
+}
+
+func (e *env) memberKey(rootID, memberID string) string {
+	e.t.Helper()
+	k, err := e.store.CreateMemberKey(e.ctx, rootID, memberID, MemberKeyCreate{})
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -224,7 +233,11 @@ func (e *env) serviceAccount(n *nodes.Node, role string) (string, string) {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	return sa.ID, e.key(KeyOwner{NodeID: n.ID, MemberID: sa.ID})
+	k, err := e.store.CreateServiceAccountKey(e.ctx, n.ID, sa.ID, MemberKeyCreate{})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return sa.ID, k.Secret
 }
 
 // invite makes an invite at n with role, one use, for a day.

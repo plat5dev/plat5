@@ -461,6 +461,20 @@ fn scopes_and_permissions() {
         ),
         &format!("{AT}.user.routes[0].allow_deleted"),
     );
+    errors_at(
+        route(
+            "user",
+            json!({ "path": "/user/a", "methods": ["GET"], "user_credential": true }),
+        ),
+        &format!("{AT}.user.routes[0].user_credential"),
+    );
+    errors_at(
+        route(
+            "public",
+            json!({ "path": "/pub/a", "methods": ["GET"], "user_credential": true }),
+        ),
+        &format!("{AT}.public.routes[0].user_credential"),
+    );
 }
 
 #[test]

@@ -2396,3 +2396,114 @@ async fn authzen_with_roles_passes_nested_roles_and_short_circuits_empty_roles()
     assert!(matches!(denied.rejection, Rejection::Denied));
     assert!(pdp_empty.seen.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn user_credential_route_guard_and_key_type_auth_type() {
+    let feed = json!({
+        "revision": 1,
+        "kinds": { "organization": { "path": "/orgs/{organization}" } },
+        "rate_limits": {},
+        "defaults": { "timeouts": { "connect": "2s", "read": "30s" }, "max_body_bytes": 1024, "rate_limit": [] },
+        "services": {
+            "identity": {
+                "url": "http://identity:3000",
+                "timeouts": { "connect": "2s", "read": "30s" },
+                "max_body_bytes": 1024,
+                "routes": [
+                    {
+                        "path": "/orgs/{organization}/membership/keys",
+                        "method": "POST",
+                        "scope": "organization",
+                        "upstream": "/nodes/{organization.id}/members/{member.id}/keys",
+                        "permissions": "any_member",
+                        "rate_limit": [],
+                        "audit": true,
+                        "allow_deleted": false,
+                        "user_credential": true
+                    }
+                ]
+            }
+        }
+    });
+    let snapshot = crate::control_plane::build_with_authorizer(feed, None).unwrap();
+    let matched = snapshot
+        .routes
+        .find_route("/orgs/acme/membership/keys", "POST")
+        .unwrap();
+
+    // 1. Member key (user_credential: false) is denied on user_credential: true routes,
+    //    and carries AuthType::MemberKey ("member_key") on the admitted credential.
+    let mut member_ans = answer_for(&matched.route, &["*"]);
+    member_ans.key_type = Some("member_key".into());
+    member_ans.user_credential = false;
+    let p_member = Pipeline::new(
+        AdmitCache::new(
+            Arc::new(FakeAdmit::new(Ok(member_ans))),
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+        ),
+        Arc::new(MemCounter::default()),
+        AUTH_FAILURE,
+    );
+    let mut cred = RequestCredential::default();
+    let err = p_member
+        .decide(&matched, IP, Ok(Presented::Key("plat5-mk-1-x".into())), &mut cred)
+        .await
+        .unwrap_err();
+    assert!(matches!(err.rejection, Rejection::Denied));
+    assert_eq!(cred.auth_type, Some(AuthType::MemberKey));
+    let mut key_id_m = None;
+    let checked_m = p_member
+        .check_routes_with_authorizer(
+            &snapshot.routes,
+            &snapshot.default_policies,
+            None,
+            &AdmitCredential::Credential("plat5-mk-1-x".into()),
+            &checks(&[("POST", "/orgs/acme/membership/keys")]),
+            IP,
+            "rc-1",
+            &mut key_id_m,
+        )
+        .await
+        .unwrap();
+    assert_eq!(checked_m.allowed, vec![false]);
+
+    // 2. Un-narrowed user key (user_credential: true) is allowed and carries AuthType::UserKey.
+    let mut user_ans = answer_for(&matched.route, &[]);
+    user_ans.key_type = Some("user_key".into());
+    user_ans.user_credential = true;
+    let p_user = Pipeline::new(
+        AdmitCache::new(
+            Arc::new(FakeAdmit::new(Ok(user_ans))),
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+        ),
+        Arc::new(MemCounter::default()),
+        AUTH_FAILURE,
+    );
+    let mut cred_u = RequestCredential::default();
+    let dec = p_user
+        .decide(&matched, IP, Ok(Presented::Key("plat5-uk-1-x".into())), &mut cred_u)
+        .await
+        .unwrap();
+    assert_eq!(cred_u.auth_type, Some(AuthType::UserKey));
+    match dec.admitted {
+        Admitted::Caller(c) => assert_eq!(c.auth_type, AuthType::UserKey),
+        Admitted::Public => panic!("expected caller"),
+    }
+    let mut key_id_u = None;
+    let checked_u = p_user
+        .check_routes_with_authorizer(
+            &snapshot.routes,
+            &snapshot.default_policies,
+            None,
+            &AdmitCredential::Credential("plat5-uk-1-x".into()),
+            &checks(&[("POST", "/orgs/acme/membership/keys")]),
+            IP,
+            "rc-2",
+            &mut key_id_u,
+        )
+        .await
+        .unwrap();
+    assert_eq!(checked_u.allowed, vec![true]);
+}

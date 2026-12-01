@@ -6,8 +6,11 @@ import (
 )
 
 func TestPrefixes(t *testing.T) {
-	if got := KeyPrefix("plat5"); got != "plat5-k-2-" {
-		t.Fatalf("key prefix %q", got)
+	if got := UserKeyPrefix("plat5"); got != "plat5-uk-1-" {
+		t.Fatalf("user key prefix %q", got)
+	}
+	if got := MemberKeyPrefix("plat5"); got != "plat5-mk-1-" {
+		t.Fatalf("member key prefix %q", got)
 	}
 	if got := InvitePrefix("acme"); got != "acme-i-1-" {
 		t.Fatalf("invite prefix %q", got)
@@ -15,7 +18,7 @@ func TestPrefixes(t *testing.T) {
 }
 
 func TestParseGenerated(t *testing.T) {
-	for _, prefix := range []string{KeyPrefix("plat5"), InvitePrefix("plat5")} {
+	for _, prefix := range []string{UserKeyPrefix("plat5"), MemberKeyPrefix("plat5"), InvitePrefix("plat5")} {
 		s, err := Generate(prefix)
 		if err != nil {
 			t.Fatal(err)
@@ -30,20 +33,37 @@ func TestParseRejects(t *testing.T) {
 	secret := strings.Repeat("A", 43)
 	for _, s := range []string{
 		"",
-		"plat5-k-2-",
-		"plat5-k-2-" + secret[:42],
-		"plat5-k-2-" + secret + "A",
-		"plat5-k-2-" + secret[:42] + "=",
-		"acme-k-2-" + secret,
+		"plat5-uk-1-",
+		"plat5-uk-1-" + secret[:42],
+		"plat5-uk-1-" + secret + "A",
+		"plat5-uk-1-" + secret[:42] + "=",
+		"acme-uk-1-" + secret,
+		"plat5-mk-1-" + secret,
 		"plat5-i-1-" + secret,
-		"plat5k2" + secret,
+		"plat5-k-2-" + secret,
+		"plat5uk1" + secret,
 	} {
-		if Parse(KeyPrefix("plat5"), s) {
-			t.Fatalf("Parse(key, %q) should fail", s)
+		if Parse(UserKeyPrefix("plat5"), s) {
+			t.Fatalf("Parse(user key, %q) should fail", s)
 		}
 	}
 	for _, s := range []string{
+		"",
+		"plat5-mk-1-",
+		"plat5-mk-1-" + secret[:42],
+		"plat5-mk-1-" + secret + "A",
+		"acme-mk-1-" + secret,
+		"plat5-uk-1-" + secret,
+		"plat5-i-1-" + secret,
 		"plat5-k-2-" + secret,
+	} {
+		if Parse(MemberKeyPrefix("plat5"), s) {
+			t.Fatalf("Parse(member key, %q) should fail", s)
+		}
+	}
+	for _, s := range []string{
+		"plat5-uk-1-" + secret,
+		"plat5-mk-1-" + secret,
 		"acme-i-1-" + secret,
 		"plat5-i-1-" + secret[:42],
 	} {
