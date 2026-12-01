@@ -55,7 +55,7 @@ types:
 
 Run Topaz on your `plat5` Docker network exposing its Directory v3 + OpenID AuthZEN 1.0 HTTP gateway on `:9393` (or add the `authorizer/topaz` plugin with `plat5 init` / `plat5 add`). Wire both `gateway` and `identity` via process environment ([`reference/env.md`](../reference/env.md)):
 
-```env
+```bash
 AUTHORIZER_URL=http://topaz:9393
 AUTHORIZER_TIMEOUT=2s
 AUTHORIZER_CACHE_TTL=5s
