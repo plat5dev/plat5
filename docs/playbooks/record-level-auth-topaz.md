@@ -140,3 +140,25 @@ POST /access/routes
 ```
 
 The gateway batches all checks into a single AuthZEN `POST /access/v1/evaluations` call and returns `{ "checks": [{ "allowed": true }, { "allowed": false }] }`.
+
+## 5. Single-root workspaces with arbitrary inner hierarchies
+
+You do **not** need a multi-level `kinds` tree in Plat5 when your product's primary structure is a user-created, arbitrarily nested, or movable hierarchy (such as nested folders, Notion-style pages, or Drive-style share graphs):
+
+```yaml
+kinds:
+  workspace:
+    path: /workspaces/{workspace}
+    list_permission: workspace_read
+
+authorizer:
+  mode: authzen
+```
+
+With one root kind and an external AuthZEN PDP:
+
+- **Plat5 owns the workspace boundary and edge:** JWT and API key verification, scope narrowing, workspace membership and suspension, per-workspace security policies (IP allowlists, required IdP claims, key restrictions), rate-limit tiers, fail-closed audit, lifecycle events, and batched `POST /access/routes` UI checks.
+- **Your service and PDP own the inner graph:** folder trees, reparenting/moves, inheritance, and per-item shares live in your database and Topaz/OpenFGA, enforced at the gateway through route `resource: { type, id }` templates (for example `resource: { type: page, id: "{workspace.id}:{page_id}" }`).
+- **Public links and cross-workspace views:** unauthenticated "anyone with the link" endpoints use `scope: public`, and cross-workspace views (such as "shared with me") use `scope: user` (which receives `X-Plat5-User-Id`).
+
+If you instead combine `authorizer` with Plat5-stored `roles` (for example with Cerbos), keep in mind that Plat5 denies members holding zero roles on the node before calling the PDP ([authorizer reference](../reference/config/authorizer.md#wire-contract)), so assign workspace members a base role or use standalone `authorizer` mode when the PDP owns all assignments.

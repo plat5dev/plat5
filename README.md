@@ -1,6 +1,11 @@
 # Plat5
 
-Open-source **platform runtime** for multi-tenant APIs. You declare the tree's kinds in config (organization, project, …); Plat5 owns the nodes, who can reach each one, and the check at the gateway. A role bound at an org reaches every project under it; a role bound at one project reaches only that project. Services get node ids and the caller's member id, never an IdP credential or another tenant's id, and do no auth themselves.
+Open-source **platform runtime** for multi-tenant APIs. Plat5 sits in front of your services and owns authentication (any JWT issuer plus scoped API keys), isolation boundaries, per-root security policies (IP allowlists, required IdP claims, key restrictions), access enforcement, tiered rate limits, lifecycle events, and tamper-resistant audit logs. Services stay plain HTTP: they receive verified node ids and the caller's member id, never an IdP credential or another root's id, and do no auth themselves.
+
+Configure as much or as little hierarchy and authorization in Plat5 as fits your product:
+
+- **One level or many:** declare a single root kind (such as `workspace` or `organization`) when your services or external policy engine own arbitrary inner hierarchies, or declare nested kinds (`organization → project → …`) for built-in slug routing and inherited access.
+- **Built-in RBAC or external AuthZEN 1.0:** use Plat5's built-in roles, groups, and custom roles; keep Plat5 roles while delegating policy decisions to an external AuthZEN 1.0 PDP (such as Cerbos or OPA); or let an external PDP (such as Topaz or OpenFGA) own both relationships and decisions, including record-level checks.
 
 Point the gateway at any issuer of signed JWT access tokens ([`docs/reference/idp.md`](docs/reference/idp.md)), including Plat5 Auth if you run it separately.
 

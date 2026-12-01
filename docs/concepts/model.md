@@ -2,9 +2,11 @@
 
 > The concepts and principles everything else builds on. When another doc disagrees with this page, the other doc is wrong.
 
-Plat5 is the front door for multi-tenant APIs. It owns a tree of nodes whose kinds the deployment declares, the users and service accounts who can reach each node, and the check at the gateway. Services own everything inside a node.
+Plat5 is the front door for multi-tenant APIs. It sits in front of your services and owns credentials (JWTs and scoped API keys), isolation boundaries, per-root security policies, membership, access checks, rate limits, lifecycle events, and audit logs. Services own everything inside a node and do no auth themselves.
 
-On every request the gateway answers three questions: who is calling (the credential), which node the request is about (the path), and whether the caller is allowed to call the route on that node (from built-in RBAC bindings, or from an external AuthZEN authorizer). It then forwards the request with node ids and the caller's member id. Slugs never reach a service.
+Every deployment declares one or more **kinds** forming a tree: a single root kind (such as `workspace` or `organization`) when your product's inner structure is flat or user-defined (such as arbitrarily nested folders or per-item share graphs owned by your services and an external AuthZEN PDP), or multiple nested kinds (`organization → project → …`) when you want Plat5 to own path routing and inherited access down those levels.
+
+On every request the gateway answers three questions: who is calling (the credential), which node the request is about (the path), and whether the caller is allowed to call the route on that node or record (from built-in RBAC bindings, Plat5-stored roles forwarded to an external AuthZEN 1.0 authorizer, or a standalone external AuthZEN authorizer). It then forwards the request with node ids and the caller's member id. Slugs never reach a service.
 
 ## Concepts
 
