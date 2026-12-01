@@ -170,7 +170,7 @@ func TestParseAuthorizerEnv(t *testing.T) {
 		}
 	}
 
-	// Control characters in AUTHORIZER_TOKEN are rejected.
+	// Control characters and non-ASCII bytes in AUTHORIZER_TOKEN are rejected.
 	for _, badTok := range []string{
 		"tok\r\nX-Injected: 1",
 		"tok\n",
@@ -179,6 +179,8 @@ func TestParseAuthorizerEnv(t *testing.T) {
 		"tok\x00",
 		"tok\x1f",
 		"tok\x7f",
+		"tok-non-ascii-\u00e9",
+		"tok-\u00a0",
 	} {
 		if _, err := parseAuthorizerEnv("http://topaz:8383", true, badTok, true, "", false); err == nil {
 			t.Errorf("expected AUTHORIZER_TOKEN error for %q", badTok)

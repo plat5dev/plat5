@@ -542,10 +542,10 @@ func (s *Store) insertMemberKey(ctx context.Context, w *write, memberID, name st
 }
 
 type validatedMemberKeyPatch struct {
-	name      *string
-	cidrs     []string
-	scopes    []string
-	patch     MemberKeyPatch
+	name   *string
+	cidrs  []string
+	scopes []string
+	patch  MemberKeyPatch
 }
 
 func (s *Store) validateMemberKeyPatch(patch MemberKeyPatch) (*validatedMemberKeyPatch, error) {
@@ -817,7 +817,8 @@ func (s *Store) ListServiceAccountKeys(ctx context.Context, nodeID, memberID str
 	return out, hasMore, nil
 }
 
-// CreateServiceAccountKey mints a key for a service account that belongs to nodeID.
+// CreateServiceAccountKey mints a key for an active, unsuspended service
+// account that belongs to nodeID.
 func (s *Store) CreateServiceAccountKey(ctx context.Context, nodeID, memberID string, in MemberKeyCreate) (*MemberKey, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "create_service_account_key", dbx.DefaultTimeout)
 	defer cancel()
@@ -837,6 +838,16 @@ func (s *Store) CreateServiceAccountKey(ctx context.Context, nodeID, memberID st
 	if _, _, err := s.serviceAccount(ctx, w.tx, nodeID, memberID); err != nil {
 		return nil, op.Reject(err, ErrNotFound)
 	}
+	m, err := s.lockedMember(ctx, w, memberID)
+	if err == nil && m.removed {
+		err = ErrNotFound
+	}
+	if err != nil {
+		return nil, op.Reject(err, ErrNotFound)
+	}
+	if m.suspended {
+		return nil, op.Expected("suspended", errors.FieldError("member_id", "A suspended member's keys can't be created."))
+	}
 	k, err := s.insertMemberKey(ctx, w, memberID, name, cidrs, scopes, in.ExpiresAt)
 	if err != nil {
 		return nil, op.Reject(err, ErrNotFound)
@@ -849,7 +860,7 @@ func (s *Store) CreateServiceAccountKey(ctx context.Context, nodeID, memberID st
 }
 
 // UpdateServiceAccountKey changes a live service account key's name, IP
-// allowlist, scopes, and/or expiry.
+// allowlist, scopes, and/or expiry for an active, unsuspended service account.
 func (s *Store) UpdateServiceAccountKey(ctx context.Context, nodeID, memberID, keyID string, patch MemberKeyPatch) (*MemberKey, *MemberKey, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "update_service_account_key", dbx.DefaultTimeout)
 	defer cancel()
@@ -868,6 +879,16 @@ func (s *Store) UpdateServiceAccountKey(ctx context.Context, nodeID, memberID, k
 	}
 	if _, _, err := s.serviceAccount(ctx, w.tx, nodeID, memberID); err != nil {
 		return nil, nil, op.Reject(err, ErrNotFound)
+	}
+	m, err := s.lockedMember(ctx, w, memberID)
+	if err == nil && m.removed {
+		err = ErrNotFound
+	}
+	if err != nil {
+		return nil, nil, op.Reject(err, ErrNotFound)
+	}
+	if m.suspended {
+		return nil, nil, op.Expected("suspended", errors.FieldError("member_id", "A suspended member's keys can't be updated."))
 	}
 	before, after, err := s.applyMemberKeyPatch(ctx, w, memberID, keyID, v)
 	if err != nil {

@@ -1,8 +1,11 @@
 package nodes
 
 import (
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/plat5dev/plat5/identity/lifecycle"
 )
 
 func TestValidSlug(t *testing.T) {
@@ -55,5 +58,21 @@ func TestCandidates(t *testing.T) {
 		if !ValidSlug(c) {
 			t.Fatalf("candidate %d = %q is not a valid slug", n, c)
 		}
+	}
+}
+
+func TestAppendUniqueKeyInvalidations(t *testing.T) {
+	invs := []lifecycle.Invalidation{
+		lifecycle.InvalidateRoot("01root"),
+		lifecycle.InvalidateKey("01sa-key"),
+	}
+	got := appendUniqueKeyInvalidations(invs, []string{"01sa-key", "01user-key", "01user-key"})
+	want := []lifecycle.Invalidation{
+		lifecycle.InvalidateRoot("01root"),
+		lifecycle.InvalidateKey("01sa-key"),
+		lifecycle.InvalidateKey("01user-key"),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }

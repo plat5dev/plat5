@@ -106,7 +106,10 @@ mod tests {
             roles_property: None,
         };
         let env = sample_spec();
-        assert_eq!(resolve_authorizer(Some(&doc), Some(&env)).unwrap(), Some(env.clone()));
+        assert_eq!(
+            resolve_authorizer(Some(&doc), Some(&env)).unwrap(),
+            Some(env.clone())
+        );
         assert!(resolve_authorizer(None, Some(&env)).unwrap().is_none());
         assert!(resolve_authorizer(None, None).unwrap().is_none());
 
@@ -114,7 +117,9 @@ mod tests {
             mode: "authzen".into(),
             roles_property: Some("cerbos.roles".into()),
         };
-        let resolved = resolve_authorizer(Some(&with_roles), Some(&env)).unwrap().unwrap();
+        let resolved = resolve_authorizer(Some(&with_roles), Some(&env))
+            .unwrap()
+            .unwrap();
         assert_eq!(resolved.roles_property.as_deref(), Some("cerbos.roles"));
 
         let reserved = AuthorizerDoc {

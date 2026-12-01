@@ -637,7 +637,7 @@ fn parse_authorizer_env(
     let token = match trimmed_token {
         None => None,
         Some(tok) => {
-            if tok.bytes().any(|b| b < 0x20 || b >= 0x7f)
+            if tok.bytes().any(|b| !(0x20..0x7f).contains(&b))
                 || reqwest::header::HeaderValue::from_str(&format!("Bearer {tok}")).is_err()
             {
                 return Err(GatewayConfigError::Invalid {

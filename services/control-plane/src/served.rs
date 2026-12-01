@@ -264,9 +264,7 @@ mod tests {
         assert_eq!(identity["reserved_slugs"], json!([]));
         assert!(identity.get("services").is_none());
         assert!(identity.get("custom_roles").is_none());
-        assert!(identity["permission_catalog"]
-            .get("project:read")
-            .is_some());
+        assert!(identity["permission_catalog"].get("project:read").is_some());
         assert!(identity["permission_catalog"].get("*").is_none());
 
         let mut custom = base();

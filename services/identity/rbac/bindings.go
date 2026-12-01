@@ -356,7 +356,8 @@ func (s *Store) DeleteBinding(ctx context.Context, snap *feed.Snapshot, nodeID, 
 
 // Membership is what one member holds at a node: its status, the unexpired
 // bindings that count for it there, and the permissions they grant.
-// Built-in RBAC only (404 when an external authorizer is configured).
+// Available when Plat5 manages roles (404 when an external authorizer is
+// configured without `roles`).
 type Membership struct {
 	MemberID    string
 	Status      string

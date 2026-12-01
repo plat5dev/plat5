@@ -211,7 +211,7 @@ func TestReadResourceSearchValidation(t *testing.T) {
 func TestAdmitResponseAlwaysIncludesEveryField(t *testing.T) {
 	// The gateway requires every AdmitResponse field to be present on the wire,
 	// even when nil (it treats a missing key as identity failing with 503).
-	raw, err := json.Marshal(admitResponse(&Admitted{Valid: true, UserID: "01u"}))
+	raw, err := json.Marshal(admitResponse(&Admitted{Valid: true, UserID: "01u", KeyType: KeyTypeUser, UserCredential: true}))
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
@@ -222,12 +222,16 @@ func TestAdmitResponseAlwaysIncludesEveryField(t *testing.T) {
 	for _, key := range []string{
 		"valid",
 		"key_id",
+		"key_type",
+		"user_credential",
 		"allowed_cidrs",
 		"root_allowed_cidrs",
 		"nodes",
 		"member_id",
+		"member_type",
 		"user_id",
 		"permissions",
+		"roles",
 		"credential_scopes",
 		"rate_limit_tier",
 		"expires_at",
@@ -237,5 +241,62 @@ func TestAdmitResponseAlwaysIncludesEveryField(t *testing.T) {
 		if _, ok := m[key]; !ok {
 			t.Errorf("AdmitResponse JSON missing required key %q: %s", key, string(raw))
 		}
+	}
+	if m["key_type"] != KeyTypeUser || m["user_credential"] != true {
+		t.Errorf("unexpected key_type/user_credential: %s", string(raw))
+	}
+}
+
+func TestIsUserCredential(t *testing.T) {
+	cases := []struct {
+		name string
+		p    admitPrincipal
+		idp  *IdPClaims
+		want bool
+	}{
+		{
+			name: "unscoped JWT",
+			p:    admitPrincipal{kind: principalUser, userID: "01u"},
+			idp:  &IdPClaims{Issuer: "https://idp.test", Subject: "alice"},
+			want: true,
+		},
+		{
+			name: "scoped JWT",
+			p:    admitPrincipal{kind: principalUser, userID: "01u"},
+			idp:  &IdPClaims{Issuer: "https://idp.test", Subject: "alice", HasScopes: true, Scopes: []string{"project:read"}},
+			want: false,
+		},
+		{
+			name: "unrestricted personal user_key",
+			p:    admitPrincipal{kind: principalUser, userID: "01u", keyID: "01k", keyType: KeyTypeUser},
+			want: true,
+		},
+		{
+			name: "scope-narrowed personal user_key",
+			p:    admitPrincipal{kind: principalUser, userID: "01u", keyID: "01k", keyType: KeyTypeUser, scopes: []string{"project:read"}},
+			want: false,
+		},
+		{
+			name: "root-narrowed personal user_key",
+			p:    admitPrincipal{kind: principalUser, userID: "01u", keyID: "01k", keyType: KeyTypeUser, allowedRoots: []string{"01r"}},
+			want: false,
+		},
+		{
+			name: "user member_key",
+			p:    admitPrincipal{kind: principalUser, memberID: "01m", keyID: "01k", keyType: KeyTypeMember},
+			want: false,
+		},
+		{
+			name: "service account member_key",
+			p:    admitPrincipal{kind: "service_account", memberID: "01m", keyID: "01k", keyType: KeyTypeMember},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isUserCredential(&tc.p, tc.idp); got != tc.want {
+				t.Fatalf("isUserCredential() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

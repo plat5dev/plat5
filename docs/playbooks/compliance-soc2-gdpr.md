@@ -25,7 +25,7 @@ To rely on the control mappings below in an audit, run Plat5 with these settings
 
 ### Identity & authentication
 - **Use an enterprise IdP, not Plat5 Auth.** [Plat5 Auth](https://github.com/plat5dev/auth) is a lightweight reference issuer for local development and simple setups; it does not provide SAML federation, MFA/passkeys, SCIM, or account-lockout policies. In production, point the gateway at a SOC 2 / enterprise IdP (Okta, Auth0, Keycloak, WorkOS, Clerk) and configure `AUTH_ISSUER`, explicit `AUTH_ALLOWED_AUDIENCES` (never `*`), and `AUTH_JWKS_URI` if your IdP doesn't use OIDC discovery.
-- **Enforce org-level MFA/SSO and IP guardrails.** Expose relevant IdP claims via `policy_claims` in `plat5.yml` (e.g., `amr`, `idp_connection`) so enterprise tenants can require SSO/MFA, restrict `allowed_cidrs`, and set `allow_personal_keys: false` ([Enterprise B2B SaaS](enterprise-b2b.md#lock-down-an-organizations-auth--network-policy)).
+- **Enforce org-level MFA/SSO and IP guardrails.** Expose relevant IdP claims via `policy_claims` in `plat5.yml` (e.g., `amr`, `idp_connection`) so enterprise tenants can require SSO/MFA, restrict `allowed_cidrs`, and set both `allow_personal_keys: false` and `allow_member_keys: false` (`required_idp_claims` evaluates JWTs only and `allow_member_keys` defaults to `true`) ([Enterprise B2B SaaS](enterprise-b2b.md#lock-down-an-organizations-auth--network-policy)).
 - **Separate internal staff access.** If you run [Plat5 Operator](https://github.com/plat5dev/operator) for internal staff/support workflows, configure it with a separate staff IdP, hardware MFA, and VPN/tailnet network isolation — never share the customer IdP.
 
 ### Audit logging & security monitoring

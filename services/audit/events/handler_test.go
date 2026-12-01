@@ -278,7 +278,7 @@ func TestListFilters(t *testing.T) {
 		"bad request id":           "?request_id=a%20b",
 		"bad created id":           "?created_id=a%20b",
 		"bracketless key":          "?params=m",
-		"key prefix, no key":       "?key_prefix=plat5-k-2",
+		"key prefix, no key":       "?key_prefix=plat5-uk-1",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if code, body := do(t, app, http.MethodGet, "/nodes/01o/audit-events"+q, ""); code != http.StatusUnprocessableEntity {

@@ -540,7 +540,13 @@ mod tests {
     #[tokio::test]
     async fn anything_but_a_jwt_on_bearer_is_a_key_as_sent() {
         let a = authenticator();
-        for key in ["plat5-k-2-abc", "sk_live_x", "a.b", "a.b.c.d"] {
+        for key in [
+            "plat5-uk-1-abc",
+            "plat5-mk-1-abc",
+            "sk_live_x",
+            "a.b",
+            "a.b.c.d",
+        ] {
             assert_eq!(
                 a.present(
                     &request(Some(&format!("Bearer {key}"))),
@@ -577,7 +583,7 @@ mod tests {
             Err(AuthError::JwtValidationUnavailable)
         );
         let mut req = request(None);
-        req.insert_header("X-API-Key", "plat5-k-2-abc").unwrap();
+        req.insert_header("X-API-Key", "plat5-uk-1-abc").unwrap();
         assert_eq!(
             a.present(&req, &paths(&["name"]), &[]).await,
             Err(AuthError::MissingAuthorization),

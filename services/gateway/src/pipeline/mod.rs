@@ -427,22 +427,25 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
     }
 
     /// Shared admit evaluation for both normal requests and `POST /access/routes`.
-    /// Also returns `key_id` whenever identity recognized an API key, for request logs.
+    /// Also returns the resolved `auth_type` and `key_id` whenever identity
+    /// recognized an API key, for request logs and auth failure metrics.
     pub(super) async fn admit_credential(
         &self,
         matched: &Matched,
         credential: AdmitCredential,
         kid: Option<String>,
         ip: &str,
-    ) -> (Option<String>, AdmitOutcome) {
-        let auth_type = credential.auth_type();
+    ) -> (AuthType, Option<String>, AdmitOutcome) {
+        let fallback_auth_type = credential.auth_type();
         let req = admit_request(matched, credential);
         let Ok(answer) = self.admit.get(&req).await else {
-            return (None, AdmitOutcome::Unavailable);
+            return (fallback_auth_type, None, AdmitOutcome::Unavailable);
         };
+        let auth_type = AuthType::from_key_type(answer.key_type.as_deref(), fallback_auth_type);
         let key_id = answer.key_id.clone();
         if !answer.valid || !answer.allows_ip(ip) {
             return (
+                auth_type,
                 key_id.clone(),
                 AdmitOutcome::InvalidCredential {
                     auth_type,
@@ -452,10 +455,11 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
             );
         }
         if req.chain.is_empty() && answer.user_id.is_none() {
-            return (key_id, AdmitOutcome::UserRouteForbidden);
+            return (auth_type, key_id, AdmitOutcome::UserRouteForbidden);
         }
         if !answer.allows_root_ip(ip) {
             return (
+                auth_type,
                 key_id,
                 AdmitOutcome::NotAdmitted {
                     root_ip_rejected: true,
@@ -464,6 +468,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         }
         if answer.refused(&req) {
             return (
+                auth_type,
                 key_id,
                 AdmitOutcome::NotAdmitted {
                     root_ip_rejected: false,
@@ -471,6 +476,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
             );
         }
         (
+            auth_type,
             key_id,
             AdmitOutcome::Admitted(Box::new(caller_from_answer(&req, &answer, auth_type, kid))),
         )
@@ -496,7 +502,9 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
                 p.into_admit()
             }
         };
-        let (key_id, outcome) = self.admit_credential(matched, credential, kid, ip).await;
+        let (auth_type, key_id, outcome) =
+            self.admit_credential(matched, credential, kid, ip).await;
+        cred.auth_type = Some(auth_type);
         if key_id.is_some() {
             cred.key_id = key_id;
         }
@@ -652,11 +660,13 @@ pub(super) fn prepare_authorization(
         return Ok(AuthzDecision::Deny);
     }
     let Some(spec) = authorizer else {
-        return Ok(if permitted(&Required::AnyOf(actions), caller.permissions()) {
-            AuthzDecision::Allow
-        } else {
-            AuthzDecision::Deny
-        });
+        return Ok(
+            if permitted(&Required::AnyOf(actions), caller.permissions()) {
+                AuthzDecision::Allow
+            } else {
+                AuthzDecision::Deny
+            },
+        );
     };
     if spec.roles_property.is_some() && caller.roles().is_empty() {
         return Ok(AuthzDecision::Deny);

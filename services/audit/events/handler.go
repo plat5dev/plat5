@@ -235,11 +235,12 @@ func (h *Handler) Export(c fiber.Ctx) error {
 	wait, cancel := context.WithTimeout(ctx, h.wait)
 	defer cancel()
 	for {
+		epoch := h.head.Epoch()
 		head, err := h.store.ExportHead(ctx)
 		if err != nil {
 			return dbError(ctx, "read audit export head", err)
 		}
-		h.head.Sync(head)
+		h.head.Sync(head, epoch)
 		if after > head {
 			return errors.CursorAheadError()
 		}

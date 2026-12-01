@@ -16,7 +16,7 @@ import (
 // table (docs/concepts/access.md#how-a-request-is-decided).
 
 // admitFields is every field of every answer.
-var admitFields = []string{"valid", "key_id", "allowed_cidrs", "root_allowed_cidrs", "nodes", "member_id", "user_id", "permissions", "invalidation_seq", "config_revision"}
+var admitFields = []string{"valid", "key_id", "key_type", "user_credential", "allowed_cidrs", "root_allowed_cidrs", "nodes", "member_id", "user_id", "permissions", "invalidation_seq", "config_revision"}
 
 // gatewayStatus is what the gateway answers for an admit response on a route
 // requiring need (nil on a user route, "any_member" for any member).
@@ -391,5 +391,128 @@ func TestAdmitFirstSignInRace(t *testing.T) {
 	}
 	if got := e.userEventsAfter(0); !slices.Equal(got, []string{"user.created " + e.userOf("racer")}) {
 		t.Fatalf("user events %v", got)
+	}
+}
+
+// TestAdmitMemberAndUserKeys verifies key_type ("user_key" vs "member_key"),
+// user_credential (true vs false), cross-org denial for org-scoped member keys,
+// allow_member_keys / allow_personal_keys security policy enforcement, and
+// suspended member / suspended user denial.
+func TestAdmitMemberAndUserKeys(t *testing.T) {
+	e := setup(t)
+
+	alice := e.person("alice")
+	gruow, _ := e.org(alice, "Gruow")
+	apps := e.child(gruow, "folder", "apps")
+	web := e.child(apps, "project", "web")
+	other, _ := e.org(e.person("erin"), "Other")
+
+	// bob is a member of BOTH gruow and other.
+	bobGruowM := e.join(gruow, "bob", "developer")
+	_ = e.join(other, "bob", "developer")
+	bobUserID := e.userOf("bob")
+
+	bobUserKey := e.userKey(bobUserID)
+	bobNarrowedUserKey, err := e.members.CreateUserKey(e.ctx, bobUserID, members.UserKeyCreate{
+		Name:   "narrowed",
+		Scopes: []string{"project:read"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobMemberKey := e.memberKey(gruow.ID, bobGruowM)
+	saM, saKey := e.serviceAccount(web, "developer")
+
+	webChain := []string{"organization", "gruow", "folder", "apps", "project", "web"}
+	otherChain := []string{"organization", "other"}
+
+	// 1. Un-narrowed personal user_key: key_type="user_key", user_credential=true on user & org routes.
+	r := e.admit(keyBody(bobUserKey))
+	if r.body["valid"] != true || r.body["key_type"] != "user_key" || r.body["user_credential"] != true || r.body["user_id"] != bobUserID {
+		t.Fatalf("unrestricted personal user key on user route: %v", r.body)
+	}
+	r = e.admit(keyBody(bobUserKey, webChain...))
+	if r.body["valid"] != true || r.body["key_type"] != "user_key" || r.body["user_credential"] != true || r.body["member_id"] != bobGruowM {
+		t.Fatalf("unrestricted personal user key on org route: %v", r.body)
+	}
+
+	// 2. Scope-narrowed personal user_key: key_type="user_key", user_credential=false, refused on user route.
+	r = e.admit(keyBody(bobNarrowedUserKey.Secret))
+	if r.body["valid"] != true || r.body["key_type"] != "user_key" || r.body["user_credential"] != false || r.body["user_id"] != nil {
+		t.Fatalf("narrowed personal user key on user route: %v", r.body)
+	}
+	r = e.admit(keyBody(bobNarrowedUserKey.Secret, webChain...))
+	if r.body["valid"] != true || r.body["key_type"] != "user_key" || r.body["user_credential"] != false || r.body["member_id"] != bobGruowM {
+		t.Fatalf("narrowed personal user key on org route: %v", r.body)
+	}
+
+	// 3. Org-scoped user member_key: key_type="member_key", user_credential=false, admitted in own org,
+	//    denied on user routes and denied cross-org (even though bob is a member of other).
+	r = e.admit(keyBody(bobMemberKey, webChain...))
+	if r.body["valid"] != true || r.body["key_type"] != "member_key" || r.body["user_credential"] != false ||
+		r.body["member_id"] != bobGruowM || r.body["member_type"] != "user" {
+		t.Fatalf("user member key in own org: %v", r.body)
+	}
+	r = e.admit(keyBody(bobMemberKey))
+	if gatewayStatus(r, nil) != 403 || r.body["key_type"] != "member_key" || r.body["user_credential"] != false || r.body["user_id"] != nil {
+		t.Fatalf("user member key on user route: %v", r.body)
+	}
+	r = e.admit(keyBody(bobMemberKey, otherChain...))
+	if gatewayStatus(r, "any_member") != 403 || r.body["valid"] != true || r.body["key_type"] != "member_key" || r.body["member_id"] != nil {
+		t.Fatalf("user member key cross-org must be denied: %v", r.body)
+	}
+
+	// 4. Service account member_key: key_type="member_key", user_credential=false, member_type="service_account".
+	r = e.admit(keyBody(saKey, webChain...))
+	if r.body["valid"] != true || r.body["key_type"] != "member_key" || r.body["user_credential"] != false ||
+		r.body["member_id"] != saM || r.body["member_type"] != "service_account" {
+		t.Fatalf("service account member key: %v", r.body)
+	}
+
+	// 5. allow_member_keys: false blocks user member keys while keeping service account keys working.
+	falseVal := false
+	trueVal := true
+	if _, _, err := e.members.PatchSecurityPolicy(e.ctx, e.snap(), gruow.ID, members.SecurityPolicyPatch{
+		AllowMemberKeys: &falseVal,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r = e.admit(keyBody(bobMemberKey, webChain...))
+	if gatewayStatus(r, "any_member") != 403 || r.body["valid"] != true || r.body["key_type"] != "member_key" || r.body["member_id"] != nil {
+		t.Fatalf("allow_member_keys=false must deny user member key: %v", r.body)
+	}
+	r = e.admit(keyBody(saKey, webChain...))
+	if gatewayStatus(r, []string{"project:read"}) != 200 || r.body["member_id"] != saM {
+		t.Fatalf("allow_member_keys=false must still allow service account key: %v", r.body)
+	}
+	if _, _, err := e.members.PatchSecurityPolicy(e.ctx, e.snap(), gruow.ID, members.SecurityPolicyPatch{
+		AllowMemberKeys: &trueVal,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 6. Suspended member in org denies member key on org route (403); reactivating restores access.
+	if _, _, err := e.members.SetMemberStatus(e.ctx, gruow.ID, bobGruowM, members.StatusSuspended); err != nil {
+		t.Fatal(err)
+	}
+	r = e.admit(keyBody(bobMemberKey, webChain...))
+	if gatewayStatus(r, "any_member") != 403 || r.body["valid"] != true || r.body["key_type"] != "member_key" || r.body["member_id"] != nil {
+		t.Fatalf("suspended member key must be denied: %v", r.body)
+	}
+	if _, _, err := e.members.SetMemberStatus(e.ctx, gruow.ID, bobGruowM, members.StatusActive); err != nil {
+		t.Fatal(err)
+	}
+	r = e.admit(keyBody(bobMemberKey, webChain...))
+	if gatewayStatus(r, []string{"project:read"}) != 200 || r.body["member_id"] != bobGruowM {
+		t.Fatalf("reactivated member key should be admitted: %v", r.body)
+	}
+
+	// 7. Globally suspended user rejects member key with valid=false (401).
+	if _, _, err := e.members.SetStatus(e.ctx, bobUserID, members.StatusSuspended); err != nil {
+		t.Fatal(err)
+	}
+	r = e.admit(keyBody(bobMemberKey, webChain...))
+	if gatewayStatus(r, "any_member") != 401 || r.body["valid"] != false {
+		t.Fatalf("globally suspended user's member key must be 401: %v", r.body)
 	}
 }

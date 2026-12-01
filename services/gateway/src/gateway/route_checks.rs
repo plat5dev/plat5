@@ -99,7 +99,7 @@ impl Gateway {
                 &checks,
                 &ip,
                 ctx.request_id.as_deref().unwrap_or(""),
-                &mut ctx.credential.key_id,
+                &mut ctx.credential,
             )
             .await;
         let checked = match checked {

@@ -23,7 +23,7 @@ const IP: &str = "203.0.113.7";
 const IP_BUCKET: &str = "@auth-failure:203.0.113.7";
 
 fn key() -> Presented {
-    Presented::Key("plat5-k-2-AAAA".into())
+    Presented::Key("plat5-uk-1-AAAA".into())
 }
 
 fn jwt() -> Presented {
@@ -303,7 +303,7 @@ async fn every_catalog_route_matches_admits_limits_and_fills_its_upstream() {
             let req = h.last_request();
             assert_eq!(
                 req.credential,
-                AdmitCredential::Credential("plat5-k-2-AAAA".into())
+                AdmitCredential::Credential("plat5-uk-1-AAAA".into())
             );
             let refs: Vec<(String, String)> = req
                 .chain
@@ -997,7 +997,7 @@ fn checks(list: &[(&str, &str)]) -> Vec<Check> {
 }
 
 fn key_credential() -> AdmitCredential {
-    AdmitCredential::Credential("plat5-k-2-AAAA".into())
+    AdmitCredential::Credential("plat5-uk-1-AAAA".into())
 }
 
 fn jwt_credential() -> AdmitCredential {
@@ -2123,7 +2123,7 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
         AUTH_FAILURE,
         crate::authorizer::AuthorizerCache::new(pdp.clone()),
     );
-    let mut key_id = None;
+    let mut cred_checks = RequestCredential::default();
     let checked = p_checks
         .check_routes_with_authorizer(
             &snapshot.routes,
@@ -2138,13 +2138,13 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
             ]),
             IP,
             "r6",
-            &mut key_id,
+            &mut cred_checks,
         )
         .await
         .unwrap();
     assert_eq!(checked.allowed, vec![true, false, true, false]);
     assert_eq!(checked.key_id.as_deref(), Some(KEY_ID));
-    assert_eq!(key_id.as_deref(), Some(KEY_ID));
+    assert_eq!(cred_checks.key_id.as_deref(), Some(KEY_ID));
     assert_eq!(pdp.batch_calls.load(Ordering::SeqCst), 1);
 
     // 6. Invalid API key on POST /access/routes does NOT write a credential rate-limit bucket.
@@ -2159,7 +2159,7 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
         AUTH_FAILURE,
         crate::authorizer::AuthorizerCache::new(pdp.clone()),
     );
-    let mut invalid_key_id = None;
+    let mut invalid_cred = RequestCredential::default();
     let err = p_invalid
         .check_routes_with_authorizer(
             &snapshot.routes,
@@ -2169,7 +2169,7 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
             &checks(&[("GET", "/orgs/acme/projects/web/docs/doc-1")]),
             IP,
             "r7",
-            &mut invalid_key_id,
+            &mut invalid_cred,
         )
         .await
         .unwrap_err();
@@ -2201,7 +2201,7 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
         AUTH_FAILURE,
         crate::authorizer::AuthorizerCache::new(pdp.clone()),
     );
-    let mut jwt_kid = None;
+    let mut jwt_cred = RequestCredential::default();
     let _ = p_jwt
         .check_routes_with_authorizer(
             &snapshot.routes,
@@ -2211,7 +2211,7 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
             &checks(&[("GET", "/orgs/acme/projects/web/docs/doc-1")]),
             IP,
             "r8a",
-            &mut jwt_kid,
+            &mut jwt_cred,
         )
         .await
         .unwrap();
@@ -2228,7 +2228,7 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
             ]),
             IP,
             "r8b",
-            &mut jwt_kid,
+            &mut jwt_cred,
         )
         .await
         .unwrap_err();
@@ -2251,7 +2251,7 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
         AUTH_FAILURE,
         crate::authorizer::AuthorizerCache::new(pdp.clone()),
     );
-    let mut k1 = None;
+    let mut c1 = RequestCredential::default();
     let _ = p_key
         .check_routes_with_authorizer(
             &snapshot.routes,
@@ -2261,12 +2261,12 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
             &checks(&[("GET", "/orgs/acme/projects/web/docs/doc-1")]),
             IP,
             "r9a",
-            &mut k1,
+            &mut c1,
         )
         .await
         .unwrap();
     let calls_before = key_admit.calls.load(Ordering::SeqCst);
-    let mut k2 = None;
+    let mut c2 = RequestCredential::default();
     let err = p_key
         .check_routes_with_authorizer(
             &snapshot.routes,
@@ -2279,13 +2279,13 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
             ]),
             IP,
             "r9b",
-            &mut k2,
+            &mut c2,
         )
         .await
         .unwrap_err();
     assert!(matches!(err, Rejection::RateLimited { .. }));
     assert_eq!(key_admit.calls.load(Ordering::SeqCst), calls_before + 1);
-    assert_eq!(k2.as_deref(), Some(KEY_ID));
+    assert_eq!(c2.key_id.as_deref(), Some(KEY_ID));
 }
 
 #[tokio::test]
@@ -2348,7 +2348,7 @@ async fn authzen_with_roles_passes_nested_roles_and_short_circuits_empty_roles()
         Ok(Presented::Key("k".into())),
         &mut cred,
         snapshot.authorizer.as_ref(),
-        "r-hyb-1",
+        "r-roles-1",
     )
     .await
     .unwrap();
@@ -2389,7 +2389,7 @@ async fn authzen_with_roles_passes_nested_roles_and_short_circuits_empty_roles()
             Ok(Presented::Key("k".into())),
             &mut cred2,
             snapshot.authorizer.as_ref(),
-            "r-hyb-2",
+            "r-roles-2",
         )
         .await
         .unwrap_err();
@@ -2447,12 +2447,17 @@ async fn user_credential_route_guard_and_key_type_auth_type() {
     );
     let mut cred = RequestCredential::default();
     let err = p_member
-        .decide(&matched, IP, Ok(Presented::Key("plat5-mk-1-x".into())), &mut cred)
+        .decide(
+            &matched,
+            IP,
+            Ok(Presented::Key("plat5-mk-1-x".into())),
+            &mut cred,
+        )
         .await
         .unwrap_err();
     assert!(matches!(err.rejection, Rejection::Denied));
     assert_eq!(cred.auth_type, Some(AuthType::MemberKey));
-    let mut key_id_m = None;
+    let mut cred_m = RequestCredential::default();
     let checked_m = p_member
         .check_routes_with_authorizer(
             &snapshot.routes,
@@ -2462,11 +2467,13 @@ async fn user_credential_route_guard_and_key_type_auth_type() {
             &checks(&[("POST", "/orgs/acme/membership/keys")]),
             IP,
             "rc-1",
-            &mut key_id_m,
+            &mut cred_m,
         )
         .await
         .unwrap();
     assert_eq!(checked_m.allowed, vec![false]);
+    assert_eq!(checked_m.auth_type, AuthType::MemberKey);
+    assert_eq!(cred_m.auth_type, Some(AuthType::MemberKey));
 
     // 2. Un-narrowed user key (user_credential: true) is allowed and carries AuthType::UserKey.
     let mut user_ans = answer_for(&matched.route, &[]);
@@ -2483,7 +2490,12 @@ async fn user_credential_route_guard_and_key_type_auth_type() {
     );
     let mut cred_u = RequestCredential::default();
     let dec = p_user
-        .decide(&matched, IP, Ok(Presented::Key("plat5-uk-1-x".into())), &mut cred_u)
+        .decide(
+            &matched,
+            IP,
+            Ok(Presented::Key("plat5-uk-1-x".into())),
+            &mut cred_u,
+        )
         .await
         .unwrap();
     assert_eq!(cred_u.auth_type, Some(AuthType::UserKey));
@@ -2491,7 +2503,7 @@ async fn user_credential_route_guard_and_key_type_auth_type() {
         Admitted::Caller(c) => assert_eq!(c.auth_type, AuthType::UserKey),
         Admitted::Public => panic!("expected caller"),
     }
-    let mut key_id_u = None;
+    let mut cred_u_rc = RequestCredential::default();
     let checked_u = p_user
         .check_routes_with_authorizer(
             &snapshot.routes,
@@ -2501,9 +2513,216 @@ async fn user_credential_route_guard_and_key_type_auth_type() {
             &checks(&[("POST", "/orgs/acme/membership/keys")]),
             IP,
             "rc-2",
-            &mut key_id_u,
+            &mut cred_u_rc,
         )
         .await
         .unwrap();
     assert_eq!(checked_u.allowed, vec![true]);
+    assert_eq!(checked_u.auth_type, AuthType::UserKey);
+    assert_eq!(cred_u_rc.auth_type, Some(AuthType::UserKey));
+}
+
+#[tokio::test]
+async fn recognized_key_auth_type_propagates_on_non_admitted_and_route_checks() {
+    let feed = json!({
+        "revision": 1,
+        "kinds": { "organization": { "path": "/orgs/{organization}" } },
+        "rate_limits": {},
+        "defaults": { "timeouts": { "connect": "2s", "read": "30s" }, "max_body_bytes": 1024, "rate_limit": [] },
+        "services": {
+            "identity": {
+                "url": "http://identity:3000",
+                "timeouts": { "connect": "2s", "read": "30s" },
+                "max_body_bytes": 1024,
+                "routes": [
+                    {
+                        "path": "/user",
+                        "method": "GET",
+                        "scope": "user",
+                        "upstream": "/users/{user.id}",
+                        "rate_limit": [],
+                        "audit": false,
+                        "allow_deleted": false
+                    },
+                    {
+                        "path": "/orgs/{organization}",
+                        "method": "GET",
+                        "scope": "organization",
+                        "upstream": "/nodes/{organization.id}",
+                        "permissions": "any_member",
+                        "rate_limit": [],
+                        "audit": false,
+                        "allow_deleted": false
+                    }
+                ]
+            }
+        }
+    });
+    let snapshot = crate::control_plane::build_with_authorizer(feed, None).unwrap();
+    let user_route = snapshot.routes.find_route("/user", "GET").unwrap();
+    let org_route = snapshot.routes.find_route("/orgs/acme", "GET").unwrap();
+
+    // 1. Key IP allowlist rejection (InvalidCredential, 401): emits "member_key" on cred and failure log.
+    let mut ip_denied_ans = answer_for(&org_route.route, &["*"]);
+    ip_denied_ans.key_type = Some("member_key".into());
+    ip_denied_ans.allowed_cidrs = vec!["10.0.0.0/8".parse().unwrap()];
+    let p_ip = Pipeline::new(
+        AdmitCache::new(
+            Arc::new(FakeAdmit::new(Ok(ip_denied_ans))),
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+        ),
+        Arc::new(MemCounter::default()),
+        AUTH_FAILURE,
+    );
+    let mut cred_ip = RequestCredential::default();
+    let err = p_ip
+        .decide(
+            &org_route,
+            IP,
+            Ok(Presented::Key("plat5-mk-1-ip".into())),
+            &mut cred_ip,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.rejection,
+        Rejection::Unauthorized(AuthError::InvalidCredential)
+    ));
+    assert_eq!(cred_ip.auth_type, Some(AuthType::MemberKey));
+    assert_eq!(cred_ip.key_id.as_deref(), Some(KEY_ID));
+
+    // Same IP-rejected key on POST /access/routes propagates AuthType::MemberKey to cred.
+    let mut rc_ip_cred = RequestCredential::default();
+    let rc_ip_err = p_ip
+        .check_routes_with_authorizer(
+            &snapshot.routes,
+            &snapshot.default_policies,
+            None,
+            &AdmitCredential::Credential("plat5-mk-1-ip".into()),
+            &checks(&[("GET", "/orgs/acme")]),
+            IP,
+            "rc-ip",
+            &mut rc_ip_cred,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        rc_ip_err,
+        Rejection::Unauthorized(AuthError::InvalidCredential)
+    ));
+    assert_eq!(rc_ip_cred.auth_type, Some(AuthType::MemberKey));
+    assert_eq!(rc_ip_cred.key_id.as_deref(), Some(KEY_ID));
+
+    // 2. UserRouteForbidden (403): member key calling /user propagates AuthType::MemberKey.
+    let mut urf_ans = user_route_forbidden();
+    urf_ans.key_type = Some("member_key".into());
+    let p_urf = Pipeline::new(
+        AdmitCache::new(
+            Arc::new(FakeAdmit::new(Ok(urf_ans))),
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+        ),
+        Arc::new(MemCounter::default()),
+        AUTH_FAILURE,
+    );
+    let mut cred_urf = RequestCredential::default();
+    let err = p_urf
+        .decide(
+            &user_route,
+            IP,
+            Ok(Presented::Key("plat5-mk-1-urf".into())),
+            &mut cred_urf,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err.rejection, Rejection::UserRouteForbidden));
+    assert_eq!(cred_urf.auth_type, Some(AuthType::MemberKey));
+
+    let mut rc_urf_cred = RequestCredential::default();
+    let checked_urf = p_urf
+        .check_routes_with_authorizer(
+            &snapshot.routes,
+            &snapshot.default_policies,
+            None,
+            &AdmitCredential::Credential("plat5-mk-1-urf".into()),
+            &checks(&[("GET", "/user")]),
+            IP,
+            "rc-urf",
+            &mut rc_urf_cred,
+        )
+        .await
+        .unwrap();
+    assert_eq!(checked_urf.allowed, vec![false]);
+    assert_eq!(checked_urf.auth_type, AuthType::MemberKey);
+    assert_eq!(rc_urf_cred.auth_type, Some(AuthType::MemberKey));
+
+    // 3. NotAdmitted (403, e.g. allow_personal_keys: false or not in tree): propagates AuthType::UserKey.
+    let mut not_admitted_ans = not_in_tree();
+    not_admitted_ans.key_type = Some("user_key".into());
+    let p_na = Pipeline::new(
+        AdmitCache::new(
+            Arc::new(FakeAdmit::new(Ok(not_admitted_ans))),
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+        ),
+        Arc::new(MemCounter::default()),
+        AUTH_FAILURE,
+    );
+    let mut cred_na = RequestCredential::default();
+    let err = p_na
+        .decide(
+            &org_route,
+            IP,
+            Ok(Presented::Key("plat5-uk-1-na".into())),
+            &mut cred_na,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err.rejection, Rejection::NotFound));
+    assert_eq!(cred_na.auth_type, Some(AuthType::UserKey));
+
+    let mut rc_na_cred = RequestCredential::default();
+    let checked_na = p_na
+        .check_routes_with_authorizer(
+            &snapshot.routes,
+            &snapshot.default_policies,
+            None,
+            &AdmitCredential::Credential("plat5-uk-1-na".into()),
+            &checks(&[("GET", "/orgs/acme")]),
+            IP,
+            "rc-na",
+            &mut rc_na_cred,
+        )
+        .await
+        .unwrap();
+    assert_eq!(checked_na.allowed, vec![false]);
+    assert_eq!(checked_na.auth_type, AuthType::UserKey);
+    assert_eq!(rc_na_cred.auth_type, Some(AuthType::UserKey));
+
+    // 4. Root IP allowlist rejection (NotAdmitted with root_ip_rejected: true): propagates AuthType::UserKey.
+    let mut root_ip_ans = answer_for(&org_route.route, &["*"]);
+    root_ip_ans.key_type = Some("user_key".into());
+    root_ip_ans.root_allowed_cidrs = vec!["10.0.0.0/8".parse().unwrap()];
+    let p_rip = Pipeline::new(
+        AdmitCache::new(
+            Arc::new(FakeAdmit::new(Ok(root_ip_ans))),
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+        ),
+        Arc::new(MemCounter::default()),
+        AUTH_FAILURE,
+    );
+    let mut cred_rip = RequestCredential::default();
+    let err = p_rip
+        .decide(
+            &org_route,
+            IP,
+            Ok(Presented::Key("plat5-uk-1-rip".into())),
+            &mut cred_rip,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err.rejection, Rejection::NotFound));
+    assert_eq!(cred_rip.auth_type, Some(AuthType::UserKey));
 }

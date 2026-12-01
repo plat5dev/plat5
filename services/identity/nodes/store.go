@@ -796,9 +796,7 @@ func (s *Store) purgeTree(ctx context.Context, rootID string, now time.Time) (in
 		if err != nil {
 			return 0, err
 		}
-		for _, kid := range mkIDs {
-			invs = append(invs, lifecycle.InvalidateKey(kid))
-		}
+		invs = appendUniqueKeyInvalidations(invs, mkIDs)
 		if _, err := tx.Exec(ctx, `DELETE FROM member_api_keys WHERE member_id = ANY($1)`, removedIDs); err != nil {
 			return 0, err
 		}
@@ -991,6 +989,23 @@ func nodeInvalidations(ctx context.Context, tx pgx.Tx, rootID string, changed []
 		invs = append(invs, lifecycle.InvalidateKey(kid))
 	}
 	return invs, nil
+}
+
+func appendUniqueKeyInvalidations(invs []lifecycle.Invalidation, keyIDs []string) []lifecycle.Invalidation {
+	seen := make(map[string]struct{}, len(invs)+len(keyIDs))
+	for _, inv := range invs {
+		if inv.Scope == lifecycle.ScopeKey {
+			seen[inv.Target] = struct{}{}
+		}
+	}
+	for _, kid := range keyIDs {
+		if _, ok := seen[kid]; ok {
+			continue
+		}
+		seen[kid] = struct{}{}
+		invs = append(invs, lifecycle.InvalidateKey(kid))
+	}
+	return invs
 }
 
 func recordNodeCommit(ctx context.Context, tx pgx.Tx, typ string, nodes []changedNode, invs []lifecycle.Invalidation) (int64, error) {

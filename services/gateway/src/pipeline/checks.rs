@@ -7,9 +7,10 @@ use serde_json::Value;
 
 use super::{
     prepare_authorization, unauthorized, AdmitOutcome, AuthzDecision, Counter, Pipeline, Rejection,
+    RequestCredential,
 };
 use crate::auth::admit::{credential_hash, Admit, AdmitCredential};
-use crate::auth::{AuthError, Presented};
+use crate::auth::{AuthError, AuthType, Presented};
 use crate::authorizer::{Authorizer, AuthorizerSpec, AuthzenRequest};
 use crate::rate_limit::{Bucket, RateLimitInfo};
 use crate::route_map::{Policy, RouteMap, Scope};
@@ -121,8 +122,8 @@ fn public_path(path: &str) -> bool {
 /// Why one check has no answer: the whole call is refused instead.
 #[derive(Debug, PartialEq, Eq)]
 enum CheckRefused {
-    /// Admit refused the credential itself: **401**.
-    Credential,
+    /// Admit refused the credential itself: **401**, carrying the resolved auth type.
+    Credential(AuthType),
     /// Identity didn't answer: **503**.
     Unavailable,
 }
@@ -133,11 +134,12 @@ enum CheckOutcome {
 }
 
 /// The call's answer: each check's `allowed`, in order, the tightest default
-/// policy's numbers for the response, and the recognized API key id if any.
+/// policy's numbers for the response, and the resolved auth type / API key id if any.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Checked {
     pub allowed: Vec<bool>,
     pub rate_limit: Option<RateLimitInfo>,
+    pub auth_type: AuthType,
     pub key_id: Option<String>,
 }
 
@@ -165,16 +167,9 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         checks: &[Check],
         ip: &str,
     ) -> Result<Checked, Rejection> {
-        let mut key_id = None;
+        let mut cred = RequestCredential::default();
         self.check_routes_with_authorizer(
-            routes,
-            defaults,
-            None,
-            credential,
-            checks,
-            ip,
-            "",
-            &mut key_id,
+            routes, defaults, None, credential, checks, ip, "", &mut cred,
         )
         .await
     }
@@ -186,8 +181,9 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
     /// back to IP limiting if every check was public/unmatched; then run one
     /// batched PDP evaluation if an external authorizer is configured.
     ///
-    /// Writes `key_id_out` as soon as admit recognizes an API key so error logs
-    /// (429/503/IP-refused 401) still carry `key_id`.
+    /// Updates `cred` (`auth_type`, `key_id`) as soon as admit recognizes an API
+    /// key so both success and error logs (401/429/503) carry the resolved key
+    /// type (`user_key` / `member_key`) and `key_id`.
     #[allow(clippy::too_many_arguments)]
     pub async fn check_routes_with_authorizer(
         &self,
@@ -198,8 +194,11 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         checks: &[Check],
         ip: &str,
         request_id: &str,
-        key_id_out: &mut Option<String>,
+        cred: &mut RequestCredential,
     ) -> Result<Checked, Rejection> {
+        if cred.auth_type.is_none() {
+            cred.auth_type = Some(credential.auth_type());
+        }
         let mut allowed = vec![false; checks.len()];
         let mut pending: Vec<(usize, AuthzenRequest)> = Vec::new();
         let mut credential_verified = matches!(credential, AdmitCredential::Idp { .. });
@@ -222,7 +221,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
                     authorizer,
                     ip,
                     request_id,
-                    key_id_out,
+                    cred,
                     &mut credential_verified,
                 )
                 .await
@@ -234,12 +233,9 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
                     }
                 }
                 Err(CheckRefused::Unavailable) => return Err(Rejection::Unavailable),
-                Err(CheckRefused::Credential) => {
-                    let rejection = unauthorized(
-                        AuthError::InvalidCredential,
-                        Some(credential.auth_type()),
-                        CHECKS_SCOPE,
-                    );
+                Err(CheckRefused::Credential(auth_type)) => {
+                    let rejection =
+                        unauthorized(AuthError::InvalidCredential, Some(auth_type), CHECKS_SCOPE);
                     return Err(self.count_refusal(ip).await.unwrap_or(rejection));
                 }
             }
@@ -276,7 +272,8 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         Ok(Checked {
             allowed,
             rate_limit,
-            key_id: key_id_out.clone(),
+            auth_type: cred.auth_type.unwrap_or_else(|| credential.auth_type()),
+            key_id: cred.key_id.clone(),
         })
     }
 
@@ -291,7 +288,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         authorizer: Option<&AuthorizerSpec>,
         ip: &str,
         request_id: &str,
-        key_id: &mut Option<String>,
+        cred: &mut RequestCredential,
         credential_verified: &mut bool,
     ) -> Result<CheckOutcome, CheckRefused> {
         let Some(matched) = routes.find_route(&check.path, &check.method) else {
@@ -300,18 +297,23 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         if matched.route.scope == Scope::Public {
             return Ok(CheckOutcome::Decided(true));
         }
-        let (found_key_id, outcome) = self
+        let (found_auth_type, found_key_id, outcome) = self
             .admit_credential(&matched, credential.clone(), None, ip)
             .await;
-        if key_id.is_none() && found_key_id.is_some() {
-            *key_id = found_key_id;
+        if found_auth_type != AuthType::ApiKey || cred.auth_type.is_none() {
+            cred.auth_type = Some(found_auth_type);
+        }
+        if cred.key_id.is_none() && found_key_id.is_some() {
+            cred.key_id = found_key_id;
         }
         let caller = match outcome {
             AdmitOutcome::Admitted(caller) => {
                 *credential_verified = true;
                 caller
             }
-            AdmitOutcome::InvalidCredential { .. } => return Err(CheckRefused::Credential),
+            AdmitOutcome::InvalidCredential { auth_type, .. } => {
+                return Err(CheckRefused::Credential(auth_type));
+            }
             AdmitOutcome::Unavailable => return Err(CheckRefused::Unavailable),
             AdmitOutcome::UserRouteForbidden | AdmitOutcome::NotAdmitted { .. } => {
                 *credential_verified = true;

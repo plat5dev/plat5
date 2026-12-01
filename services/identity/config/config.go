@@ -82,6 +82,15 @@ func hasControlChar(s string) bool {
 	return false
 }
 
+func hasNonPrintableASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] >= 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func parseAuthorizerEnv(urlRaw string, urlSet bool, tokRaw string, tokSet bool, timeoutRaw string, timeoutSet bool) (*feed.Authorizer, error) {
 	timeout := defaultAuthorizerTimeout
 	if timeoutSet && strings.TrimSpace(timeoutRaw) != "" {
@@ -94,6 +103,9 @@ func parseAuthorizerEnv(urlRaw string, urlSet bool, tokRaw string, tokSet bool, 
 
 	if tokSet && hasControlChar(tokRaw) {
 		return nil, fmt.Errorf("AUTHORIZER_TOKEN must not contain control characters")
+	}
+	if tokSet && hasNonPrintableASCII(tokRaw) {
+		return nil, fmt.Errorf("AUTHORIZER_TOKEN must contain only printable ASCII HTTP header characters")
 	}
 	if urlSet && hasControlChar(urlRaw) {
 		return nil, fmt.Errorf("AUTHORIZER_URL %q must not contain control characters", urlRaw)

@@ -212,6 +212,47 @@ func TestKeyIPAllowlist(t *testing.T) {
 	}
 }
 
+func TestSuspendedServiceAccountKeys(t *testing.T) {
+	e := setup(t)
+	alice := e.person("alice")
+	org, _ := e.org(alice, "Acme")
+	saID, _ := e.serviceAccount(org, "developer")
+	basePath := "/nodes/" + org.ID + "/service-accounts/" + saID + "/keys"
+
+	// Create a key while active.
+	r := e.call("POST", basePath, "", `{"name":"initial"}`)
+	if r.status != 201 {
+		t.Fatalf("create active SA key: %d %v", r.status, r.body)
+	}
+	keyID := r.str("id")
+
+	// Suspend the service account member.
+	r = e.call("PATCH", "/nodes/"+org.ID+"/members/"+saID+"/status", "", `{"status":"suspended"}`)
+	if r.status != 200 {
+		t.Fatalf("suspend SA: %d %v", r.status, r.body)
+	}
+
+	// Create and Update must be rejected (422) for a suspended service account.
+	r = e.call("POST", basePath, "", `{"name":"while-suspended"}`)
+	if r.status != 422 {
+		t.Fatalf("create suspended SA key: want 422, got %d %v", r.status, r.body)
+	}
+	r = e.call("PATCH", basePath+"/"+keyID, "", `{"name":"renamed-while-suspended"}`)
+	if r.status != 422 {
+		t.Fatalf("update suspended SA key: want 422, got %d %v", r.status, r.body)
+	}
+
+	// Listing and revoking keys of a suspended service account remain allowed.
+	r = e.call("GET", basePath, "", "")
+	if r.status != 200 {
+		t.Fatalf("list suspended SA keys: %d %v", r.status, r.body)
+	}
+	r = e.call("DELETE", basePath+"/"+keyID, "", "")
+	if r.status != 204 {
+		t.Fatalf("revoke suspended SA key: %d %v", r.status, r.body)
+	}
+}
+
 func assertCIDRs(t *testing.T, raw any, want []string) {
 	t.Helper()
 	arr, ok := raw.([]any)

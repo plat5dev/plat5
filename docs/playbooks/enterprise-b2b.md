@@ -114,6 +114,7 @@ An org admin configures the root's security policy ([identity API](../reference/
 PATCH /orgs/acme/security-policy
 {
   "allow_personal_keys": false,
+  "allow_member_keys": false,
   "allowed_cidrs": ["198.51.100.0/24", "203.0.113.10"],
   "required_idp_claims": {
     "idp_connection": ["okta-acme"],
@@ -122,7 +123,7 @@ PATCH /orgs/acme/security-policy
 }
 ```
 
-- Personal API keys are immediately rejected in `acme` (org-owned service accounts still work).
+- Both personal API keys (`allow_personal_keys: false`) and org-scoped user member keys (`allow_member_keys: false`, which defaults to `true`) are immediately rejected in `acme`, ensuring human callers must present an SSO/MFA JWT because `required_idp_claims` evaluates JWTs only (org-owned service accounts still work).
 - Any JWT whose `idp_connection` isn't `okta-acme` or whose `amr` doesn't match is refused with **403** in `acme`, while still working normally in other orgs.
 - Requests from outside `allowed_cidrs` are refused at the gateway with **403**.
 

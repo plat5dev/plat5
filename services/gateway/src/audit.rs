@@ -742,7 +742,7 @@ mod tests {
                 "occurred_at": tree.occurred_at,
                 "nodes": [{ "kind": "organization", "id": "01o" }, { "kind": "project", "id": "01p" }],
                 "actor": { "member_id": "01m", "user_id": null,
-                           "auth_type": "apikey", "key_id": "01k" },
+                           "auth_type": "member_key", "key_id": "01k" },
                 "service": "s", "method": "PATCH",
                 "route": "/orgs/{organization}/projects/{project}/bindings/{binding_id}",
                 "params": { "binding_id": "01b" }, "ip": "127.0.0.1", "user_agent": null
@@ -846,7 +846,7 @@ mod tests {
             actor: Actor {
                 member_id: Some("01m".into()),
                 user_id: None,
-                auth_type: "apikey",
+                auth_type: "member_key",
                 key_id: Some("01k".into()),
             },
             service: "s".into(),
