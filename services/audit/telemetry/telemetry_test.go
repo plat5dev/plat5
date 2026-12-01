@@ -10,6 +10,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	semconv "go.opentelemetry.io/otel/semconv/v1.24.0"
 )
 
@@ -183,5 +184,31 @@ func TestServiceVersion(t *testing.T) {
 	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.version=v2.0.0")
 	if got := serviceVersion(t); got != "v2.0.0" {
 		t.Fatalf("OTEL_RESOURCE_ATTRIBUTES: %q, want v2.0.0", got)
+	}
+}
+
+func TestBuildResourceOmitsOwnerAndCommandArgs(t *testing.T) {
+	t.Setenv("USER", "")
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "")
+
+	res, err := buildResource(context.Background())
+	if err != nil {
+		t.Fatalf("buildResource failed: %v", err)
+	}
+	set := res.Set()
+	if _, ok := set.Value(semconv.ProcessPIDKey); !ok {
+		t.Fatal("missing process.pid")
+	}
+	if _, ok := set.Value(semconv.ProcessRuntimeNameKey); !ok {
+		t.Fatal("missing process.runtime.name")
+	}
+	for _, key := range []attribute.Key{
+		semconv.ProcessOwnerKey,
+		semconv.ProcessCommandArgsKey,
+		semconv.ProcessExecutablePathKey,
+	} {
+		if v, ok := set.Value(key); ok {
+			t.Fatalf("unexpected %s=%v", key, v)
+		}
 	}
 }
