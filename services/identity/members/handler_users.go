@@ -357,11 +357,15 @@ func (h *Handler) parseMemberKeyCreate(c fiber.Ctx) (MemberKeyCreate, error) {
 		Name         string           `json:"name"`
 		AllowedCIDRs []string         `json:"allowed_cidrs"`
 		Scopes       []string         `json:"scopes"`
+		AllowedRoots httpx.PatchField `json:"allowed_roots"`
 		ExpiresAt    httpx.PatchField `json:"expires_at"`
 		ExpiresIn    httpx.PatchField `json:"expires_in"`
 	}
 	if err := httpx.OptionalBody(c, &req); err != nil {
 		return MemberKeyCreate{}, err
+	}
+	if req.AllowedRoots.Set {
+		return MemberKeyCreate{}, errors.FieldError("allowed_roots", "Member keys are scoped to a single root and cannot set allowed_roots.")
 	}
 	_, expiresAt, err := httpx.ParseExpiry(req.ExpiresAt, req.ExpiresIn, h.store.now().UTC(), feed.ParseDuration)
 	if err != nil {
@@ -380,11 +384,15 @@ func (h *Handler) parseMemberKeyPatch(c fiber.Ctx) (MemberKeyPatch, error) {
 		Name         httpx.PatchField `json:"name"`
 		AllowedCIDRs httpx.PatchField `json:"allowed_cidrs"`
 		Scopes       httpx.PatchField `json:"scopes"`
+		AllowedRoots httpx.PatchField `json:"allowed_roots"`
 		ExpiresAt    httpx.PatchField `json:"expires_at"`
 		ExpiresIn    httpx.PatchField `json:"expires_in"`
 	}
 	if err := httpx.Body(c, &req); err != nil {
 		return MemberKeyPatch{}, err
+	}
+	if req.AllowedRoots.Set {
+		return MemberKeyPatch{}, errors.FieldError("allowed_roots", "Member keys are scoped to a single root and cannot set allowed_roots.")
 	}
 	if !req.Name.Set && !req.AllowedCIDRs.Set && !req.Scopes.Set && !req.ExpiresAt.Set && !req.ExpiresIn.Set {
 		return MemberKeyPatch{}, errors.FieldError("", "Nothing to update.")
