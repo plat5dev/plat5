@@ -22,7 +22,7 @@ const (
 
 // Authorizer is the deployment-wide external OpenID AuthZEN 1.0 PDP wiring
 // loaded from process environment (`AUTHORIZER_*`) plus snapshot policy
-// settings (`roles_property` in hybrid mode).
+// settings (`roles_property` when `roles` is also configured).
 type Authorizer struct {
 	URL           string
 	Timeout       time.Duration
@@ -64,21 +64,15 @@ func (s *Snapshot) ensureRoleIndices() {
 }
 
 // ExternalAuthz reports whether the deployment delegates authorization
-// decisions to an external AuthZEN 1.0 PDP (hybrid or full external mode).
+// decisions to an external AuthZEN 1.0 PDP.
 func (s *Snapshot) ExternalAuthz() bool {
 	return s != nil && s.Authorizer != nil
 }
 
 // ManagesRoles reports whether Plat5 stores and manages roles, bindings,
-// groups, and creator_role (built-in RBAC mode or hybrid authorizer + roles mode).
+// groups, and creator_role.
 func (s *Snapshot) ManagesRoles() bool {
 	return s != nil && len(s.Roles) > 0
-}
-
-// HybridAuthz reports whether Plat5 manages roles while an external AuthZEN
-// PDP evaluates decisions (`authorizer` + `roles`).
-func (s *Snapshot) HybridAuthz() bool {
-	return s.ExternalAuthz() && s.ManagesRoles()
 }
 
 // BindablePairs returns precomputed parallel (kind, role) arrays for every
@@ -179,7 +173,7 @@ type Role struct {
 	DisplayName string
 	Description string
 	// Permissions is what the role grants, its includes resolved, sorted, with
-	// * as written (empty in hybrid authorizer mode).
+	// * as written (empty when authorizer is configured).
 	Permissions []string
 	// ExpandedRoles is the transitive closure of {Slug} ∪ includes, sorted.
 	ExpandedRoles []string
@@ -388,7 +382,7 @@ func ParseWithAuthorizer(body []byte, envAuthz *Authorizer) (*Snapshot, error) {
 				return nil, fmt.Errorf("authorizer: creator_role cannot be set without roles")
 			}
 			if s.Authorizer.RolesProperty != "" {
-				return nil, fmt.Errorf("authorizer.roles_property: requires roles (hybrid mode)")
+				return nil, fmt.Errorf("authorizer.roles_property: requires roles")
 			}
 		} else {
 			if w.CreatorRole == "" {

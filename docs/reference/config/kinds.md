@@ -24,7 +24,7 @@ kinds:
 | `parent` | The one kind a node sits under. Omitted for a root |
 | `path` | Required. The kind's piece of every public path: `/<collection>/{<kind name>}`, such as `/projects/{project}`. The collection has the slug shape. Plat5 joins the pieces root first, so a project's routes sit under `/orgs/{organization}/projects/{project}` |
 | `list_permission` | Required. The permission that shows a node of this kind in a list, live or deleted ([lists](../../concepts/access.md#lists)) |
-| `bind_creator` | Whether creating a node of this kind binds its creator with `creator_role` when Plat5 manages `roles` (built-in RBAC and hybrid authorizer modes; forbidden in full external authorizer mode, [assigning](../../concepts/access.md#assigning)). Default `true`. On a root kind, a caller with `X-Plat5-User-Id` always gets a member in the new tree |
+| `bind_creator` | Whether creating a node of this kind binds its creator with `creator_role` when `roles` is configured (forbidden when `authorizer` is configured without `roles`, [assigning](../../concepts/access.md#assigning)). Default `true`. On a root kind, a caller with `X-Plat5-User-Id` always gets a member in the new tree |
 <!-- end generated -->
 
 Plat5 derives no permission names from a kind: routes name theirs literally. A kind reached through another kind's permissions says so in its routes and its `list_permission`, as `environment` does above with `project:*`.

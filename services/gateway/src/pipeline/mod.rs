@@ -616,8 +616,8 @@ fn caller_from_answer(
     }
 }
 
-/// Evaluates authorization (built-in RBAC, hybrid authorizer + roles, or full
-/// external AuthZEN PDP), shared by request execution and `POST /access/routes`.
+/// Evaluates authorization (built-in `roles`, or external AuthZEN `authorizer`
+/// with or without Plat5-managed `roles`), shared by request execution and `POST /access/routes`.
 pub(super) fn prepare_authorization(
     matched: &Matched,
     caller: &Caller,

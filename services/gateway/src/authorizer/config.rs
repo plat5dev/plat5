@@ -26,8 +26,8 @@ pub struct AuthorizerSpec {
     pub negative_cache_ttl: Duration,
     /// Optional bearer token from `AUTHORIZER_TOKEN`.
     pub token: Option<String>,
-    /// Dotted `subject.properties` path for Plat5-resolved roles in hybrid mode
-    /// (`authorizer` + `roles`). `None` in full external mode.
+    /// Dotted `subject.properties` path for Plat5-resolved roles when
+    /// `authorizer` is combined with `roles`. `None` when `roles` is omitted.
     pub roles_property: Option<String>,
 }
 
@@ -110,11 +110,11 @@ mod tests {
         assert!(resolve_authorizer(None, Some(&env)).unwrap().is_none());
         assert!(resolve_authorizer(None, None).unwrap().is_none());
 
-        let hybrid = AuthorizerDoc {
+        let with_roles = AuthorizerDoc {
             mode: "authzen".into(),
             roles_property: Some("cerbos.roles".into()),
         };
-        let resolved = resolve_authorizer(Some(&hybrid), Some(&env)).unwrap().unwrap();
+        let resolved = resolve_authorizer(Some(&with_roles), Some(&env)).unwrap().unwrap();
         assert_eq!(resolved.roles_property.as_deref(), Some("cerbos.roles"));
 
         let reserved = AuthorizerDoc {

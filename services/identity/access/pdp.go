@@ -265,7 +265,7 @@ func SetNestedProperty(props map[string]any, dottedPath string, val any) {
 	cur[parts[len(parts)-1]] = val
 }
 
-// WithSubjectContext attaches optional member_type and hybrid-mode resolved
+// WithSubjectContext attaches optional member_type and Plat5-resolved
 // roles (at rolesProperty) to an AuthZEN request's subject.properties.
 func WithSubjectContext(req AuthzenRequest, memberType, rolesProperty string, roles []string) AuthzenRequest {
 	if req.Subject.Properties == nil {

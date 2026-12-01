@@ -2289,7 +2289,7 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
 }
 
 #[tokio::test]
-async fn hybrid_authzen_passes_nested_roles_and_short_circuits_empty_roles() {
+async fn authzen_with_roles_passes_nested_roles_and_short_circuits_empty_roles() {
     let mut feed = fixture("catalog/gateway-feed.json");
     feed["authorizer"] = json!({
         "mode": "authzen",

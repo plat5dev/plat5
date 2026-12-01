@@ -14,10 +14,10 @@ use crate::expand::ExpandedService;
 use crate::rules::Checked;
 
 /// Served `authorizer` block for both gateway and identity feeds:
-/// fills in `roles_property` (default `"roles"`) in hybrid mode and omits it in
-/// full external mode.
+/// fills in `roles_property` (default `"roles"`) when `roles` is also
+/// configured and omits it when `authorizer` runs without `roles`.
 fn served_authorizer(c: &Config, authz: &Authorizer) -> Value {
-    if c.is_hybrid_authz() {
+    if c.manages_roles() {
         let prop = authz
             .roles_property
             .as_deref()
@@ -332,21 +332,21 @@ mod tests {
             json!({ "type": "plan", "id": "{project.id}" })
         );
 
-        // Hybrid mode: authorizer + roles (no permissions, no custom_roles).
-        let mut hybrid = base();
-        hybrid["authorizer"] = json!({
+        // authorizer + roles (no permissions, no custom_roles).
+        let mut with_roles = base();
+        with_roles["authorizer"] = json!({
             "mode": "authzen",
             "roles_property": "cerbos.roles"
         });
-        for role in hybrid["roles"].as_object_mut().unwrap().values_mut() {
+        for role in with_roles["roles"].as_object_mut().unwrap().values_mut() {
             role.as_object_mut().unwrap().remove("permissions");
         }
-        let gw = gateway_feed(7, &hybrid);
+        let gw = gateway_feed(7, &with_roles);
         assert_eq!(
             gw["authorizer"],
             json!({ "mode": "authzen", "roles_property": "cerbos.roles" })
         );
-        let id = identity_feed(7, &hybrid);
+        let id = identity_feed(7, &with_roles);
         assert_eq!(
             id["authorizer"],
             json!({ "mode": "authzen", "roles_property": "cerbos.roles" })
@@ -356,9 +356,9 @@ mod tests {
         assert!(id.get("custom_roles").is_none());
         assert!(id.get("permission_catalog").is_none());
 
-        // Hybrid mode defaults roles_property to "roles" when omitted.
-        hybrid["authorizer"] = json!({ "mode": "authzen" });
-        let gw_default = gateway_feed(8, &hybrid);
+        // authorizer + roles defaults roles_property to "roles" when omitted.
+        with_roles["authorizer"] = json!({ "mode": "authzen" });
+        let gw_default = gateway_feed(8, &with_roles);
         assert_eq!(
             gw_default["authorizer"],
             json!({ "mode": "authzen", "roles_property": "roles" })

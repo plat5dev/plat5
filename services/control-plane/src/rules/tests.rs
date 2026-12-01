@@ -198,23 +198,23 @@ fn authorizer_all_or_nothing() {
         .unwrap();
     assert_eq!(del_doc.resource.as_ref().unwrap().id, "{doc_id}");
 
-    // Hybrid mode: authorizer + roles + creator_role (no permissions, no custom_roles).
-    let mut hybrid = c.clone();
-    hybrid["authorizer"] = json!({
+    // authorizer + roles + creator_role (no permissions, no custom_roles).
+    let mut with_roles = c.clone();
+    with_roles["authorizer"] = json!({
         "mode": "authzen",
         "roles_property": "cerbos.roles"
     });
-    hybrid["roles"] = json!({
+    with_roles["roles"] = json!({
         "admin": { "includes": ["viewer"], "bindable_at": ["organization", "project"] },
         "viewer": { "bindable_at": ["organization", "project"] }
     });
-    hybrid["creator_role"] = json!("admin");
-    hybrid["kinds"]["project"]["bind_creator"] = json!(false);
-    assert!(run(hybrid.clone()).is_ok());
+    with_roles["creator_role"] = json!("admin");
+    with_roles["kinds"]["project"]["bind_creator"] = json!(false);
+    assert!(run(with_roles.clone()).is_ok());
 
-    // Hybrid mode rejects role permissions, custom_roles, missing creator_role,
+    // authorizer + roles rejects role permissions, custom_roles, missing creator_role,
     // and reserved top-level subject properties in roles_property.
-    let mut bad = hybrid.clone();
+    let mut bad = with_roles.clone();
     bad["roles"]["admin"]["permissions"] = json!(["*"]);
     assert!(crate::schema::check_config(&bad).is_err());
     let cfg: Config = serde_json::from_value(bad).unwrap();
@@ -223,7 +223,7 @@ fn authorizer_all_or_nothing() {
         .iter()
         .any(|e| e.path == "roles.admin.permissions"));
 
-    let mut bad = hybrid.clone();
+    let mut bad = with_roles.clone();
     bad.as_object_mut().unwrap().remove("creator_role");
     assert!(crate::schema::check_config(&bad).is_err());
     let cfg: Config = serde_json::from_value(bad).unwrap();
@@ -232,7 +232,7 @@ fn authorizer_all_or_nothing() {
         .iter()
         .any(|e| e.path == "creator_role"));
 
-    let mut bad = hybrid.clone();
+    let mut bad = with_roles.clone();
     bad["authorizer"]["roles_property"] = json!("root_id");
     let cfg: Config = serde_json::from_value(bad).unwrap();
     assert!(super::check(&cfg)
@@ -240,7 +240,7 @@ fn authorizer_all_or_nothing() {
         .iter()
         .any(|e| e.path == "authorizer.roles_property"));
 
-    let mut bad = hybrid.clone();
+    let mut bad = with_roles.clone();
     bad["authorizer"]["roles_property"] = json!("member_type.sub");
     let cfg: Config = serde_json::from_value(bad).unwrap();
     assert!(super::check(&cfg)
@@ -248,7 +248,7 @@ fn authorizer_all_or_nothing() {
         .iter()
         .any(|e| e.path == "authorizer.roles_property"));
 
-    // Full external mode (authorizer without roles) rejects creator_role,
+    // authorizer without roles rejects creator_role,
     // custom_roles, roles_property, and bind_creator.
     let mut bad = c.clone();
     bad["creator_role"] = json!("admin");

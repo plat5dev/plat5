@@ -55,7 +55,7 @@ func (s *Store) Evaluate(ctx context.Context, snap *feed.Snapshot, evals []Evalu
 	if snap.ExternalAuthz() {
 		var extIdx []int
 		var reqs []AuthzenRequest
-		if snap.HybridAuthz() {
+		if snap.ManagesRoles() {
 			type key struct{ member, node string }
 			targetOf := map[key]int{}
 			var targets []MemberTarget

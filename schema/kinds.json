@@ -46,7 +46,7 @@
         },
         "bind_creator": {
           "title": "bind_creator",
-          "description": "Whether creating a node of this kind binds its creator with `creator_role` when Plat5 manages `roles` (built-in RBAC and hybrid authorizer modes; forbidden in full external authorizer mode, [assigning](../../concepts/access.md#assigning)). Default `true`. On a root kind, a caller with `X-Plat5-User-Id` always gets a member in the new tree.",
+          "description": "Whether creating a node of this kind binds its creator with `creator_role` when `roles` is configured (forbidden when `authorizer` is configured without `roles`, [assigning](../../concepts/access.md#assigning)). Default `true`. On a root kind, a caller with `X-Plat5-User-Id` always gets a member in the new tree.",
           "type": "boolean",
           "default": true
         }

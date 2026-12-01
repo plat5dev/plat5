@@ -371,7 +371,7 @@ func TestFollowerQueryReportsReplicaLoadedAndRefused(t *testing.T) {
 	}
 }
 
-func TestParseHybridAuthorizer(t *testing.T) {
+func TestParseAuthorizerWithRoles(t *testing.T) {
 	env := &Authorizer{URL: "http://cerbos:3592", Timeout: 2 * time.Second}
 	s, err := ParseWithAuthorizer([]byte(`{
 		"revision": 2, "deletion_grace": "30d",
@@ -390,8 +390,8 @@ func TestParseHybridAuthorizer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !s.ExternalAuthz() || !s.ManagesRoles() || !s.HybridAuthz() {
-		t.Fatalf("expected hybrid authz flags true, got ext=%v roles=%v hybrid=%v", s.ExternalAuthz(), s.ManagesRoles(), s.HybridAuthz())
+	if !s.ExternalAuthz() || !s.ManagesRoles() {
+		t.Fatalf("expected external authz + managed roles true, got ext=%v roles=%v", s.ExternalAuthz(), s.ManagesRoles())
 	}
 	if s.Authorizer.RolesProperty != "cerbos.roles" {
 		t.Fatalf("expected cerbos.roles, got %q", s.Authorizer.RolesProperty)
@@ -416,7 +416,7 @@ func TestParseHybridAuthorizer(t *testing.T) {
 		t.Fatalf("expected default roles_property 'roles', got %q", sDef.Authorizer.RolesProperty)
 	}
 
-	// Hybrid rejects permissions on roles, missing creator_role, and reserved roles_property.
+	// authorizer + roles rejects permissions on roles, missing creator_role, and reserved roles_property.
 	for name, body := range map[string]string{
 		"role_permissions": `{
 			"revision": 1, "deletion_grace": "30d",

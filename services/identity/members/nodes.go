@@ -305,9 +305,9 @@ func (s *Store) visible(ctx context.Context, snap *feed.Snapshot, cands []*liste
 		if err != nil {
 			return nil, err
 		}
-		hybrid := snap.HybridAuthz()
+		managesRoles := snap.ManagesRoles()
 		var held [][]string
-		if hybrid {
+		if managesRoles {
 			targets := make([]access.MemberTarget, len(extCands))
 			for i, c := range extCands {
 				targets[i] = access.MemberTarget{MemberID: c.memberID, NodeID: c.ID}
@@ -322,7 +322,7 @@ func (s *Store) visible(ctx context.Context, snap *feed.Snapshot, cands []*liste
 		for i, c := range extCands {
 			var roles []string
 			rolesProp := ""
-			if hybrid {
+			if managesRoles {
 				roles = access.ResolveRoles(snap, held[i])
 				if len(roles) == 0 {
 					continue

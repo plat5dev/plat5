@@ -218,10 +218,10 @@ fn check_policies(config: &Config, errs: &mut Vec<FieldError>) {
     }
 }
 
-/// Rule 2: authz modes —
-/// 1. Built-in RBAC (`roles` + `creator_role`, no `authorizer`),
-/// 2. Hybrid (`authorizer` + `roles` + `creator_role`, no `roles.*.permissions`, no `custom_roles`),
-/// 3. Full external (`authorizer` only, no `roles` / `creator_role` / `custom_roles` / `bind_creator` / `roles_property`).
+/// Rule 2: `roles` and `authorizer` composition —
+/// - `roles` only (`roles` + `creator_role`, no `authorizer`): Plat5 stores roles and evaluates `permissions`.
+/// - `authorizer` + `roles` (`roles` + `creator_role`, no `roles.*.permissions`, no `custom_roles`): Plat5 stores/resolves roles and sends them to the AuthZEN PDP.
+/// - `authorizer` only (no `roles` / `creator_role` / `custom_roles` / `bind_creator` / `roles_property`): the AuthZEN PDP owns both assignments and decisions.
 fn check_authz_mode(config: &Config, errs: &mut Vec<FieldError>) {
     if let Some(authz) = &config.authorizer {
         if config.custom_roles.enabled {
@@ -240,7 +240,7 @@ fn check_authz_mode(config: &Config, errs: &mut Vec<FieldError>) {
             if authz.roles_property.is_some() {
                 errs.push(FieldError::new(
                     "authorizer.roles_property",
-                    "requires top-level roles (hybrid mode)",
+                    "requires top-level roles",
                 ));
             }
             for (name, kind) in &config.kinds {
@@ -254,7 +254,7 @@ fn check_authz_mode(config: &Config, errs: &mut Vec<FieldError>) {
             return;
         }
 
-        // Hybrid mode: authorizer + roles.
+        // authorizer + roles: Plat5 resolves roles and passes them at roles_property.
         if let Some(prop) = authz.roles_property.as_deref() {
             let first = prop.split('.').next().unwrap_or("");
             if matches!(first, "root_id" | "member_type") {

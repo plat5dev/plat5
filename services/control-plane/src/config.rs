@@ -239,15 +239,9 @@ pub struct Authorizer {
 }
 
 impl Config {
-    /// Whether Plat5 stores and manages roles/bindings/groups/creator_role
-    /// (built-in RBAC mode or hybrid authorizer + roles mode).
+    /// Whether Plat5 stores and manages roles, bindings, groups, and `creator_role`.
     pub fn manages_roles(&self) -> bool {
         !self.roles.is_empty()
-    }
-
-    /// Whether the deployment uses hybrid authorization (`authorizer` + `roles`).
-    pub fn is_hybrid_authz(&self) -> bool {
-        self.authorizer.is_some() && self.manages_roles()
     }
 }
 

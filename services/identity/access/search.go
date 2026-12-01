@@ -190,7 +190,7 @@ func (s *Store) searchWithAuthorizer(
 ) (*ResourceSearchResult, error) {
 	after := in.After
 	var out []string
-	hybrid := snap.HybridAuthz()
+	managesRoles := snap.ManagesRoles()
 	for {
 		rows, err := s.pool.Query(ctx, `
 			SELECT n.id
@@ -231,7 +231,7 @@ func (s *Store) searchWithAuthorizer(
 		}
 
 		var held [][]string
-		if hybrid && len(liveCands) > 0 {
+		if managesRoles && len(liveCands) > 0 {
 			targets := make([]MemberTarget, len(liveCands))
 			for i, cid := range liveCands {
 				targets[i] = MemberTarget{MemberID: in.MemberID, NodeID: cid}
@@ -247,7 +247,7 @@ func (s *Store) searchWithAuthorizer(
 		for i, cid := range liveCands {
 			var roles []string
 			rolesProp := ""
-			if hybrid {
+			if managesRoles {
 				roles = ResolveRoles(snap, held[i])
 				if len(roles) == 0 {
 					continue
