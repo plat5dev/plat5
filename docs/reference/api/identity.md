@@ -32,7 +32,7 @@ Each is optional: without it, nobody is bound, and the list is the full list. A 
 
 ## Bindings
 
-In external `authorizer` mode, `/bindings`, `/bindings/{binding_id}`, and `/memberships/{member_id}` return **404** (authorization lives in the external PDP; use `GET /nodes/{root_id}/members/{member_id}` for member status).
+Available whenever `roles` is configured (`roles` only or `authorizer` + `roles`). When `authorizer` is used without `roles`, `/bindings`, `/bindings/{binding_id}`, and `/memberships/{member_id}` return **404** (authorization lives in the external PDP; use `GET /nodes/{root_id}/members/{member_id}` for member status).
 
 | Method | Path | Notes |
 |--------|------|--------|
@@ -40,11 +40,11 @@ In external `authorizer` mode, `/bindings`, `/bindings/{binding_id}`, and `/memb
 | `POST` | `/nodes/{node_id}/bindings` | `{ member_id, role, expires_at?, expires_in? }` or `{ group_id, role, expires_at?, expires_in? }` (exactly one of `member_id` or `group_id`; at most one of `expires_at` or `expires_in`). **422** if the member isn't an active, unsuspended member of the node's tree, the group isn't in the tree, the role isn't bindable at the kind, or the expiry is invalid. Replaces an expired binding for the same `(subject, node, role)`; **409** if an unexpired one already exists. Returns the binding, **201** |
 | `PATCH` | `/nodes/{node_id}/bindings/{binding_id}` | `{ role?, expires_at?, expires_in? }`, at least one required (`expires_at: null` clears expiry; `expires_at` and `expires_in` are mutually exclusive). **409** if changing `role` collides with an existing binding for that member or group here |
 | `DELETE` | `/nodes/{node_id}/bindings/{binding_id}` | **204**, and again **204** once it's gone. Never removes a member (a member with zero bindings stays active until explicitly removed) |
-| `GET` | `/nodes/{node_id}/memberships/{member_id}` | [Membership](#membership): member id and status, plus unexpired bindings and permissions in built-in RBAC mode. Leaving a tree uses `DELETE /nodes/{root_id}/members/{member_id}` |
+| `GET` | `/nodes/{node_id}/memberships/{member_id}` | [Membership](#membership): member id, status, unexpired bindings, and (in `roles`-only mode) permissions (`[]` when `authorizer` is set). Leaving a tree uses `DELETE /nodes/{root_id}/members/{member_id}` |
 
 ## Groups
 
-`/nodes/{root_id}/groups…` take a root; any other node is **404**. Groups are flat collections of active members (users or service accounts) within one tree. In external `authorizer` mode, all `/groups…` routes return **404**.
+`/nodes/{root_id}/groups…` take a root; any other node is **404**. Groups are flat collections of active members (users or service accounts) within one tree, available whenever `roles` is configured (`roles` only or `authorizer` + `roles`). When `authorizer` is used without `roles`, all `/groups…` routes return **404**.
 
 | Method | Path | Notes |
 |--------|------|--------|
@@ -64,7 +64,7 @@ In external `authorizer` mode, `/bindings`, `/bindings/{binding_id}`, and `/memb
 | Method | Path | Notes |
 |--------|------|--------|
 | `GET` | `/nodes/{root_id}/members` | Non-removed [members](#member) of the tree (active and suspended). Optional `?type=user` or `?type=service_account` filter (**422** otherwise) |
-| `POST` | `/nodes/{root_id}/members` | `{ idp: { issuer, subject }, role? }`. Resolves the user, creating them if the subject is new. In built-in RBAC mode, `role` is required and bound at the root; in external `authorizer` mode, `role` must be omitted (**422** if passed). **409** if already a member. Returns the member, **201** |
+| `POST` | `/nodes/{root_id}/members` | `{ idp: { issuer, subject }, role? }`. Resolves the user, creating them if the subject is new. When `roles` is configured (`roles` only or `authorizer` + `roles`), `role` is required and bound at the root; when `authorizer` is used without `roles`, `role` must be omitted (**422** if passed). **409** if already a member. Returns the member, **201** |
 | `GET` | `/nodes/{root_id}/members/{member_id}` | [Member](#member). A removed member answers with `status: removed`. **404** if not in this tree |
 | `PATCH` | `/nodes/{root_id}/members/{member_id}/status` | `{ status: active \| suspended }`. Reversibly suspends or reactivates a member within this tree without deleting bindings or rotating `member_id`. **422** on a removed member. Returns the member |
 | `DELETE` | `/nodes/{root_id}/members/{member_id}` | Remove a `user` or `service_account` member: bindings and group memberships deleted, `member.removed` emitted. For a `service_account` member, also deletes its service account and keys (same effect as deleting the service account). Final. **204**; already removed: **204**, no change |
@@ -92,7 +92,7 @@ End users, by user id. Not behind any generated public route except the caller's
 | Method | Path | Notes |
 |--------|------|--------|
 | `GET` | `/nodes/{node_id}/service-accounts` | [Service accounts](#service-account) that belong to this node |
-| `POST` | `/nodes/{node_id}/service-accounts` | `{ name, role? }`. One transaction: service account, member (`type: "service_account"`) in the node's tree, `member.created`, and (in built-in RBAC mode, where `role` is required) binding at the node. In external `authorizer` mode, `role` must be omitted (**422** if passed). Returns the service account, **201** |
+| `POST` | `/nodes/{node_id}/service-accounts` | `{ name, role? }`. One transaction: service account, member (`type: "service_account"`) in the node's tree, `member.created`, and (when `roles` is configured, where `role` is required) binding at the node. In full-external `authorizer` mode (without `roles`), `role` must be omitted (**422** if passed). Returns the service account, **201** |
 | `GET`, `PATCH`, `DELETE` | `/nodes/{node_id}/service-accounts/{service_account_id}` | Addressed by its member id. **404** if it doesn't belong to this node. `PATCH { name }`. Delete, **204**: the service account and its keys are deleted and the member removed with `member.removed`; a lookup shows the removed member with no name. Already deleted: **204** |
 | `GET`, `POST` | `/nodes/{node_id}/service-accounts/{service_account_id}/keys` | [Keys](#key), revoked ones included. `POST { name?, allowed_cidrs?, scopes?, expires_at?, expires_in? }` returns the one-time secret in `"key"` (`"{brand}-k-2-…"`), **201** |
 | `PATCH` | `/nodes/{node_id}/service-accounts/{service_account_id}/keys/{key_id}` | `{ name?, allowed_cidrs?, scopes?, expires_at?, expires_in? }`, at least one required (`allowed_roots` is not accepted on service-account keys). `[]` or `null` clears list fields; `expires_at: null` clears expiry. Returns the key |
@@ -106,18 +106,20 @@ A service account gets a member in its tree: its bindings can sit anywhere in it
 
 | Method | Path | Notes |
 |--------|------|--------|
-| `GET`, `POST` | `/nodes/{root_id}/invites` | [Invites](#invite). Post: `{ role?, grants?, max_uses?, expires_in? }`, **201** with `token`, shown once. In built-in RBAC mode, at least one of `role` (bound at the root) or non-empty `grants` (bound on child nodes) is required; in external `authorizer` mode, both `role` and `grants` must be omitted (**422** if passed) |
+| `GET`, `POST` | `/nodes/{root_id}/invites` | [Invites](#invite). Post: `{ role?, grants?, max_uses?, expires_in? }`, **201** with `token`, shown once. When `roles` is configured (`roles` only or `authorizer` + `roles`), at least one of `role` (bound at the root) or non-empty `grants` (bound on child nodes) is required; when `authorizer` is used without `roles`, both `role` and `grants` must be omitted (**422** if passed) |
 | `DELETE` | `/nodes/{root_id}/invites/{invite_id}` | Revoke. **204**, again **204** |
 
 `expires_in` is how long the token works, a duration (`7d`, `8h`: a whole number and `s`, `m`, `h` or `d`), default `7d`, from `60s` to `30d`. `max_uses` omitted is 1, a number is that many, and `null` is unlimited. `grants` are `[{ node_id, role }]`: live nodes below the root, each once, each role bindable at that node's kind.
 
-A redeem adds the user as a member of the root if not yet in the tree, and in built-in RBAC mode binds what the member doesn't hold yet: `role` on the root (if set) and each grant on a node still live. Where the member already holds an unexpired binding for `(node_id, role)`, it stays as it is. A redeem that creates a member or binds anything is a use; one that changes nothing answers **200** and isn't a use. Unknown token: **404**. Redeemed, revoked or expired, an invite whose root is deleted, or a suspended user or member: **409** `INVITE_NOT_REDEEMABLE`, with `details.reason` (`redeemed`, `revoked`, `expired`, `node_deleted`, `user_suspended`, or `member_suspended`). A deleted root's invite works again if the root is restored before the invite expires.
+A redeem adds the user as a member of the root if not yet in the tree, and when `roles` is configured binds what the member doesn't hold yet: `role` on the root (if set) and each grant on a node still live. Where the member already holds an unexpired binding for `(node_id, role)`, it stays as it is. A redeem that creates a member or binds anything is a use; one that changes nothing answers **200** and isn't a use. Unknown token: **404**. Redeemed, revoked or expired, an invite whose root is deleted, or a suspended user or member: **409** `INVITE_NOT_REDEEMABLE`, with `details.reason` (`redeemed`, `revoked`, `expired`, `node_deleted`, `user_suspended`, or `member_suspended`). A deleted root's invite works again if the root is restored before the invite expires.
 
 Tokens are `{brand}-i-1-{secret}` ([secrets](#secrets)), hashed at rest and shown once, like keys. Lists carry `token_prefix` (the wire prefix plus 4 characters). A token that isn't of the deployment's brand and shape is unknown: **404**. When `use_count` reaches `max_uses` the invite is `redeemed`. The host sends any email; identity never mails.
 
 ## Roles
 
-In external `authorizer` mode, all `/roles…` and `/permissions` routes return **404**.
+- **`roles` only** (built-in RBAC): all `/roles…` and `/permissions` routes work (custom-role writes require `custom_roles` enabled).
+- **`authorizer` + `roles`**: `GET /nodes/{node_id}/roles` and `GET /nodes/{root_id}/roles/{role_id}` return predefined config roles (with `permissions: []`); custom-role mutations (`POST`, `PATCH`, `DELETE /nodes/{root_id}/roles…`) and `GET /nodes/{root_id}/permissions` return **404**.
+- **Full-external `authorizer` (without `roles`)**: all `/roles…` and `/permissions` routes return **404**.
 
 | Method | Path | Notes |
 |--------|------|--------|
@@ -171,7 +173,7 @@ Lists are [paginated](../lists.md) under the plural key. Times are RFC 3339, UTC
 
 #### Membership
 
-`{ member_id, status, bindings?, permissions? }`: `status` is `active`, `suspended`, or `removed`. In built-in RBAC mode, also includes every unexpired [binding](#binding) that counts for that member at the node (both direct and through groups) and the `permissions` they grant (empty when the member is suspended or removed), sorted, with `*` as the role wrote it. In external `authorizer` mode, `bindings` and `permissions` are omitted.
+`{ member_id, status, bindings, permissions }`: `status` is `active`, `suspended`, or `removed`, alongside every unexpired [binding](#binding) that counts for that member at the node (both direct and through groups) and the `permissions` they grant in `roles`-only mode (empty `[]` when `authorizer` is set, or when the member is suspended or removed), sorted, with `*` as the role wrote it. When `authorizer` is used without `roles`, `GET /nodes/{node_id}/memberships/{member_id}` returns **404**.
 
 #### Member
 
@@ -208,7 +210,7 @@ On create (**201**), the response includes the one-time secret in `"key"` (never
 
 #### Invite
 
-`{ id, root_id, role, grants, max_uses, use_count, status, expires_at, token_prefix, created_at }`. `role` is the role bound at the root, or `null` when the invite only carries `grants` or runs in external `authorizer` mode. `max_uses` is a number, or `null` for unlimited. `status` is `active`, `redeemed`, `revoked` or `expired`.
+`{ id, root_id, role, grants, max_uses, use_count, status, expires_at, token_prefix, created_at }`. `role` is the role bound at the root, or `null` when the invite only carries `grants` or runs in full-external `authorizer` mode (without `roles`). `max_uses` is a number, or `null` for unlimited. `status` is `active`, `redeemed`, `revoked` or `expired`.
 
 On create (**201**), the response includes the one-time invite secret in `"token"` (`"{brand}-i-1-…"`, never returned again on `GET`):
 
@@ -243,16 +245,16 @@ All responses use the [Plat5 error envelope](../errors.md).
 
 | Case | Status |
 |------|--------|
-| A node, member, group, user, binding, key or invite not under the address given; a root-only route on a child node; or a built-in RBAC route (`/bindings`, `/groups`, `/roles`, `/permissions`) when external `authorizer` mode is active | **404** (service API). Through the gateway a missing node is already a **403** |
+| A node, member, group, user, binding, key or invite not under the address given; a root-only route on a child node; custom-role writes (`POST`/`PATCH`/`DELETE /roles`) or `/permissions` when `authorizer` is configured; or any role/binding/group/membership route when full-external `authorizer` mode (without `roles`) is active | **404** (service API). Through the gateway a missing node is already a **403** |
 | Slug taken by a sibling, or by a root's tombstone; a user already a member; a member or group already holding an unexpired binding for that role on the node; a member already in a group; a custom role `display_name` colliding (case-insensitive) with another custom role or a predefined role slug/display name | **409** `CONFLICT` (`{ field, value }`) |
 | Slug malformed or reserved | **422** |
 | Role not in the roles document or (when `custom_roles` is enabled) the root's custom roles, or not bindable at the kind | **422** |
 | Direct binding or group membership for a member who isn't active and unsuspended in the node's tree, a group not in the node's tree, or sending neither or both of `member_id` and `group_id` | **422**: a member or group belongs to one tree, and a removed or suspended member can't receive new bindings or group memberships |
-| Passing `role` or `grants` on member/service-account/invite writes when external `authorizer` mode is active | **422** |
+| Passing `role` or `grants` on member/service-account/invite writes when full-external `authorizer` mode (without `roles`) is active | **422** |
 | `required_idp_claims` key not listed in control-plane `policy_claims` | **422** |
 | Child kind, on a list or a create, that isn't a kind whose parent is this node's kind | **422** |
 | `X-Plat5-Member-Id` naming no active member of the node's tree, or `X-Plat5-User-Id` naming no active user | **400** |
-| An invite missing both `role` and `grants` in built-in RBAC mode, or `GET /nodes/{child_id}/roles?all=true` | **422** |
+| An invite missing both `role` and `grants` when `roles` is configured, or `GET /nodes/{child_id}/roles?all=true` | **422** |
 | Restore with a deleted parent; create under a deleted node | **409** `PARENT_DELETED` (`{ parent_id }`) |
 | Restore past `deletion_grace` | **409** `GRACE_EXPIRED` |
 | Release the slug of a node that isn't a purged root | **409** `SLUG_NOT_RELEASABLE` |

@@ -30,7 +30,7 @@ POST /access/routes
 
 Ask by route rather than permission name so permission renames in config don't break the UI (up to 100 checks per call, [`reference/gateway.md`](../reference/gateway.md#route-checks)).
 
-`GET …/membership` on a node returns the caller's member id and status, plus (in built-in RBAC mode) active bindings and permissions — use it to show the caller's roles and mark "you" in member lists.
+`GET …/membership` on a node (available whenever `roles` is configured — built-in RBAC or `authorizer` + `roles`) returns the caller's member id, status, active bindings, and (in built-in RBAC) permissions (`[]` when `authorizer` is set) — use it to show the caller's roles and mark "you" in member lists. When `authorizer` is used without `roles`, this route returns **404**.
 
 Both answers are advisory: the gateway still enforces every request when it is made.
 
@@ -49,15 +49,15 @@ When a creation form includes product-specific fields owned by one of your servi
 - `GET /orgs/{organization}/members` lists the org's non-removed members (active and suspended), with `type: "user" | "service_account"` (filterable via `?type=`). Use `PATCH /orgs/{organization}/members/{member_id}/status` to reversibly suspend or reactivate a member without rotating their `member_id`, and `DELETE /orgs/{organization}/members/{member_id}` to remove a member (works on both users and service accounts).
 - `GET`/`PATCH /orgs/{organization}/security-policy` configures org-wide `allow_personal_keys`, `allowed_cidrs`, and `required_idp_claims`.
 - `GET`/`POST`/`PATCH`/`DELETE /user/keys` and `…/service-accounts/{id}/keys` manage API keys, including optional `allowed_cidrs`, `scopes`, `allowed_roots` (personal keys), and `expires_at` / `expires_in`. On `POST` (201), the one-time secret is returned in `"key"` (`"{brand}-k-2-…"`, e.g. `"plat5-k-2-…"`). Subsequent `GET` responses omit `"key"` and return `"key_prefix"` instead.
-- **In built-in RBAC mode** (these routes return **404** when an external `authorizer` is configured):
-  - `GET …/bindings` lists every active binding that counts at the node (member and group) by ID (`member_id` / `group_id`, `role`, `inherited`, `expires_at`). A member or group can hold multiple distinct roles on the same node. Removing bindings does **not** remove the member; they stay active with zero permissions until explicitly removed.
+- **When `roles` is configured (`roles` only or `authorizer` + `roles`)** — when `authorizer` is used without `roles`, these routes return **404**:
+  - `GET …/bindings` lists every active binding that counts at the node (member and group) by ID (`member_id` / `group_id`, `role`, `inherited`, `expires_at`). A member or group can hold multiple distinct roles on the same node. Removing bindings does **not** remove the member; they stay active with zero permissions/roles until explicitly removed.
   - `GET /orgs/{organization}/groups` and `…/groups/{group_id}/members` manage in-tree groups; bind a group on any node just like a member.
-  - `GET …/roles` lists system and custom roles bindable at that node, for role pickers (`GET /orgs/{organization}/roles?all=true` returns every role in the org). When `custom_roles` is enabled, use `GET /orgs/{organization}/permissions` to populate a custom-role editor and `POST`/`PATCH`/`DELETE /orgs/{organization}/roles` to manage custom roles.
+  - `GET …/roles` lists roles bindable at that node, for role pickers (`GET /orgs/{organization}/roles?all=true` returns every role in the org). In `roles`-only mode with `custom_roles` enabled, `GET /orgs/{organization}/permissions` populates a custom-role editor and `POST`/`PATCH`/`DELETE /orgs/{organization}/roles` manage custom roles (these custom-role and permission-catalog routes return **404** whenever `authorizer` is configured).
 - Adding a member by IdP subject (`POST /orgs/{organization}/members`) is not exposed in the default routes; offer it only when `POST /access/routes` answers `true` for it.
 
 ## Inviting
 
-- Invites live at the root: `POST /orgs/{organization}/invites`. In built-in RBAC mode, pass `role` (bound at the org), `grants` (roles bound on specific child nodes, for project-only access), or both. In external `authorizer` mode, omit both `role` and `grants`. On `POST` (201), the one-time invite secret is returned in `"token"` (`"{brand}-i-1-…"`), while subsequent `GET` responses return `"token_prefix"`.
+- Invites live at the root: `POST /orgs/{organization}/invites`. Whenever `roles` is configured (`roles` only or `authorizer` + `roles`), pass `role` (bound at the org), `grants` (roles bound on specific child nodes, for project-only access), or both. When `authorizer` is used without `roles`, omit both `role` and `grants`. On `POST` (201), the one-time invite secret is returned in `"token"` (`"{brand}-i-1-…"`), while subsequent `GET` responses return `"token_prefix"`.
 - The invitee redeems with `POST /user/invites/redeem` sending `{ "token": "…" }`; the response returns `{ member_id, node }` (the root node). Plat5 sends no email.
 
 ## Deleting, restoring, and leaving

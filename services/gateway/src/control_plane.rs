@@ -18,6 +18,7 @@ use tokio::sync::watch;
 use tokio::time::sleep;
 use tracing::{error, info, warn};
 
+use crate::auth::invalidations::InvalidationTracker;
 use crate::auth::parse_claim_path;
 use crate::authorizer::{resolve_authorizer, AuthorizerDoc, AuthorizerSpec};
 use crate::kinds::{KindDoc, Kinds};
@@ -157,6 +158,7 @@ impl ControlPlane {
         base_url: &str,
         replica: String,
         env_authorizer: Option<AuthorizerSpec>,
+        invalidations: InvalidationTracker,
         runtime: &tokio::runtime::Handle,
         shutdown: watch::Receiver<bool>,
     ) -> Self {
@@ -164,13 +166,37 @@ impl ControlPlane {
         let report = Report::new(replica);
         let snapshot = Arc::new(ArcSwapOption::empty());
         let follower = snapshot.clone();
-        runtime.spawn(async move { run(client, report, follower, env_authorizer, shutdown).await });
+        runtime.spawn(async move {
+            run(
+                client,
+                report,
+                follower,
+                env_authorizer,
+                invalidations,
+                shutdown,
+            )
+            .await
+        });
         Self { snapshot }
     }
 
     pub fn snapshot(&self) -> Arc<ArcSwapOption<Snapshot>> {
         self.snapshot.clone()
     }
+}
+
+fn publish_snapshot(
+    target: &ArcSwapOption<Snapshot>,
+    invalidations: &InvalidationTracker,
+    report: &mut Report,
+    next: Snapshot,
+) -> (i64, usize) {
+    let revision = next.revision;
+    let routes = next.routes.route_count();
+    invalidations.observe_config_revision(revision);
+    target.store(Some(Arc::new(next)));
+    report.loaded(revision);
+    (revision, routes)
 }
 
 async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
@@ -193,6 +219,7 @@ async fn run(
     mut report: Report,
     snapshot: Arc<ArcSwapOption<Snapshot>>,
     env_authorizer: Option<AuthorizerSpec>,
+    invalidations: InvalidationTracker,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut retry = Duration::from_secs(1);
@@ -238,15 +265,18 @@ async fn run(
             }
         }
     };
-    report.loaded(first.revision);
-    info!(
-        revision = first.revision,
-        routes = first.routes.route_count(),
-        "control-plane snapshot loaded"
-    );
-    snapshot.store(Some(Arc::new(first)));
+    let (revision, routes) = publish_snapshot(&snapshot, &invalidations, &mut report, first);
+    info!(revision, routes, "control-plane snapshot loaded");
 
-    follow(client, report, snapshot, env_authorizer, shutdown).await;
+    follow(
+        client,
+        report,
+        snapshot,
+        env_authorizer,
+        invalidations,
+        shutdown,
+    )
+    .await;
 }
 
 /// Long-polls for each newer revision. A refused snapshot is skipped (the current
@@ -256,6 +286,7 @@ async fn follow(
     mut report: Report,
     snapshot: Arc<ArcSwapOption<Snapshot>>,
     env_authorizer: Option<AuthorizerSpec>,
+    invalidations: InvalidationTracker,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut retry = Duration::from_secs(1);
@@ -282,9 +313,8 @@ async fn follow(
                 match build_with_authorizer(feed, env_authorizer.as_ref()) {
                     Ok(next) => {
                         retry = Duration::from_secs(1);
-                        let routes = next.routes.route_count();
-                        snapshot.store(Some(Arc::new(next)));
-                        report.loaded(revision);
+                        let (revision, routes) =
+                            publish_snapshot(&snapshot, &invalidations, &mut report, next);
                         info!(revision, routes, "control-plane snapshot reloaded");
                     }
                     Err(e) => {
@@ -583,5 +613,28 @@ mod tests {
         report.loaded(43);
         assert_eq!(report.cursor(), 43);
         assert_eq!(report.query(None).len(), 2);
+    }
+
+    #[test]
+    fn publish_snapshot_advances_invalidation_config_revision() {
+        let target = ArcSwapOption::empty();
+        let tracker = InvalidationTracker::new(Duration::from_secs(60));
+        let mut report = Report::new("gw-1".into());
+        assert_eq!(tracker.min_config_revision(), 0);
+
+        let snap7 = build(feed(json!({}))).unwrap();
+        let (rev, _) = publish_snapshot(&target, &tracker, &mut report, snap7);
+        assert_eq!(rev, 7);
+        assert_eq!(tracker.min_config_revision(), 7);
+        assert_eq!(target.load().as_ref().unwrap().revision, 7);
+        assert_eq!(report.loaded, 7);
+
+        let mut feed9 = feed(json!({}));
+        feed9["revision"] = json!(9);
+        let snap9 = build(feed9).unwrap();
+        let (rev, _) = publish_snapshot(&target, &tracker, &mut report, snap9);
+        assert_eq!(rev, 9);
+        assert_eq!(tracker.min_config_revision(), 9);
+        assert_eq!(target.load().as_ref().unwrap().revision, 9);
     }
 }

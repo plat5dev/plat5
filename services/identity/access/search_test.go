@@ -1,11 +1,15 @@
 package access_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
+	"github.com/plat5dev/plat5/identity/access"
+	"github.com/plat5dev/plat5/identity/feed"
 	"github.com/plat5dev/plat5/identity/internal/id"
 	"github.com/plat5dev/plat5/identity/members"
 	"github.com/plat5dev/plat5/identity/nodes"
@@ -162,5 +166,148 @@ func TestSearchResources(t *testing.T) {
 	r := e.callInternal("POST", "/access/v1/search/resource", `{"subject": {"type": "user", "id": "`+bob+`"}}`)
 	if r.status != 400 || r.code() != "INVALID_REQUEST" {
 		t.Fatalf("invalid search: %d %v", r.status, r.body)
+	}
+}
+
+type recordingPDP struct {
+	seen  []access.AuthzenRequest
+	allow func(access.AuthzenRequest) bool
+}
+
+func (p *recordingPDP) Evaluate(_ context.Context, _ feed.Authorizer, req access.AuthzenRequest) (bool, error) {
+	p.seen = append(p.seen, req)
+	return p.allow(req), nil
+}
+
+func (p *recordingPDP) EvaluateBatch(_ context.Context, _ feed.Authorizer, reqs []access.AuthzenRequest) ([]bool, error) {
+	out := make([]bool, len(reqs))
+	for i, r := range reqs {
+		p.seen = append(p.seen, r)
+		out[i] = p.allow(r)
+	}
+	return out, nil
+}
+
+func TestSearchResourcesAuthorizerWithRolesBindingAnchored(t *testing.T) {
+	e := setup(t)
+	org, _ := e.org(e.person("alice"), "Gruow")
+	f1 := e.child(org, "folder", "F1")
+	f2 := e.child(org, "folder", "F2")
+	f3 := e.child(org, "folder", "F3")
+	p1 := e.child(f1, "project", "P1")
+	p2 := e.child(f1, "project", "P2")
+	p3 := e.child(f2, "project", "P3")
+	p4 := e.child(f2, "project", "P4")
+	_ = e.child(f3, "project", "PUnbound1")
+	_ = e.child(f3, "project", "PUnbound2")
+
+	// dana has a binding only on f1 (covers p1, p2) — never on org, f2, or f3.
+	dana := e.join(org, "dana", "nobody")
+	// Remove dana's org-level nobody binding so dana has zero bindings above f1.
+	e.exec(`DELETE FROM bindings WHERE member_id = $1 AND node_id = $2`, dana, org.ID)
+	e.bind(f1, dana, "developer")
+
+	// carol has a group binding on f2 (covers p3, p4) and an expired direct binding on f3.
+	carol := e.join(org, "carol", "nobody")
+	e.exec(`DELETE FROM bindings WHERE member_id = $1 AND node_id = $2`, carol, org.ID)
+	g := e.call("POST", "/nodes/"+org.ID+"/groups", "", `{"name": "TeamF2"}`).str("id")
+	e.expect(e.call("POST", "/nodes/"+org.ID+"/groups/"+g+"/members", "", fmt.Sprintf(`{"member_id": %q}`, carol)), 201, "add carol")
+	e.expect(e.call("POST", "/nodes/"+f2.ID+"/bindings", "", fmt.Sprintf(`{"group_id": %q, "role": "developer"}`, g)), 201, "bind g on f2")
+	expired := e.clock.now().Add(-time.Hour)
+	if _, err := e.rbac.CreateBinding(e.ctx, e.snap(), f3.ID, carol, "developer", &expired); err != nil {
+		// Create directly if store rejects past expiry.
+		e.exec(`INSERT INTO bindings (id, member_id, node_id, role, expires_at, created_at, updated_at) VALUES ($1, $2, $3, 'developer', $4, $4, $4)`,
+			id.New(), carol, f3.ID, expired)
+	}
+
+	// bob has an org-level binding; searching with scope=f1 must anchor via ancestor binding.
+	bob := e.join(org, "bob", "developer")
+
+	authzSnap, err := feed.ParseWithAuthorizer([]byte(`{
+		"revision": 2, "deletion_grace": "30d", "reserved_slugs": ["new"],
+		"authorizer": { "mode": "authzen", "roles_property": "roles" },
+		"kinds": {
+			"organization": { "list_permission": "organization:read" },
+			"folder": { "parent": "organization", "list_permission": "folder:read" },
+			"project": { "parent": "folder", "list_permission": "project:read" }
+		},
+		"roles": {
+			"admin": { "bindable_at": ["organization", "folder", "project"] },
+			"member": { "bindable_at": ["organization"] },
+			"developer": { "includes": ["member"], "bindable_at": ["organization", "folder", "project"] },
+			"viewer": { "bindable_at": ["project"] }
+		},
+		"creator_role": "admin"
+	}`), &feed.Authorizer{URL: "http://pdp.test", Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Direct binding on f1: only p1 & p2 reach the PDP; PDP allows only p1.
+	pdp := &recordingPDP{allow: func(r access.AuthzenRequest) bool {
+		return r.Resource.ID == p1.ID
+	}}
+	store := e.access.WithPDP(pdp)
+	res, err := store.SearchResources(e.ctx, authzSnap, access.ResourceSearch{
+		MemberID:   dana,
+		Kind:       "project",
+		Permission: "project:read",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.All || !slices.Equal(res.NodeIDs, []string{p1.ID}) {
+		t.Fatalf("dana search: %+v", res)
+	}
+	seenIDs := make([]string, len(pdp.seen))
+	for i, r := range pdp.seen {
+		seenIDs[i] = r.Resource.ID
+	}
+	if !slices.Equal(seenIDs, sorted(p1.ID, p2.ID)) {
+		t.Fatalf("expected PDP to evaluate only bound candidates [p1,p2], saw %v", seenIDs)
+	}
+
+	// 2. Group binding on f2 + expired binding on f3: only p3 & p4 reach the PDP.
+	pdp.seen = nil
+	pdp.allow = func(r access.AuthzenRequest) bool { return true }
+	res, err = store.SearchResources(e.ctx, authzSnap, access.ResourceSearch{
+		MemberID:   carol,
+		Kind:       "project",
+		Permission: "project:read",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.All || !slices.Equal(res.NodeIDs, sorted(p3.ID, p4.ID)) {
+		t.Fatalf("carol search: %+v", res)
+	}
+	seenIDs = make([]string, len(pdp.seen))
+	for i, r := range pdp.seen {
+		seenIDs[i] = r.Resource.ID
+	}
+	if !slices.Equal(seenIDs, sorted(p3.ID, p4.ID)) {
+		t.Fatalf("expected PDP to evaluate only group-bound candidates [p3,p4], saw %v", seenIDs)
+	}
+
+	// 3. Ancestor binding on org with scope=f1: evaluates only p1 & p2 under f1.
+	pdp.seen = nil
+	res, err = store.SearchResources(e.ctx, authzSnap, access.ResourceSearch{
+		MemberID:    bob,
+		Kind:        "project",
+		Permission:  "project:read",
+		ScopeNodeID: f1.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.All || !slices.Equal(res.NodeIDs, sorted(p1.ID, p2.ID)) {
+		t.Fatalf("bob scoped search: %+v", res)
+	}
+	seenIDs = make([]string, len(pdp.seen))
+	for i, r := range pdp.seen {
+		seenIDs[i] = r.Resource.ID
+	}
+	if !slices.Equal(seenIDs, sorted(p1.ID, p2.ID)) {
+		t.Fatalf("expected PDP to evaluate only [p1,p2] under scope f1, saw %v", seenIDs)
 	}
 }

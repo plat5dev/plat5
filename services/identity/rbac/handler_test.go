@@ -119,3 +119,95 @@ func TestBindingAndRoleResponseShapes(t *testing.T) {
 		t.Errorf("RoleResponse must not contain slug: %s", rawR)
 	}
 }
+
+func TestAuthorizerWithRolesRBAC404Matrix(t *testing.T) {
+	snap, err := feed.ParseWithAuthorizer([]byte(`{
+		"revision": 1,
+		"deletion_grace": "30d",
+		"authorizer": { "mode": "authzen", "roles_property": "roles" },
+		"kinds": { "organization": { "list_permission": "organization:read" } },
+		"roles": {
+			"admin": { "bindable_at": ["organization"] },
+			"viewer": { "bindable_at": ["organization"] }
+		},
+		"creator_role": "admin"
+	}`), &feed.Authorizer{URL: "http://cerbos:3592", Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.ExternalAuthz() || !snap.ManagesRoles() {
+		t.Fatal("expected authorizer + roles snapshot")
+	}
+	app := fiber.New(fiber.Config{ErrorHandler: apierrors.FiberErrorHandler})
+	NewHandler(NewStore(nil, nil), feed.Static(snap)).Mount(app)
+
+	nodeID, bindingID, groupID, roleID := id.New(), id.New(), id.New(), id.New()
+
+	// Custom-role mutations and permission catalog are disabled (404 NOT_FOUND) when authorizer is configured.
+	disabled := []struct {
+		method, path, body string
+	}{
+		{"POST", "/nodes/" + nodeID + "/roles", `{"display_name":"x","permissions":[],"bindable_at":["organization"]}`},
+		{"PATCH", "/nodes/" + nodeID + "/roles/" + roleID, `{"display_name":"y"}`},
+		{"DELETE", "/nodes/" + nodeID + "/roles/" + roleID, ""},
+		{"GET", "/nodes/" + nodeID + "/permissions", ""},
+	}
+	for _, tc := range disabled {
+		var rd io.Reader
+		if tc.body != "" {
+			rd = strings.NewReader(tc.body)
+		}
+		req := httptest.NewRequest(tc.method, tc.path, rd)
+		if tc.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := app.Test(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		errObj, _ := body["error"].(map[string]any)
+		if resp.StatusCode != 404 || errObj["code"] != "NOT_FOUND" {
+			t.Errorf("%s %s: got %d %s, want 404 NOT_FOUND", tc.method, tc.path, resp.StatusCode, raw)
+		}
+	}
+
+	// Predefined roles, bindings, and groups remain active when authorizer + roles are configured
+	// (invalid query/body reaches input validation -> 422/400 instead of 404).
+	active := []struct {
+		method, path, body string
+		wantStatus         int
+	}{
+		{"GET", "/nodes/" + nodeID + "/roles?all=maybe", "", 422},
+		{"GET", "/nodes/" + nodeID + "/bindings?inherited=maybe", "", 422},
+		{"POST", "/nodes/" + nodeID + "/bindings", `{}`, 422},
+		{"PATCH", "/nodes/" + nodeID + "/bindings/" + bindingID, `{"role":null}`, 422},
+		{"GET", "/nodes/" + nodeID + "/groups?limit=0", "", 422},
+		{"POST", "/nodes/" + nodeID + "/groups", `not-json`, 400},
+		{"PATCH", "/nodes/" + nodeID + "/groups/" + groupID, `not-json`, 400},
+		{"GET", "/nodes/" + nodeID + "/groups/" + groupID + "/members?limit=0", "", 422},
+		{"POST", "/nodes/" + nodeID + "/groups/" + groupID + "/members", `not-json`, 400},
+	}
+	for _, tc := range active {
+		var rd io.Reader
+		if tc.body != "" {
+			rd = strings.NewReader(tc.body)
+		}
+		req := httptest.NewRequest(tc.method, tc.path, rd)
+		if tc.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := app.Test(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != tc.wantStatus {
+			t.Errorf("%s %s: got %d %s, want %d (route must stay enabled when authorizer + roles are configured)", tc.method, tc.path, resp.StatusCode, raw, tc.wantStatus)
+		}
+	}
+}

@@ -35,7 +35,7 @@ flowchart TD
   auth --> error & internal_http & client_ip & time
   authorizer --> internal_http & route_map & net
   audit --> auth & error & internal_http & time
-  control_plane --> route_map & cors & kinds & duration
+  control_plane --> route_map & auth & authorizer & kinds
   config --> auth & client_ip & duration & rate_limit & gw
   health --> auth & rate_limit
   telemetry --> metrics
@@ -101,7 +101,7 @@ No cycles. `events` is the only domain package.
 | gw `auth` | JWT validation (including scope and policy claims), admit calls and cache, admit invalidation follower/epochs, IP allowlist checks | error, internal_http, client_ip, time, metrics | gateway, pipeline, audit, config, health |
 | gw `authorizer` | Outbound OpenID AuthZEN 1.0 client and TTL response cache | internal_http, route_map, net, metrics | gateway, pipeline |
 | gw `net`, `time` | Shared cached DNS resolver (`PeerResolver`) and RFC 3339 parsing/formatting | none | gateway, authorizer, auth, audit |
-| gw `control_plane` | Follows the control-plane feed, swaps snapshots atomically | route_map, cors, kinds, duration, metrics | gateway, pipeline |
+| gw `control_plane` | Follows the control-plane feed, swaps snapshots atomically, and advances admit invalidation's `config_revision` floor | route_map, auth, authorizer, kinds, metrics | gateway, pipeline |
 | gw `cors` | CORS policy compiled from gateway env (`CORS_ALLOWED_ORIGINS`, `CORS_ALLOWED_HEADERS`) | none | gateway, config |
 | gw `client_ip` | Trusted proxies, CIDR parsing, client IP and scheme extraction | none | gateway, auth, config |
 | gw `duration` | Duration format shared by env and config documents | none | config, route_map, control_plane |
@@ -117,7 +117,7 @@ No cycles. `events` is the only domain package.
 | cp `feed`, `counts` | Long-poll feeds; HTTP client for identity's plan counts | store / none | main, api, apply, plan |
 | **identity** (service) | Tree of nodes, users, service accounts, members, security policies, keys, invites, built-in RBAC (bindings, groups, custom roles), lifecycle log, access decisions | control-plane (feed), Postgres, optional AuthZEN PDP | gateway, control-plane |
 | id `access` | Read/decision plane: gateway admit, AuthZEN evaluation and resource search, outbound AuthZEN PDP client (`pdp.go`), role-to-permission resolution | nodes, feed, internal/*, errors, metrics | main, members, rbac |
-| id `rbac` | Layer B built-in RBAC: bindings, groups, custom roles, permission catalog, membership view (returns 404 on RBAC routes in external `authorizer` mode) | access, nodes, lifecycle, feed, internal/*, errors, metrics | main, members |
+| id `rbac` | Layer B role & binding management: bindings, groups, custom roles, permission catalog, membership view (returns 404 on custom-role/permission routes when `authorizer` is configured, and on all RBAC routes when `roles` is omitted) | access, nodes, lifecycle, feed, internal/*, errors, metrics | main, members |
 | id `members` | Layer A tenancy: users, members, service accounts, security policies, invites, keys, node creation orchestration | rbac, access, nodes, lifecycle, feed, internal/*, errors, metrics | main |
 | id `nodes` | Node tree, slugs, root rate-limit tier sub-resource, purge sweeper, plan counts | lifecycle, feed, internal/*, errors, metrics | main, members, rbac, access |
 | id `lifecycle` | Commit-ordered lifecycle event log and admit invalidations feed | errors, internal/dbx, internal/httpx | main, members, rbac, nodes |

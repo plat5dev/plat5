@@ -4,6 +4,7 @@ use jsonwebtoken::TokenData;
 use moka::future::Cache;
 use serde_json::Value;
 
+use super::JWT_LEEWAY_SECS;
 use crate::auth::AuthType;
 use crate::metrics;
 
@@ -12,19 +13,22 @@ use crate::metrics;
 #[derive(Clone)]
 pub struct JwtCache {
     inner: Cache<String, TokenData<Value>>,
+    ttl_buffer: Option<Duration>,
 }
 
 impl JwtCache {
     /// Create a new cache with given capacity and TTL buffer.
     /// TTL buffer is subtracted from token exp to invalidate cache before token expires.
     pub fn new(capacity: u64, ttl_buffer_secs: u64) -> Self {
+        let ttl_buffer = Duration::from_secs(ttl_buffer_secs);
         let cache = Cache::builder()
             .max_capacity(capacity)
-            .expire_after(JwtExpiry {
-                ttl_buffer: Duration::from_secs(ttl_buffer_secs),
-            })
+            .expire_after(JwtExpiry { ttl_buffer })
             .build();
-        Self { inner: cache }
+        Self {
+            inner: cache,
+            ttl_buffer: Some(ttl_buffer),
+        }
     }
 
     #[cfg(test)]
@@ -33,7 +37,10 @@ impl JwtCache {
             .max_capacity(capacity)
             .time_to_live(ttl)
             .build();
-        Self { inner: cache }
+        Self {
+            inner: cache,
+            ttl_buffer: None,
+        }
     }
 
     /// Get cached claims for token if present and not expired.
@@ -49,7 +56,16 @@ impl JwtCache {
     }
 
     /// Cache validated claims with TTL derived from token exp claim.
+    /// Entries whose computed TTL is zero are skipped rather than inserted into Moka.
     pub async fn put(&self, token: &str, claims: TokenData<Value>) {
+        if let Some(ttl_buffer) = self.ttl_buffer {
+            let Some(now_secs) = now_unix_secs() else {
+                return;
+            };
+            if ttl_for_claims(&claims.claims, now_secs, ttl_buffer).is_zero() {
+                return;
+            }
+        }
         self.inner.insert(hash_secret(token), claims).await;
     }
 
@@ -72,12 +88,17 @@ pub fn parse_exp(claims: &Value) -> Option<u64> {
     Some(f.trunc() as u64)
 }
 
-/// True only when `claims.exp` parses and is strictly in the future.
+/// True when `claims.exp` parses and is still valid within `JWT_LEEWAY_SECS`,
+/// matching `jsonwebtoken::Validation::leeway` in `validate.rs`.
 pub fn is_unexpired(claims: &Value) -> bool {
     let Some(now_secs) = now_unix_secs() else {
         return false;
     };
-    parse_exp(claims).is_some_and(|exp| exp > now_secs)
+    is_unexpired_at(claims, now_secs)
+}
+
+fn is_unexpired_at(claims: &Value, now_secs: u64) -> bool {
+    parse_exp(claims).is_some_and(|exp| exp.saturating_add(JWT_LEEWAY_SECS) > now_secs)
 }
 
 fn now_unix_secs() -> Option<u64> {
@@ -194,21 +215,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn is_unexpired_applies_jwt_leeway_consistently() {
+        let now = 1_700_000_000u64;
+        assert!(is_unexpired_at(&json!({ "exp": now + 10 }), now));
+        assert!(is_unexpired_at(&json!({ "exp": now }), now));
+        assert!(is_unexpired_at(
+            &json!({ "exp": now - (JWT_LEEWAY_SECS - 1) }),
+            now
+        ));
+        assert!(!is_unexpired_at(
+            &json!({ "exp": now - JWT_LEEWAY_SECS }),
+            now
+        ));
+        assert!(!is_unexpired_at(
+            &json!({ "exp": now - JWT_LEEWAY_SECS - 1 }),
+            now
+        ));
+        assert!(!is_unexpired_at(&json!({}), now));
+    }
+
     #[tokio::test]
-    async fn cache_caches_future_float_exp_and_drops_expired_immediately() {
-        let cache = JwtCache::new(100, 0);
+    async fn cache_caches_future_float_exp_and_skips_zero_ttl_entries() {
+        let cache = JwtCache::new(100, 60);
         let now_secs = now_unix_secs().unwrap();
 
         let valid = token_data(json!({ "sub": "u1", "exp": (now_secs + 120) as f64 }));
         cache.put("valid.jwt.token", valid.clone()).await;
         assert!(cache.get("valid.jwt.token").await.is_some());
 
+        // Within ttl_buffer (computed TTL == 0): must not be inserted into Moka.
+        let near_expiry = token_data(json!({ "sub": "u2", "exp": (now_secs + 30) as f64 }));
+        cache.put("near.jwt.token", near_expiry).await;
+        assert!(cache.get("near.jwt.token").await.is_none());
+
+        // Already-expired token (computed TTL == 0): must not be inserted into Moka.
         let expired =
-            token_data(json!({ "sub": "u2", "exp": (now_secs.saturating_sub(1)) as f64 }));
+            token_data(json!({ "sub": "u3", "exp": (now_secs.saturating_sub(1)) as f64 }));
         cache.put("expired.jwt.token", expired).await;
         assert!(
             cache.get("expired.jwt.token").await.is_none(),
             "already-expired token must not stay cached"
         );
+
+        cache.inner.run_pending_tasks().await;
+        assert_eq!(cache.inner.entry_count(), 1);
     }
 }

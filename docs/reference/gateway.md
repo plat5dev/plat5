@@ -130,11 +130,11 @@ TLS terminates at the edge or load balancer, not the gateway. Services behind th
 ## Upstream security
 
 - **Request signing.** Set `UPSTREAM_SIGNING_KEY` (and optionally `UPSTREAM_SIGNING_KEY_ID`) to attach an Ed25519 `X-Plat5-Signature` header to every forwarded request ([`reference/headers.md`](headers.md#upstream-request-signing)), so services outside the private network can verify requests came from the gateway.
-- **Egress & SSRF isolation.** Service `url` values and `authorizer.url` are operator-configured, not end-user inputs. The gateway does not filter private or reserved IP ranges in-process; if your deployment forwards to untrusted or third-party endpoints and needs private-IP / metadata SSRF protection, enforce egress restrictions at the network layer (VPC security groups, Kubernetes `NetworkPolicy`, or a dedicated egress proxy).
+- **Egress & SSRF isolation.** Service `url` values and `AUTHORIZER_URL` are operator-configured, not end-user inputs. The gateway does not filter private or reserved IP ranges in-process; if your deployment forwards to untrusted or third-party endpoints and needs private-IP / metadata SSRF protection, enforce egress restrictions at the network layer (VPC security groups, Kubernetes `NetworkPolicy`, or a dedicated egress proxy).
 
 ## Outbound authorizer
 
-When top-level `authorizer` is configured in place of built-in RBAC ([`reference/config/authorizer.md`](config/authorizer.md)), every permission-gated kind route consults that external OpenID AuthZEN 1.0 PDP (using the route's `resource: { type, id }` template when set, or the route's target node). Decisions fail closed (**503** on timeout/error), respect credential scope narrowing, and batch into one `/access/v1/evaluations` call during `POST /access/routes`. `cache_ttl` and `negative_cache_ttl` control response caching (`0s` by default for immediate consistency).
+When top-level `authorizer` is configured (standalone or combined with Plat5-stored `roles`; [`reference/config/authorizer.md`](config/authorizer.md)), every permission-gated kind route consults that external OpenID AuthZEN 1.0 PDP (using the route's `resource: { type, id }` template when set, or the route's target node). Decisions fail closed (**503** on timeout/error), respect credential scope narrowing, and batch into one `/access/v1/evaluations` call during `POST /access/routes`. `AUTHORIZER_CACHE_TTL` and `AUTHORIZER_NEGATIVE_CACHE_TTL` control response caching (`0s` by default for immediate consistency).
 
 ## CORS
 
@@ -157,7 +157,7 @@ On public proxy responses (errors included, not `/health` or `/metrics`), each a
 
 ## JWKS
 
-`AUTH_JWKS_URI` is optional: when omitted, the gateway discovers `jwks_uri` from `{AUTH_ISSUER}/.well-known/openid-configuration`, falling back to `{AUTH_ISSUER}/.well-known/oauth-authorization-server`. Set `AUTH_JWKS_URI` explicitly when the issuer doesn't serve discovery metadata or when the gateway reaches JWKS over a container-internal URL that differs from `AUTH_ISSUER`. An empty cache retries every 2s until loaded; a loaded cache refreshes every 15 minutes (and on demand on an unknown `kid`, with a 30s cooldown). Tokens must use an allowed asymmetric algorithm (`RS256/384/512`, `PS256/384/512`, `ES256/384`, `EdDSA`), carry valid `exp`, `nbf` (if present), and `iss` claims (zero clock-skew leeway), and match `AUTH_ALLOWED_AUDIENCES` (required; `*` accepts any audience) ([`reference/idp.md`](idp.md)).
+`AUTH_JWKS_URI` is optional: when omitted, the gateway discovers `jwks_uri` from `{AUTH_ISSUER}/.well-known/openid-configuration`, falling back to `{AUTH_ISSUER}/.well-known/oauth-authorization-server`. Set `AUTH_JWKS_URI` explicitly when the issuer doesn't serve discovery metadata or when the gateway reaches JWKS over a container-internal URL that differs from `AUTH_ISSUER`. An empty cache retries every 2s until loaded; a loaded cache refreshes every 15 minutes (and on demand on an unknown `kid`, with a 30s cooldown). Tokens must use an allowed asymmetric algorithm (`RS256/384/512`, `PS256/384/512`, `ES256/384`, `EdDSA`), carry valid `exp`, `nbf` (if present), and `iss` claims (60s clock-skew leeway), and match `AUTH_ALLOWED_AUDIENCES` (required; `*` accepts any audience) ([`reference/idp.md`](idp.md)).
 
 ## Boot and ready
 

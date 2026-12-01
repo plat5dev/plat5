@@ -93,7 +93,7 @@ POST {IDENTITY_INTERNAL_URL}/access/v1/search/resource
 When `all` is `true`, the member holds the permission on every live node of that kind under `scope`; otherwise filter by the returned `results` ids.
 
 ### Record-level auth with an external PDP
-If your deployment configures a top-level external AuthZEN 1.0 `authorizer` and your routes add `resource: { type, id }` ([authorizer](../reference/config/authorizer.md)), the gateway enforces record-level decisions before requests reach your handler. Leave `cache_ttl` and `negative_cache_ttl` at `0s` (the default) when share/unshare writes must take effect immediately, or use short TTLs (`2s`–`5s`) for high-traffic read routes. See the [Topaz playbook](../playbooks/record-level-auth-topaz.md).
+If your deployment configures a top-level external AuthZEN 1.0 `authorizer` and your routes add `resource: { type, id }` ([authorizer](../reference/config/authorizer.md)), the gateway enforces record-level decisions before requests reach your handler. Leave `AUTHORIZER_CACHE_TTL` and `AUTHORIZER_NEGATIVE_CACHE_TTL` at `0s` (the default) when share/unshare writes must take effect immediately, or use short TTLs (`2s`–`5s`) for high-traffic read routes. See the [Topaz playbook](../playbooks/record-level-auth-topaz.md).
 
 ## Nodes with service fields
 

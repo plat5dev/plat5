@@ -289,6 +289,7 @@ fn authorizer_all_or_nothing() {
     // Explicit bind_creator cannot be set when authorizer is configured without roles.
     let mut bad = c.clone();
     bad["kinds"]["project"]["bind_creator"] = json!(false);
+    assert!(crate::schema::check_config(&bad).is_err());
     let cfg: Config = serde_json::from_value(bad).unwrap();
     assert!(super::check(&cfg)
         .unwrap_err()

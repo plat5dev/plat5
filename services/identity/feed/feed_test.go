@@ -438,6 +438,27 @@ func TestParseAuthorizerWithRoles(t *testing.T) {
 			"roles": { "admin": { "bindable_at": ["organization"] } },
 			"creator_role": "admin"
 		}`,
+		"leading_dot_roles_property": `{
+			"revision": 1, "deletion_grace": "30d",
+			"kinds": { "organization": { "list_permission": "organization:read" } },
+			"authorizer": { "mode": "authzen", "roles_property": ".roles" },
+			"roles": { "admin": { "bindable_at": ["organization"] } },
+			"creator_role": "admin"
+		}`,
+		"empty_middle_roles_property": `{
+			"revision": 1, "deletion_grace": "30d",
+			"kinds": { "organization": { "list_permission": "organization:read" } },
+			"authorizer": { "mode": "authzen", "roles_property": "cerbos..roles" },
+			"roles": { "admin": { "bindable_at": ["organization"] } },
+			"creator_role": "admin"
+		}`,
+		"trailing_dot_roles_property": `{
+			"revision": 1, "deletion_grace": "30d",
+			"kinds": { "organization": { "list_permission": "organization:read" } },
+			"authorizer": { "mode": "authzen", "roles_property": "roles." },
+			"roles": { "admin": { "bindable_at": ["organization"] } },
+			"creator_role": "admin"
+		}`,
 		"full_external_roles_property": `{
 			"revision": 1, "deletion_grace": "30d",
 			"kinds": { "organization": { "list_permission": "organization:read" } },

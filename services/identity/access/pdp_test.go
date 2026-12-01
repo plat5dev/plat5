@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,7 +54,7 @@ func TestFeedParsesAuthorizerAndEnvWiring(t *testing.T) {
 		t.Fatal("expected error when AUTHORIZER_URL is unset")
 	}
 
-	// Mutual exclusion: authorizer + roles is refused.
+	// authorizer + roles forbids permissions on predefined roles.
 	both := []byte(`{
 		"revision": 4,
 		"authorizer": { "mode": "authzen" },
@@ -62,7 +63,7 @@ func TestFeedParsesAuthorizerAndEnvWiring(t *testing.T) {
 		"creator_role": "admin"
 	}`)
 	if _, err := feed.ParseWithAuthorizer(both, envAuthz); err == nil {
-		t.Fatal("expected error when both authorizer and roles are set")
+		t.Fatal("expected error when authorizer is combined with role permissions")
 	}
 }
 
@@ -239,5 +240,67 @@ func TestWithSubjectContextAndNestedRolesProperty(t *testing.T) {
 	gotRoles := ResolveRoles(snap, []string{"admin", "viewer", "unknown"})
 	if len(gotRoles) != 3 || gotRoles[0] != "admin" || gotRoles[1] != "editor" || gotRoles[2] != "viewer" {
 		t.Fatalf("unexpected ResolveRoles: %v", gotRoles)
+	}
+}
+
+func TestAuthorizerCandidateQueryWithAndWithoutRoles(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	envAuthz := &feed.Authorizer{URL: "http://cerbos:3592", Timeout: 2 * time.Second}
+
+	withRolesSnap, err := feed.ParseWithAuthorizer([]byte(`{
+		"revision": 1, "deletion_grace": "30d",
+		"kinds": {
+			"organization": { "list_permission": "organization:read" },
+			"project": { "parent": "organization", "list_permission": "project:read" }
+		},
+		"authorizer": { "mode": "authzen", "roles_property": "cerbos.roles" },
+		"roles": {
+			"admin": { "bindable_at": ["organization", "project"] },
+			"viewer": { "bindable_at": ["project"] }
+		},
+		"creator_role": "admin"
+	}`), envAuthz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !withRolesSnap.ExternalAuthz() || !withRolesSnap.ManagesRoles() {
+		t.Fatal("expected authorizer + roles snapshot")
+	}
+	q, args := authorizerCandidateQuery(withRolesSnap, "01scope", "project", "01after", "01member", now, 50)
+	if !strings.Contains(q, "WITH bound_nodes AS") || !strings.Contains(q, "FROM bindings") || !strings.Contains(q, "FROM group_members") {
+		t.Fatalf("authorizer + roles should use binding-anchored CTE query, got:\n%s", q)
+	}
+	if len(args) != 8 {
+		t.Fatalf("expected 8 args for binding-anchored query, got %d", len(args))
+	}
+	kindsArg, ok := args[4].([]string)
+	if !ok || len(kindsArg) != 3 {
+		t.Fatalf("expected all 3 bindable pairs in args[4], got %#v", args[4])
+	}
+	rolesArg, ok := args[5].([]string)
+	if !ok || len(rolesArg) != 3 {
+		t.Fatalf("expected all 3 bindable pairs in args[5], got %#v", args[5])
+	}
+
+	noRolesSnap, err := feed.ParseWithAuthorizer([]byte(`{
+		"revision": 1, "deletion_grace": "30d",
+		"kinds": {
+			"organization": { "list_permission": "organization:read" },
+			"project": { "parent": "organization", "list_permission": "project:read" }
+		},
+		"authorizer": { "mode": "authzen" }
+	}`), envAuthz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !noRolesSnap.ExternalAuthz() || noRolesSnap.ManagesRoles() {
+		t.Fatal("expected standalone authorizer snapshot without roles")
+	}
+	qExt, argsExt := authorizerCandidateQuery(noRolesSnap, "01scope", "project", "01after", "01member", now, 50)
+	if strings.Contains(qExt, "WITH bound_nodes AS") {
+		t.Fatalf("standalone authorizer should not anchor on bindings, got:\n%s", qExt)
+	}
+	if len(argsExt) != 4 {
+		t.Fatalf("expected 4 args for standalone authorizer query, got %d", len(argsExt))
 	}
 }

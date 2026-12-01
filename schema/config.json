@@ -33,6 +33,13 @@
               "properties": {
                 "roles_property": false
               }
+            },
+            "kinds": {
+              "additionalProperties": {
+                "properties": {
+                  "bind_creator": false
+                }
+              }
             }
           }
         }

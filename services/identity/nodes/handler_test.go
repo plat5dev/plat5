@@ -198,3 +198,26 @@ func TestPlanCountsRoute(t *testing.T) {
 		t.Fatalf("empty kind: %d", status)
 	}
 }
+
+func TestSetRateLimitTierRejectsUnknownAndInvalidTiersWith422(t *testing.T) {
+	snap := snapshot(t, "30d", baseKinds)
+	app := fiber.New(fiber.Config{ErrorHandler: apierrors.FiberErrorHandler})
+	NewHandler(NewStore(nil), feed.Static(snap)).Mount(app)
+	orgID := id.New()
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"unknown_tier", `{"rate_limit_tier":"gold"}`},
+		{"invalid_format", `{"rate_limit_tier":"Enterprise!"}`},
+		{"missing_field", `{}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, body, _ := call(t, app, "PATCH", "/nodes/"+orgID+"/rate-limit-tier", tc.body)
+			if status != 422 || errorCode(body) != "VALIDATION_ERROR" {
+				t.Fatalf("%s: got %d %v, want 422 VALIDATION_ERROR", tc.name, status, body)
+			}
+		})
+	}
+}

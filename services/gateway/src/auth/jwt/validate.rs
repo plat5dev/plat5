@@ -7,7 +7,7 @@ use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, TokenData, Val
 use serde_json::Value;
 use tracing::debug;
 
-use super::Audiences;
+use super::{Audiences, JWT_LEEWAY_SECS};
 use crate::metrics;
 
 pub fn extract_kid(token: &str) -> Option<String> {
@@ -66,7 +66,7 @@ fn validate_token_sync(
     }
 
     let mut validation = Validation::new(alg);
-    validation.leeway = 60;
+    validation.leeway = JWT_LEEWAY_SECS;
     validation.validate_nbf = true;
     validation.set_issuer(&[issuer]);
     match allowed_audiences {

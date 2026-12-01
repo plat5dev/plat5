@@ -2,6 +2,7 @@ package access
 
 import (
 	"context"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -176,6 +177,77 @@ func (s *Store) SearchResources(ctx context.Context, snap *feed.Snapshot, in Res
 	return res, nil
 }
 
+// authorizerCandidateQuery builds the SQL query and positional arguments for
+// one batch of candidate live nodes under scopeID in external-authorizer mode.
+//
+// When `roles` is also configured (`authorizer` + `roles`), candidates are
+// anchored on nodes covered by at least one unexpired counting binding (direct
+// or group) for memberID on the node or an ancestor (mirroring the RBAC CTE
+// with all bindable pairs rather than GrantingPairs), avoiding PDP evaluation
+// for unbound subtrees. When `roles` is omitted, all live nodes of kind under
+// scopeID are candidates.
+func authorizerCandidateQuery(
+	snap *feed.Snapshot,
+	scopeID, kind, after, memberID string,
+	now time.Time,
+	batchLimit int,
+) (string, []any) {
+	if snap.ExternalAuthz() && snap.ManagesRoles() {
+		kinds, roles := snap.BindablePairs()
+		return `
+			WITH bound_nodes AS (
+				SELECT DISTINCT
+					CASE
+						WHEN sa.ancestor_id IS NOT NULL THEN $1
+						ELSE b.node_id
+					END AS anchor_id
+				FROM (
+					SELECT node_id, role FROM bindings WHERE member_id = $4 AND (expires_at IS NULL OR expires_at > $7)
+					UNION ALL
+					SELECT b.node_id, b.role
+					FROM group_members gm
+					JOIN bindings b ON b.group_id = gm.group_id
+					WHERE gm.member_id = $4 AND (b.expires_at IS NULL OR b.expires_at > $7)
+				) b
+				JOIN nodes bn ON bn.id = b.node_id
+				LEFT JOIN node_ancestors sa ON sa.node_id = $1 AND sa.ancestor_id = bn.id
+				LEFT JOIN node_ancestors in_scope ON in_scope.node_id = bn.id AND in_scope.ancestor_id = $1
+				WHERE bn.status = 'active'
+				  AND (sa.ancestor_id IS NOT NULL OR in_scope.ancestor_id IS NOT NULL)
+				  AND (bn.kind, b.role) IN (SELECT * FROM unnest($5::text[], $6::text[]))
+			)
+			SELECT DISTINCT n.id
+			FROM bound_nodes g
+			JOIN node_ancestors ba ON ba.ancestor_id = g.anchor_id
+			JOIN nodes n ON n.id = ba.node_id
+			WHERE n.kind = $2
+			  AND n.status = 'active'
+			  AND n.id > $3
+			  AND NOT EXISTS (
+			      SELECT 1 FROM node_ancestors da JOIN nodes dn ON dn.id = da.ancestor_id
+			      WHERE da.node_id = n.id AND dn.status <> 'active'
+			  )
+			ORDER BY n.id ASC
+			LIMIT $8
+		`, []any{scopeID, kind, after, memberID, kinds, roles, now, batchLimit}
+	}
+	return `
+		SELECT n.id
+		FROM node_ancestors a
+		JOIN nodes n ON n.id = a.node_id
+		WHERE a.ancestor_id = $1
+		  AND n.kind = $2
+		  AND n.status = 'active'
+		  AND n.id > $3
+		  AND NOT EXISTS (
+		      SELECT 1 FROM node_ancestors da JOIN nodes dn ON dn.id = da.ancestor_id
+		      WHERE da.node_id = n.id AND dn.status <> 'active'
+		  )
+		ORDER BY n.id ASC
+		LIMIT $4
+	`, []any{scopeID, kind, after, batchLimit}
+}
+
 // searchWithAuthorizer walks live candidate nodes of in.Kind under scopeID in
 // id order, evaluating them in batches of MaxPDPBatch against the external
 // AuthZEN PDP. No Postgres transaction is held open across HTTP calls.
@@ -192,21 +264,9 @@ func (s *Store) searchWithAuthorizer(
 	var out []string
 	managesRoles := snap.ManagesRoles()
 	for {
-		rows, err := s.pool.Query(ctx, `
-			SELECT n.id
-			FROM node_ancestors a
-			JOIN nodes n ON n.id = a.node_id
-			WHERE a.ancestor_id = $1
-			  AND n.kind = $2
-			  AND n.status = 'active'
-			  AND n.id > $3
-			  AND NOT EXISTS (
-			      SELECT 1 FROM node_ancestors da JOIN nodes dn ON dn.id = da.ancestor_id
-			      WHERE da.node_id = n.id AND dn.status <> 'active'
-			  )
-			ORDER BY n.id ASC
-			LIMIT $4
-		`, scopeID, in.Kind, after, MaxPDPBatch)
+		now := s.now().UTC()
+		query, args := authorizerCandidateQuery(snap, scopeID, in.Kind, after, in.MemberID, now, MaxPDPBatch)
+		rows, err := s.pool.Query(ctx, query, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -236,7 +296,7 @@ func (s *Store) searchWithAuthorizer(
 			for i, cid := range liveCands {
 				targets[i] = MemberTarget{MemberID: in.MemberID, NodeID: cid}
 			}
-			held, _, err = HeldOnTargets(ctx, s.pool, snap, targets, false, s.now().UTC())
+			held, _, err = HeldOnTargets(ctx, s.pool, snap, targets, false, now)
 			if err != nil {
 				return nil, err
 			}

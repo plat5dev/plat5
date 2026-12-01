@@ -35,12 +35,15 @@ fn main() {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
+    let invalidations = auth::invalidations::InvalidationTracker::new(cfg.admit_cache_ttl);
+
     // Routes and rate limits: start loading and following the control plane in
     // the background so /health/live and /health/ready bind immediately.
     let snapshot = ControlPlane::start(
         &cfg.control_plane_url,
         telemetry::service_instance_id(),
         cfg.authorizer.clone(),
+        invalidations.clone(),
         rt.handle(),
         shutdown_rx.clone(),
     )
@@ -92,7 +95,6 @@ fn main() {
     );
     my_server.add_service(shutdown_coordinator);
 
-    let invalidations = auth::invalidations::InvalidationTracker::new(cfg.admit_cache_ttl);
     invalidations.spawn_follower(cfg.identity_internal_url.clone(), rt.handle(), shutdown_rx);
 
     let mut my_proxy = pingora::proxy::http_proxy_service(

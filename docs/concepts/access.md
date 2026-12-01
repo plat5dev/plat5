@@ -4,9 +4,13 @@ Who can do what, in one place: the ancestor rule, who can be in a tree, roles an
 
 ## The rule
 
-- **Ancestor rule (built-in RBAC).** When the deployment declares `roles` + `creator_role`, built-in RBAC allows a request when the caller holds one of the route's permissions through an unexpired binding on the route's node or an ancestor. Built-in access is the union of those bindings; there are no built-in deny rules.
+- **Ancestor rule (`roles` only — built-in RBAC).** When the deployment declares `roles` + `creator_role` without `authorizer`, built-in RBAC allows a request when the caller holds one of the route's permissions through an unexpired binding on the route's node or an ancestor. Built-in access is the union of those bindings; there are no built-in deny rules.
 
-- **External AuthZEN authorizer (all-or-nothing PDP mode).** A deployment may instead declare a single top-level `authorizer` ([`reference/config/authorizer.md`](../reference/config/authorizer.md)) pointing to an external OpenID AuthZEN 1.0 PDP (such as Topaz, Cerbos, or OpenFGA). `authorizer` and `roles`/`creator_role` are mutually exclusive: when `authorizer` is set, the PDP decides every permission-gated route, node list filter (`list_permission`), and identity `/access/v1/*` evaluation across all kinds, and individual routes/verbs may add a `resource: { type, id }` template for record-level checks. Plat5 still enforces authentication, tree membership, org security policies, suspension, credential scope narrowing, rate limits, and audit.
+- **External AuthZEN authorizer (`authorizer` + `roles`, or standalone `authorizer`).** A deployment may declare a top-level `authorizer` ([`reference/config/authorizer.md`](../reference/config/authorizer.md)) pointing to an external OpenID AuthZEN 1.0 PDP (such as Topaz, Cerbos, or OpenFGA):
+  - **`authorizer` + `roles`:** Plat5 stores role bindings, groups, invites, and `creator_role` (`roles` carry `bindable_at` and optional `includes`, with no `permissions` and no `custom_roles`), resolves the member's roles at the target node, and passes them at `authorizer.roles_property` (default `roles`) to the external PDP (such as Cerbos or OPA). If the member holds zero roles on the node, Plat5 denies immediately without calling the PDP.
+  - **Full external (`authorizer` only):** `roles`, `creator_role`, `custom_roles`, `roles_property`, and `kinds.*.bind_creator` are omitted; the external PDP (such as Topaz or OpenFGA) owns both assignments/relationships and policy decisions.
+
+  Whenever `authorizer` is set, the PDP decides every permission-gated route, node list filter (`list_permission`), and identity `/access/v1/*` evaluation across all kinds, and individual routes/verbs may add a `resource: { type, id }` template for record-level checks. Plat5 still enforces authentication, tree membership, org security policies, suspension, credential scope narrowing, rate limits, and audit.
 
 - **Default-deny below the root.** Joining a root grants the role stated on the add or the invite. With a role that holds no permissions for child kinds, members see no projects until a role is bound at a project, or at the org for all of them. A deployment that wants default-allow gives new members a role with those permissions.
 
@@ -23,9 +27,9 @@ Who can do what, in one place: the ancestor rule, who can be in a tree, roles an
 
 - **Service accounts.** Belong to a node of a tree and are deleted with it. Each gets a member in its tree (`type: "service_account"`) and can hold bindings anywhere in its own tree, never outside it. Service accounts have no `user_id` and can't call user routes.
 
-- **Joining.** A user exists from first sign-in, or from an admin adding them. A root is joined by redeeming a root invite (`POST /nodes/{root_id}/invites`) or by an admin adding someone (`POST /nodes/{root_id}/members`). In built-in RBAC mode, a root invite can grant a role at the root (`role`), roles on specific child nodes (`grants`), or both — so inviting someone with access only to a single project needs no separate "guest" concept.
+- **Joining.** A user exists from first sign-in, or from an admin adding them. A root is joined by redeeming a root invite (`POST /nodes/{root_id}/invites`) or by an admin adding someone (`POST /nodes/{root_id}/members`). When `roles` is configured (built-in RBAC or `authorizer` + `roles`), a root invite can grant a role at the root (`role`), roles on specific child nodes (`grants`), or both — so inviting someone with access only to a single project needs no separate "guest" concept.
 
-- **Groups.** A flat group of active members (users or service accounts) belonging to one root tree, available in built-in RBAC mode. Groups never nest and never cross trees. A group can hold bindings on any node of its tree, and every member of the group inherits those bindings.
+- **Groups.** A flat group of active members (users or service accounts) belonging to one root tree, available whenever `roles` is configured (built-in RBAC or `authorizer` + `roles`). Groups never nest and never cross trees. A group can hold bindings on any node of its tree, and every member of the group inherits those bindings.
 
 - **Closed world.** A tree's data refers only to its own nodes and members. Plat5 guarantees half of this by sending `X-Plat5-User-Id` only on user routes and in user events, which carry no tree; the other half is a convention services follow. Users cross trees; data doesn't. This is a data-isolation convention, not a privacy boundary: services and the team can still correlate a user across trees, and an operator plane can show which trees a user is in.
 
@@ -35,13 +39,19 @@ Who can do what, in one place: the ancestor rule, who can be in a tree, roles an
 | Piece | Says | Owner |
 |-------|------|-------|
 | Route `permissions` | Which permissions the route needs (any one of them, as a string or array), or `any_member` (Layer A tenancy check; authorizer not consulted) | The service's file |
-| Top-level `authorizer` & route `resource` | Optional external AuthZEN 1.0 PDP (replacing built-in RBAC) and per-route record-level `resource: { type, id }` template | `plat5.yml` / the service's file |
-| Role | Which permissions it grants, roles it includes, and where it can be bound | The deployment's roles document, or a root's custom roles (`custom_roles`) |
+| Top-level `authorizer` & route `resource` | Optional external AuthZEN 1.0 PDP (standalone or combined with `roles`) and per-route record-level `resource: { type, id }` template | `plat5.yml` / the service's file |
+| Role | Which permissions it grants (in `roles`-only mode), roles it includes, and where it can be bound | The deployment's roles document, or a root's custom roles (`custom_roles`) |
 | Binding | This member or group holds this role on this node (optionally with `expires_at`) | Identity, written through the node API |
 
-The gateway checks the caller's permissions on the route's node against the route (from admit in built-in RBAC mode, or from the configured external `authorizer`). It never sees roles or bindings, only permissions, from admit. Services see none of it.
+The gateway checks the caller's permissions on the route's node against the route (from admit in built-in RBAC mode, or via the configured external `authorizer` — forwarding Plat5-resolved roles from admit when `roles` is configured). Services see none of it.
 
-Plat5 cleanly separates **tenancy** (Layer A: trees, nodes, users, service accounts, members, keys, invites, security policies, `any_member`) from **authorization**, which is either **built-in RBAC** (Layer B: `roles`, `creator_role`, `custom_roles`, bindings, groups) or an **external AuthZEN authorizer** (Layer C: top-level `authorizer`). Built-in RBAC and `authorizer` are mutually exclusive: when `authorizer` is configured, identity's RBAC endpoints (`/bindings`, `/groups`, `/roles`, `/permissions`) return **404**. Alternatively, in built-in RBAC mode, a deployment can grant `["*"]` on its roles if it wants services to decide access themselves.
+Plat5 cleanly separates **tenancy** (Layer A: trees, nodes, users, service accounts, members, keys, invites, security policies, `any_member`) from **authorization**, which composes **Plat5-stored `roles`** (Layer B: `roles`, `creator_role`, optional `custom_roles`, bindings, groups) and an **external AuthZEN `authorizer`** (Layer C: top-level `authorizer`):
+
+- **`roles` only** (built-in RBAC): all RBAC endpoints work, including optional `custom_roles` and `/permissions`.
+- **`authorizer` + `roles`**: predefined `/roles` reads, `/bindings`, `/groups`, and `/memberships/{member_id}` stay active and feed resolved role slugs into the PDP, while custom-role writes (`POST`/`PATCH`/`DELETE /roles`) and `/permissions` return **404**.
+- **`authorizer` only** (full external): all identity RBAC endpoints (`/bindings`, `/groups`, `/roles`, `/permissions`, `/memberships/{member_id}`) return **404**.
+
+Alternatively, in built-in RBAC mode, a deployment can grant `["*"]` on its roles if it wants services to decide access themselves.
 
 A credential may optionally be narrowed below its owner: API keys support permission `scopes`, `allowed_roots` (for personal keys), IP allowlists (`allowed_cidrs`), and `expires_at`; JWTs support optional permission scopes via `AUTH_SCOPE_CLAIM`. The gateway enforces credential scopes identically in both built-in RBAC and external `authorizer` modes: effective permissions are the exact intersection with the credential's scopes (`*` is never a wildcard on credential scopes; omit scopes or send `[]` on an API key for unrestricted access).
 
@@ -55,26 +65,27 @@ The roles document's fields: [`reference/config/roles.md`](../reference/config/r
 
 ### Resolution
 
-In built-in RBAC mode, identity resolves permissions at admit, for one member on one node chain ([`reference/api/internal.md`](../reference/api/internal.md#admit)).
+Whenever `roles` is configured, identity resolves the member's effective roles (and, in built-in RBAC mode, permissions) at admit, for one member on one node chain ([`reference/api/internal.md`](../reference/api/internal.md#admit)).
 
 1. Take the member's unexpired direct bindings and the unexpired bindings of every group the member belongs to, on every node in the chain: the route's node and each ancestor.
-2. Drop any binding whose role isn't in the roles document (or, when `custom_roles` is enabled, the root's custom roles), or isn't bindable at its node's kind.
-3. `permissions` is the union of the remaining roles' permissions, each predefined role's `includes` resolved.
+2. Drop any binding whose role isn't in the roles document (or, when `custom_roles` is enabled in built-in RBAC mode, the root's custom roles), or isn't bindable at its node's kind.
+3. Expand each predefined role's transitive `includes` into `roles` (forwarded to the external PDP when `authorizer` + `roles` is configured); in built-in RBAC mode, `permissions` is the union of the remaining roles' permissions.
 
-`*` is every permission: the gateway matches it to any route permission. A route can't require `*` itself. `GET …/membership` shows a caller the same answer for themselves.
+In built-in RBAC mode, `*` is every permission: the gateway matches it to any route permission. A route can't require `*` itself. `GET …/membership` shows a caller the same answer for themselves.
 
 ### Assigning
 
-| Write | Built-in RBAC mode | External `authorizer` mode |
-|-------|--------------------|----------------------------|
+| Write | `roles` configured (`roles` only or `authorizer` + `roles`) | Standalone `authorizer` (no `roles`) |
+|-------|--------------------------------------------------------------------|-----------------------------------------|
 | Create a node | If `bind_creator` is on, creator gets `creator_role` on it | Creates the node; no role binding is created |
 | Create a root | Active caller always gets a member; if `bind_creator` is on, also gets `creator_role` on the root | Active caller always gets a member in the new tree (no role) |
 | Add a member to a root | `role` in the body, required | Creates the member; `role` must be omitted (**422** if passed) |
 | Redeem a root invite | Binds the invite's `role` at the root (if set) and each of its `grants` | Creates the member; `role` and `grants` must be omitted (**422** if passed) |
 | Create a service account | `role` in the body, required. Bound at the node it belongs to | Creates the service account + member; `role` must be omitted (**422** if passed) |
-| Bindings, groups, custom roles, permissions | `role` required on bindings (`member_id` or `group_id`); optional `expires_at` / `expires_in`; suspended members rejected (**422**) | Endpoints return **404** (policy lives in the external PDP) |
+| Bindings, groups, predefined role reads | `role` required on bindings (`member_id` or `group_id`); optional `expires_at` / `expires_in`; suspended members rejected (**422**) | Endpoints return **404** (policy lives in the external PDP) |
+| Custom roles (`POST`/`PATCH`/`DELETE /roles`) & `/permissions` | Available only in `roles`-only mode with `custom_roles` enabled (**404** when `authorizer` is configured) | Endpoints return **404** |
 
-In built-in RBAC mode, a role not in the roles document or the root's custom roles, or not bindable at the node's kind, is **422**. A direct binding for someone who isn't an active, unsuspended member of the tree, or for a group of another tree, is **422**.
+When `roles` is configured, a role not in the roles document or (in built-in RBAC mode) the root's custom roles, or not bindable at the node's kind, is **422**. A direct binding for someone who isn't an active, unsuspended member of the tree, or for a group of another tree, is **422**.
 
 A member or group may hold multiple distinct roles on the same node; `(member_id, node_id, role)` and `(group_id, node_id, role)` are unique among live bindings (creating a binding when an expired one exists for the same tuple replaces it). Changing a binding's role or expiry is a `PATCH` of that binding.
 
@@ -153,7 +164,7 @@ This is why child list routes require `any_member`: anyone in the tree may ask, 
 A UI hides what the caller can't use, and shows who the caller is on a node. Two answers, both for the caller only:
 
 - **Route checks**, for hiding. The UI sends `POST /access/routes` to the gateway with a batch of requests it might make, by method and public path, and the gateway answers whether each would be allowed: the route match, admit, and permission check or batched external authorizer call, the same steps as a request ([route checks](../reference/gateway.md#route-checks)). The UI asks by route, never by permission name: permissions are the deployment's, and roles can change them with an apply. A node the caller can't reach answers `false`, so a check tells no more than a **403** would.
-- **`GET …/membership`**, for who the caller is: their `member_id` and `status` on the node, plus (in built-in RBAC mode) the `bindings` that count there and the `permissions` they grant. A UI shows the caller's roles from it, and marks "you".
+- **`GET …/membership`**, for who the caller is: available whenever `roles` is configured (`roles` only or `authorizer` + `roles`), returning their `member_id`, `status`, active `bindings` on the node, and (in built-in RBAC mode) the `permissions` they grant (`[]` when `authorizer` is set). A UI shows the caller's roles from it, and marks "you". When `authorizer` is used without `roles`, this route returns **404** (use `GET …/members/{member_id}` for member status).
 
 Both are advisory. The gateway decides every request when it's made, so a page shown on a stale answer gets the usual **403**, and a check can't grant anything.
 

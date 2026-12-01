@@ -63,6 +63,8 @@ pub(super) fn log_permission_denied(ctx: &GatewayContext, route: &Route, caller:
         Required::Nothing => "[]".to_string(),
     };
     let cred = &ctx.credential;
+    let credential_scopes = caller.credential_scopes().map(permission_list);
+    let roles = (!caller.roles().is_empty()).then(|| permission_list(caller.roles()));
     warn!(
         request_id = ctx.request_id.as_deref(),
         route = %route.path,
@@ -75,6 +77,8 @@ pub(super) fn log_permission_denied(ctx: &GatewayContext, route: &Route, caller:
         member_id = cred.member_id.as_deref(),
         required_permissions = %required,
         permissions = %permission_list(caller.permissions()),
+        roles = roles.as_deref(),
+        credential_scopes = credential_scopes.as_deref(),
         "permissions denied"
     );
 }

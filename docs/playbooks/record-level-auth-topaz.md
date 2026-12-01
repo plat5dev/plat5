@@ -2,7 +2,7 @@
 
 How to pair Plat5's multi-tenant runtime with [Topaz](https://www.topaz.sh/) (or any OpenID AuthZEN 1.0 PDP such as Cerbos or OpenFGA with an AuthZEN adapter) for ReBAC/ABAC — **without** losing zero-auth services, uniform edge **403**s, node list filtering, or `POST /access/routes`.
 
-Authorization in Plat5 is all-or-nothing: a deployment uses either built-in RBAC (`roles` + `creator_role`) or a single top-level `authorizer`. When `authorizer` is set, the PDP decides every permission-gated route, node list filter (`list_permission`), and identity `/access/v1/*` check across all kinds, while Plat5 still handles authentication, tree membership, org security policies, suspension, credential scope narrowing, rate limits, and audit.
+This playbook uses **full-external `authorizer` mode** (top-level `authorizer` without `roles`), because Topaz stores both relationships and policy. (Policy engines without their own role store, such as Cerbos or OPA, can alternatively combine `authorizer` with Plat5-stored `roles` — see [`reference/config/authorizer.md`](../reference/config/authorizer.md).) Whenever `authorizer` is set, the PDP decides every permission-gated route, node list filter (`list_permission`), and identity `/access/v1/*` check across all kinds, while Plat5 still handles authentication, tree membership, org security policies, suspension, credential scope narrowing, rate limits, and audit.
 
 ## 1. Topaz manifest (`topaz/manifest.yaml`)
 
@@ -122,7 +122,7 @@ Your `docs` service still does **no auth checks** on individual document endpoin
 2. **Writes record relations to Topaz on create/share/unshare** using `X-Plat5-Member-Id` and the document ID:
    - On `POST /projects/{project_id}/documents`: create the document in your DB and write `(subject: member:<X-Plat5-Member-Id>, relation: owner, object: document:<project_id>:<doc_id>)` to Topaz's directory.
    - On `POST /projects/{project_id}/documents/{doc_id}/shares`: write/delete the `viewer`/`editor` relation in Topaz.
-3. **Tunes cache TTLs for freshness vs latency:** keep `cache_ttl: 0s` and `negative_cache_ttl: 0s` (the default) when share/unshare changes must take effect immediately, or set short TTLs (`2s`–`5s`) for high-traffic read paths.
+3. **Tunes cache TTLs for freshness vs latency:** keep `AUTHORIZER_CACHE_TTL=0s` and `AUTHORIZER_NEGATIVE_CACHE_TTL=0s` (the default) when share/unshare changes must take effect immediately, or set short TTLs (`2s`–`5s`) for high-traffic read paths.
 4. **Cleans up tuples on lifecycle events:** when consuming `node.purged` (`kind: project`) or `member.removed` from identity's lifecycle log, delete the corresponding objects/relations in Topaz.
 
 ## 4. UI button visibility (`POST /access/routes`)

@@ -1,6 +1,6 @@
 //! TTL-bounded AuthZEN decision cache.
 //!
-//! Caching is opt-in per authorizer via `cache_ttl` and `negative_cache_ttl`
+//! Caching is opt-in via `AUTHORIZER_CACHE_TTL` and `AUTHORIZER_NEGATIVE_CACHE_TTL`
 //! (both default to `0s`). Keys hash the full decision-relevant request
 //! (subject, action, resource, all properties, and non-unique context fields)
 //! so sibling child nodes, HTTP methods, and context params never collide.

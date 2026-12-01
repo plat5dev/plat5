@@ -2,9 +2,12 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/plat5dev/plat5/identity/feed"
 )
@@ -70,21 +73,16 @@ func authorizerFromEnv() (*feed.Authorizer, error) {
 	return parseAuthorizerEnv(urlRaw, urlSet, tokRaw, tokSet, timeoutRaw, timeoutSet)
 }
 
-func parseAuthorizerEnv(urlRaw string, urlSet bool, tokRaw string, tokSet bool, timeoutRaw string, timeoutSet bool) (*feed.Authorizer, error) {
-	trimmedURL := strings.TrimSpace(urlRaw)
-	trimmedTok := strings.TrimSpace(tokRaw)
-	if !urlSet || trimmedURL == "" {
-		if tokSet && trimmedTok != "" {
-			return nil, fmt.Errorf("AUTHORIZER_TOKEN cannot be set without AUTHORIZER_URL")
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return true
 		}
-		return nil, nil
 	}
-	u := strings.TrimRight(trimmedURL, "/")
-	if (!strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://")) ||
-		strings.ContainsAny(u, "?#@ \t\r\n") {
-		return nil, fmt.Errorf("AUTHORIZER_URL %q must be an http:// or https:// base URL without credentials or query", urlRaw)
-	}
-	token := trimmedTok
+	return false
+}
+
+func parseAuthorizerEnv(urlRaw string, urlSet bool, tokRaw string, tokSet bool, timeoutRaw string, timeoutSet bool) (*feed.Authorizer, error) {
 	timeout := defaultAuthorizerTimeout
 	if timeoutSet && strings.TrimSpace(timeoutRaw) != "" {
 		d, err := feed.ParseDuration(strings.TrimSpace(timeoutRaw))
@@ -93,10 +91,58 @@ func parseAuthorizerEnv(urlRaw string, urlSet bool, tokRaw string, tokSet bool, 
 		}
 		timeout = d
 	}
+
+	if tokSet && hasControlChar(tokRaw) {
+		return nil, fmt.Errorf("AUTHORIZER_TOKEN must not contain control characters")
+	}
+	if urlSet && hasControlChar(urlRaw) {
+		return nil, fmt.Errorf("AUTHORIZER_URL %q must not contain control characters", urlRaw)
+	}
+
+	trimmedURL := strings.TrimSpace(urlRaw)
+	trimmedTok := strings.TrimSpace(tokRaw)
+	if !urlSet || trimmedURL == "" {
+		if tokSet && trimmedTok != "" {
+			return nil, fmt.Errorf("AUTHORIZER_TOKEN cannot be set without AUTHORIZER_URL")
+		}
+		return nil, nil
+	}
+
+	for _, r := range trimmedURL {
+		if unicode.IsSpace(r) {
+			return nil, fmt.Errorf("AUTHORIZER_URL %q must not contain whitespace", urlRaw)
+		}
+	}
+	parsed, err := url.Parse(trimmedURL)
+	if err != nil {
+		return nil, fmt.Errorf("AUTHORIZER_URL %q is not a valid URL: %w", urlRaw, err)
+	}
+	if (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Opaque != "" ||
+		parsed.Hostname() == "" ||
+		parsed.User != nil ||
+		parsed.RawQuery != "" ||
+		parsed.ForceQuery ||
+		parsed.Fragment != "" ||
+		parsed.RawFragment != "" ||
+		strings.Contains(trimmedURL, "#") {
+		return nil, fmt.Errorf("AUTHORIZER_URL %q must be an http:// or https:// base URL with a host and without credentials, query, or fragment", urlRaw)
+	}
+	if strings.HasSuffix(parsed.Host, ":") {
+		return nil, fmt.Errorf("AUTHORIZER_URL %q has an empty port", urlRaw)
+	}
+	if portStr := parsed.Port(); portStr != "" {
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return nil, fmt.Errorf("AUTHORIZER_URL %q has an invalid port %q", urlRaw, portStr)
+		}
+	}
+
+	u := strings.TrimRight(trimmedURL, "/")
 	return &feed.Authorizer{
 		URL:     u,
 		Timeout: timeout,
-		Token:   token,
+		Token:   trimmedTok,
 	}, nil
 }
 

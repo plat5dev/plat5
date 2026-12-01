@@ -8,7 +8,7 @@ The model: [`docs/concepts/model.md`](docs/concepts/model.md).
 
 ## Get started
 
-Start with the [CLI](https://github.com/plat5dev/cli): `plat5 init` composes a project from presets, IdPs, authorizers, and starters in [`plat5dev/registry`](https://github.com/plat5dev/registry) and [`plat5dev/templates`](https://github.com/plat5dev/templates) (`plat5.yml`, `services/*.yml`, local compose files), and `plat5 start` runs it on your machine. Then read the [docs](docs/README.md).
+Start with the [CLI](https://github.com/plat5dev/cli): `plat5 init` composes a project from IdPs, authorizers, and templates/examples in [`plat5dev/registry`](https://github.com/plat5dev/registry) and [`plat5dev/templates`](https://github.com/plat5dev/templates) (`plat5.yml`, `services/*.yml`, local compose files), and `plat5 start` runs it on your machine. Then read the [docs](docs/README.md).
 
 ## Layout
 

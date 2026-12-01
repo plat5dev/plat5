@@ -396,7 +396,13 @@ func ParseWithAuthorizer(body []byte, envAuthz *Authorizer) (*Snapshot, error) {
 			if s.Authorizer.RolesProperty == "" {
 				s.Authorizer.RolesProperty = "roles"
 			}
-			first := strings.SplitN(s.Authorizer.RolesProperty, ".", 2)[0]
+			parts := strings.Split(s.Authorizer.RolesProperty, ".")
+			for _, seg := range parts {
+				if seg == "" {
+					return nil, fmt.Errorf("authorizer.roles_property %q must be a dot-separated property path", s.Authorizer.RolesProperty)
+				}
+			}
+			first := parts[0]
 			if first == "root_id" || first == "member_type" {
 				return nil, fmt.Errorf("authorizer.roles_property: cannot start with reserved property %q", first)
 			}

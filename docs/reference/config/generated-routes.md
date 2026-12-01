@@ -77,14 +77,13 @@ For a kind `K` with parent `P`. `<p>` is `K`'s permission prefix (`K`'s name, or
 
 ### Core routes (all modes)
 
-Tenancy, tree, members, service accounts, invites, security policy, and user routes work in both built-in RBAC mode and external `authorizer` mode:
+Tenancy, tree, members, service accounts, invites, security policy, and user routes work in every authorization configuration (`roles` only, `authorizer` + `roles`, and `authorizer` without `roles`):
 
 | Scope | Path | Methods and permissions | Upstream on identity |
 |---|---|---|---|
 | `K` | `/` | `GET` `<p>:read`; `PATCH` `<p>:write`; `DELETE` `<p>:delete` | `/nodes/{K.id}` |
 | `K` | `/restore` | `POST` `<p>:delete`, with `allow_deleted: true` | `/nodes/{K.id}/restore` |
 | `P`, for a `K` that isn't a root | `<collection>` | `GET` `any_member`, [filtered](../../concepts/access.md#lists); `POST` `<p>:create` | `/nodes/{P.id}/children/K` |
-| `K` | `/membership` | `GET` `any_member` | `/nodes/{K.id}/memberships/{member.id}` |
 | `K`, a root | `/membership` | `DELETE` `any_member` (leave the tree) | `/nodes/{K.id}/members/{member.id}` |
 | `K` | `/service-accounts` | `GET` `<p>:bindings:read`; `POST` `<p>:bindings:write` | `/nodes/{K.id}/service-accounts` |
 | `K` | `/service-accounts/{service_account_id}` | `GET` `<p>:bindings:read`; `PATCH`, `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/service-accounts/{service_account_id}` |
@@ -103,21 +102,31 @@ Tenancy, tree, members, service accounts, invites, security policy, and user rou
 | `user` | `/user/keys/{key_id}` | `PATCH`, `DELETE` | `/users/{user.id}/keys/{key_id}` |
 | `user` | `/user/invites/redeem` | `POST` | `/users/{user.id}/invites/redeem` |
 
-### Built-in RBAC routes (omitted in external `authorizer` mode)
+### Role & binding routes (when `roles` is configured)
 
-These routes manage built-in RBAC policy and return **404** on identity when top-level `authorizer` is configured:
+These routes work whenever `roles` is configured (`roles` only or `authorizer` + `roles`), and return **404** on identity when `authorizer` is used without `roles`:
 
 | Scope | Path | Methods and permissions | Upstream on identity |
 |---|---|---|---|
+| `K` | `/membership` | `GET` `any_member` | `/nodes/{K.id}/memberships/{member.id}` |
 | `K` | `/bindings` | `GET` `<p>:bindings:read`; `POST` `<p>:bindings:write` | `/nodes/{K.id}/bindings` |
 | `K` | `/bindings/{binding_id}` | `PATCH`, `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/bindings/{binding_id}` |
-| `K` | `/roles` | `GET` `any_member`; on a root, `POST` `<p>:bindings:write` | `/nodes/{K.id}/roles` |
-| `K`, a root | `/roles/{role_id}` | `GET` `any_member`; `PATCH`, `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/roles/{role_id}` |
-| `K`, a root | `/permissions` | `GET` `<p>:bindings:read` | `/nodes/{K.id}/permissions` |
+| `K` | `/roles` | `GET` `any_member` | `/nodes/{K.id}/roles` |
+| `K`, a root | `/roles/{role_id}` | `GET` `any_member` | `/nodes/{K.id}/roles/{role_id}` |
 | `K`, a root | `/groups` | `GET` `<p>:bindings:read`; `POST` `<p>:bindings:write` | `/nodes/{K.id}/groups` |
 | `K`, a root | `/groups/{group_id}` | `GET` `<p>:bindings:read`; `PATCH`, `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/groups/{group_id}` |
 | `K`, a root | `/groups/{group_id}/members` | `GET` `<p>:bindings:read`; `POST` `<p>:bindings:write` | `/nodes/{K.id}/groups/{group_id}/members` |
 | `K`, a root | `/groups/{group_id}/members/{member_id}` | `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/groups/{group_id}/members/{member_id}` |
+
+### Custom role & permission catalog routes (`roles`-only mode)
+
+These routes require built-in RBAC without `authorizer` and return **404** whenever `authorizer` is configured (with or without `roles`):
+
+| Scope | Path | Methods and permissions | Upstream on identity |
+|---|---|---|---|
+| `K`, a root | `/roles` | `POST` `<p>:bindings:write` | `/nodes/{K.id}/roles` |
+| `K`, a root | `/roles/{role_id}` | `PATCH`, `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/roles/{role_id}` |
+| `K`, a root | `/permissions` | `GET` `<p>:bindings:read` | `/nodes/{K.id}/permissions` |
 
 Adding a member to a root by IdP subject (`POST /nodes/{root_id}/members`) and managing root rate-limit tiers (`GET/PATCH /nodes/{root_id}/rate-limit-tier`) aren't generated: they suit an operator plane or internal billing/provisioning service more than a customer. A deployment that wants them at the gateway adds the routes with the permissions it chooses. What each upstream does: [identity's API](../api/identity.md).
 

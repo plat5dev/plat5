@@ -538,30 +538,6 @@ fn parse_authorizer_env(
     cache_ttl_raw: Option<&str>,
     neg_cache_ttl_raw: Option<&str>,
 ) -> Result<Option<AuthorizerSpec>, GatewayConfigError> {
-    let trimmed_url = url_raw.map(str::trim).filter(|s| !s.is_empty());
-    let trimmed_token = token_raw.map(str::trim).filter(|s| !s.is_empty());
-    let Some(raw_url) = trimmed_url else {
-        if trimmed_token.is_some() {
-            return Err(GatewayConfigError::Invalid {
-                key: "AUTHORIZER_TOKEN",
-                message: "cannot be set without AUTHORIZER_URL".to_string(),
-            });
-        }
-        return Ok(None);
-    };
-    let url = raw_url.trim_end_matches('/').to_string();
-    if !(url.starts_with("http://") || url.starts_with("https://"))
-        || url.contains('?')
-        || url.contains('#')
-        || url.contains('@')
-        || url.bytes().any(|b| b.is_ascii_whitespace())
-    {
-        return Err(GatewayConfigError::Invalid {
-            key: "AUTHORIZER_URL",
-            message: format!("{raw_url:?} must be an http:// or https:// base URL without credentials or query"),
-        });
-    }
-    let token = trimmed_token.map(ToString::to_string);
     let timeout = match timeout_raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => DEFAULT_AUTHORIZER_TIMEOUT,
         Some(raw) => parse_positive_duration("AUTHORIZER_TIMEOUT", raw)?,
@@ -580,6 +556,100 @@ fn parse_authorizer_env(
             message: format!("{raw:?} is not a duration such as 0s or 5s"),
         })?,
     };
+
+    if let Some(raw_tok) = token_raw {
+        if raw_tok.chars().any(char::is_control) {
+            return Err(GatewayConfigError::Invalid {
+                key: "AUTHORIZER_TOKEN",
+                message: "must not contain control characters".to_string(),
+            });
+        }
+    }
+    let trimmed_token = token_raw.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(raw) = url_raw {
+        if raw.chars().any(char::is_control) {
+            return Err(GatewayConfigError::Invalid {
+                key: "AUTHORIZER_URL",
+                message: format!("{raw:?} must not contain control characters"),
+            });
+        }
+    }
+    let trimmed_url = url_raw.map(str::trim).filter(|s| !s.is_empty());
+
+    let Some(raw_url) = trimmed_url else {
+        if trimmed_token.is_some() {
+            return Err(GatewayConfigError::Invalid {
+                key: "AUTHORIZER_TOKEN",
+                message: "cannot be set without AUTHORIZER_URL".to_string(),
+            });
+        }
+        return Ok(None);
+    };
+
+    let after_scheme = raw_url
+        .strip_prefix("http://")
+        .or_else(|| raw_url.strip_prefix("https://"));
+    let Some(rest) = after_scheme else {
+        return Err(GatewayConfigError::Invalid {
+            key: "AUTHORIZER_URL",
+            message: format!(
+                "{raw_url:?} must be an http:// or https:// base URL with a host and without credentials, query, or fragment"
+            ),
+        });
+    };
+    if rest.is_empty()
+        || rest.starts_with('/')
+        || raw_url.bytes().any(|b| b.is_ascii_whitespace())
+        || raw_url.contains('?')
+        || raw_url.contains('#')
+    {
+        return Err(GatewayConfigError::Invalid {
+            key: "AUTHORIZER_URL",
+            message: format!(
+                "{raw_url:?} must be an http:// or https:// base URL without whitespace, query, or fragment"
+            ),
+        });
+    }
+    let parsed = reqwest::Url::parse(raw_url).map_err(|e| GatewayConfigError::Invalid {
+        key: "AUTHORIZER_URL",
+        message: format!("{raw_url:?} is not a valid URL: {e}"),
+    })?;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none_or(str::is_empty)
+        || parsed.port() == Some(0)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || authority.contains('@')
+        || authority.ends_with(':')
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(GatewayConfigError::Invalid {
+            key: "AUTHORIZER_URL",
+            message: format!(
+                "{raw_url:?} must be an http:// or https:// base URL with a host and without credentials, query, or fragment"
+            ),
+        });
+    }
+
+    let token = match trimmed_token {
+        None => None,
+        Some(tok) => {
+            if tok.bytes().any(|b| b < 0x20 || b >= 0x7f)
+                || reqwest::header::HeaderValue::from_str(&format!("Bearer {tok}")).is_err()
+            {
+                return Err(GatewayConfigError::Invalid {
+                    key: "AUTHORIZER_TOKEN",
+                    message: "must contain only printable ASCII HTTP header characters".to_string(),
+                });
+            }
+            Some(tok.to_string())
+        }
+    };
+
+    let url = raw_url.trim_end_matches('/').to_string();
     Ok(Some(AuthorizerSpec {
         url,
         timeout,
@@ -787,5 +857,144 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(default_signer.kid().len(), 16);
+    }
+
+    #[test]
+    fn authorizer_env_parses_and_validates() {
+        // Unset / blank returns None.
+        assert!(parse_authorizer_env(None, None, None, None, None)
+            .unwrap()
+            .is_none());
+        assert!(
+            parse_authorizer_env(Some("   "), Some("  "), Some(""), Some(""), Some(""))
+                .unwrap()
+                .is_none()
+        );
+
+        // Valid URL, token, and durations.
+        let spec = parse_authorizer_env(
+            Some("  https://pdp.example.com:8443/authzen/  "),
+            Some("  tok-abc_123  "),
+            Some("5s"),
+            Some("30s"),
+            Some("0s"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(spec.url, "https://pdp.example.com:8443/authzen");
+        assert_eq!(spec.token.as_deref(), Some("tok-abc_123"));
+        assert_eq!(spec.timeout, Duration::from_secs(5));
+        assert_eq!(spec.cache_ttl, Duration::from_secs(30));
+        assert_eq!(spec.negative_cache_ttl, Duration::ZERO);
+
+        // Defaults when optional fields are omitted.
+        let defaults = parse_authorizer_env(Some("http://topaz:8383/"), None, None, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(defaults.url, "http://topaz:8383");
+        assert_eq!(defaults.token, None);
+        assert_eq!(defaults.timeout, DEFAULT_AUTHORIZER_TIMEOUT);
+        assert_eq!(defaults.cache_ttl, DEFAULT_AUTHORIZER_CACHE_TTL);
+        assert_eq!(defaults.negative_cache_ttl, DEFAULT_AUTHORIZER_CACHE_TTL);
+
+        // Token without URL is rejected.
+        assert!(matches!(
+            parse_authorizer_env(None, Some("tok"), None, None, None),
+            Err(GatewayConfigError::Invalid {
+                key: "AUTHORIZER_TOKEN",
+                ..
+            })
+        ));
+
+        // Invalid durations fail even when AUTHORIZER_URL is unset.
+        assert!(matches!(
+            parse_authorizer_env(None, None, Some("0s"), None, None),
+            Err(GatewayConfigError::Invalid {
+                key: "AUTHORIZER_TIMEOUT",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_authorizer_env(None, None, Some("nope"), None, None),
+            Err(GatewayConfigError::Invalid {
+                key: "AUTHORIZER_TIMEOUT",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_authorizer_env(None, None, None, Some("bad"), None),
+            Err(GatewayConfigError::Invalid {
+                key: "AUTHORIZER_CACHE_TTL",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_authorizer_env(None, None, None, None, Some("bad")),
+            Err(GatewayConfigError::Invalid {
+                key: "AUTHORIZER_NEGATIVE_CACHE_TTL",
+                ..
+            })
+        ));
+
+        // Malformed URLs are rejected.
+        for bad_url in [
+            "ftp://topaz:8383",
+            "topaz:8383",
+            "http://",
+            "http:///path",
+            "http://topaz:0",
+            "http://topaz:99999",
+            "http://topaz:notaport",
+            "http://user:pass@topaz:8383",
+            "http://user@topaz:8383",
+            "http://@topaz:8383",
+            "http://topaz:8383?a=1",
+            "http://topaz:8383?",
+            "http://topaz:8383#frag",
+            "http://topaz:8383#",
+            "http://topaz:8383/with space",
+            "http://topaz:8383/\r\nfoo",
+            "http://topaz:8383\n",
+            "http://topaz:8383/\x00",
+        ] {
+            assert!(
+                matches!(
+                    parse_authorizer_env(Some(bad_url), None, None, None, None),
+                    Err(GatewayConfigError::Invalid {
+                        key: "AUTHORIZER_URL",
+                        ..
+                    })
+                ),
+                "expected AUTHORIZER_URL error for {bad_url:?}"
+            );
+        }
+
+        // Control chars / invalid header bytes in AUTHORIZER_TOKEN are rejected.
+        for bad_tok in [
+            "tok\r\nX-Injected: 1",
+            "tok\n",
+            "tok\r",
+            "tok\x00",
+            "tok\x7f",
+            "tok\tvalue",
+            "tok-non-ascii-\u{00e9}",
+        ] {
+            assert!(
+                matches!(
+                    parse_authorizer_env(
+                        Some("http://topaz:8383"),
+                        Some(bad_tok),
+                        None,
+                        None,
+                        None
+                    ),
+                    Err(GatewayConfigError::Invalid {
+                        key: "AUTHORIZER_TOKEN",
+                        ..
+                    })
+                ),
+                "expected AUTHORIZER_TOKEN error for {bad_tok:?}"
+            );
+        }
     }
 }

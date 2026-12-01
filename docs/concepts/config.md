@@ -1,6 +1,6 @@
 # Config
 
-The deployment's desired state: settings, kinds, built-in RBAC (`roles` + `creator_role`) or an external `authorizer`, rate limits, and services, as one config. Each apply submits the whole config to the control plane: a dry run shows the plan, and the apply carries a precondition that makes a stale plan fail. The control plane validates the config as a whole, records it as a revision in Postgres with the bodies it serves, and serves them to the gateway and identity. It is Plat5's only supported write path for any of these.
+The deployment's desired state: settings, kinds, authorization (`roles` + `creator_role`, an external `authorizer`, or `authorizer` + `roles`), rate limits, and services, as one config. Each apply submits the whole config to the control plane: a dry run shows the plan, and the apply carries a precondition that makes a stale plan fail. The control plane validates the config as a whole, records it as a revision in Postgres with the bodies it serves, and serves them to the gateway and identity. It is Plat5's only supported write path for any of these.
 
 The runtime reads no config files from disk — it accepts JSON or YAML over the control plane's [admin API](../reference/api/control-plane.md). Teams managing config in Git typically use the [`plat5` CLI](https://github.com/plat5dev/cli) (`plat5.yml` plus one file per service); an API client or control UI can call `POST /apply` directly.
 
@@ -17,7 +17,7 @@ The control plane holds the operator's typed, deployment-wide state that changes
 | `rate_limits` | gateway | [rate limits](../reference/config/rate-limits.md) |
 | `services` | gateway | [services](../reference/config/services.md); identity's and audit's [routes](../reference/config/generated-routes.md) |
 
-Each document has a published schema ([below](#schema)), and the [rules at apply](#validation-at-apply) check them together. There is no free-form key. `kinds` is required, and the config must specify either `roles` + `creator_role` (built-in RBAC) or `authorizer` (external AuthZEN PDP) — mutually exclusive. Everything else is optional.
+Each document has a published schema ([below](#schema)), and the [rules at apply](#validation-at-apply) check them together. There is no free-form key. `kinds` is required, and the config must specify at least one of `roles` + `creator_role` or `authorizer` (`roles` only for built-in RBAC, `authorizer` + `roles` for an external AuthZEN PDP with Plat5-stored role bindings, or `authorizer` without `roles` for a standalone external AuthZEN PDP). Everything else is optional.
 
 The boundary between **process env** and **control-plane config** is the systems boundary: process env holds per-instance infrastructure wiring, secrets, boot-time plumbing, and IdP trust anchors; control-plane config holds the declarative platform model (kinds, roles/authorizer, rate limits, services) shared across replicas.
 
@@ -31,13 +31,13 @@ The boundary between **process env** and **control-plane config** is the systems
 
 ## The config shape
 
-The control plane validates and stores one flat object (`schema/config.json`): top-level settings (`deletion_grace`, `reserved_slugs`, `policy_claims`, `defaults`), `kinds`, either `roles` + `creator_role` (+ optional `custom_roles`) or `authorizer`, optional `rate_limits`, and `services` as a map of service name to service.
+The control plane validates and stores one flat object (`schema/config.json`): top-level settings (`deletion_grace`, `reserved_slugs`, `policy_claims`, `defaults`), `kinds`, `roles` + `creator_role` (+ optional `custom_roles` when `authorizer` is omitted) and/or `authorizer`, optional `rate_limits`, and `services` as a map of service name to service.
 
 ```yaml
 deletion_grace: 30d
 reserved_slugs: [new, settings, api, admin]
 kinds: { … }
-roles: { … }       # or top-level authorizer: { mode: authzen } (mutually exclusive)
+roles: { … }       # optional when top-level authorizer: { mode: authzen } is set (combine with authorizer to store role bindings in Plat5)
 creator_role: admin
 rate_limits: { … }
 services:
@@ -62,7 +62,11 @@ Identity's and audit's public routes are ordinary entries under `services` — t
 The control plane is the one validator: it checks the schema, then these rules, on every apply. The gateway and identity trust what it serves and don't check it again. Each error names the field path, such as `services.api.scopes.project.routes[2].path` or `kinds.project.parent`.
 
 1. Every `parent` is a kind, and there are no cycles. Kind names are lowercase identifiers and not `public`, `member` or `user`.
-2. Either `roles` + `creator_role` (built-in RBAC) or `authorizer` (external AuthZEN PDP) is declared, never both (`custom_roles` requires built-in RBAC mode). In built-in RBAC mode, every `bindable_at` kind (on roles and `custom_roles.permissions` metadata) exists, every role in `includes` exists without cycles, and `creator_role` is bindable at every kind.
+2. At least one of `roles` or `authorizer` is declared:
+   - **`roles` only** (built-in RBAC): `creator_role` is required and `custom_roles` is allowed.
+   - **`authorizer` + `roles`**: `creator_role` is required, `roles.*.permissions` and `custom_roles` are forbidden, and `authorizer.roles_property` (default `roles`) must be a valid dotted path not starting with `root_id` or `member_type`.
+   - **`authorizer` only** (full external): `creator_role`, `custom_roles`, `authorizer.roles_property`, and `kinds.*.bind_creator` are forbidden.
+   Whenever `roles` is declared, every `bindable_at` kind (on roles and, in built-in RBAC mode, `custom_roles.permissions` metadata) exists, every role in `includes` exists without cycles, and `creator_role` is bindable at every kind.
 3. Every route's scope is a kind, `user` or `public`, and its path, methods, `permissions`, `resource`, and upstream follow the [route rules](../reference/config/services.md#validation).
 4. Route `resource: { type, id }` templates require top-level `authorizer` (and `permissions != "any_member"`), and every `{placeholder}` in `resource.id` must exist in the route's scope/path.
 5. No two routes, in one service or across services, have the same method and shape ([route matching](../reference/config/services.md#matching)). No route matches `/access/routes`, where the gateway answers [route checks](../reference/gateway.md#route-checks), in any method.

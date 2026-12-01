@@ -602,10 +602,40 @@ mod tests {
         let mut a = authenticator();
         a.jwt_cache = JwtCache::with_fixed_ttl(100, Duration::from_secs(60));
 
+        // Within the 60s JWT leeway, a cached token remains accepted (matching validate.rs).
         for (tok, exp) in [
-            ("h.p.int", json!(now_secs.saturating_sub(1))),
-            ("h.p.now", json!(now_secs)),
-            ("h.p.flt", json!((now_secs.saturating_sub(1)) as f64)),
+            ("h.p.leeway_now", json!(now_secs)),
+            ("h.p.leeway_30", json!(now_secs.saturating_sub(30))),
+        ] {
+            a.jwt_cache
+                .put(
+                    tok,
+                    jsonwebtoken::TokenData {
+                        header: jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA),
+                        claims: json!({ "sub": "user-1", "exp": exp }),
+                    },
+                )
+                .await;
+            assert!(
+                matches!(
+                    a.present(
+                        &request(Some(&format!("Bearer {tok}"))),
+                        &paths(&["name"]),
+                        &[]
+                    )
+                    .await,
+                    Ok(Presented::Jwt { .. })
+                ),
+                "{tok} within leeway must be accepted"
+            );
+        }
+
+        // At or past JWT_LEEWAY_SECS, cached tokens are rejected and evicted immediately.
+        let past_leeway = now_secs.saturating_sub(jwt::JWT_LEEWAY_SECS);
+        for (tok, exp) in [
+            ("h.p.int", json!(past_leeway.saturating_sub(1))),
+            ("h.p.boundary", json!(past_leeway)),
+            ("h.p.flt", json!((past_leeway.saturating_sub(1)) as f64)),
         ] {
             a.jwt_cache
                 .put(

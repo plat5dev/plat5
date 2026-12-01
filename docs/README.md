@@ -49,7 +49,7 @@ Concepts hold the rules, reference holds the wire and config shapes, guides walk
 
 ## Playbooks
 
-End-to-end recipes combining Plat5 features for common SaaS architectures:
+End-to-end playbooks combining Plat5 features for common SaaS architectures:
 
 | Playbook | Setup |
 |----------|-------|
