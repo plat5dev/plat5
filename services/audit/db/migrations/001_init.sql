@@ -1,21 +1,26 @@
--- One row per audited request (docs/concepts/audit.md). Monthly partitions on
--- occurred_at are created by the service (events.EnsurePartitions), not by
--- migrations.
+-- One row per audited request or opt-in service outbox event
+-- (docs/concepts/audit.md). Monthly partitions on occurred_at are created by
+-- the service (events.EnsurePartitions), not by migrations.
 --
--- The event as the gateway sent it, with no checks between fields: audit
--- stores what it's sent. root_id is nodes[0].id, null on a user route.
+-- root_id is nodes[0].id, null on a user route or a service event without a
+-- node chain.
 CREATE SEQUENCE export_seq;
 
 CREATE TABLE audit_events (
     id                TEXT        NOT NULL,  -- lowercase ULID on occurred_at
     occurred_at       TIMESTAMPTZ NOT NULL,
-    request_id        TEXT        NOT NULL,
+    source            TEXT        NOT NULL DEFAULT 'gateway' CHECK (source IN ('gateway', 'service')),
+    request_id        TEXT,
+    idempotency_key   TEXT,
+    action            TEXT,
     root_id           TEXT,
     nodes             JSONB       NOT NULL DEFAULT '[]'::jsonb,  -- [{kind, id}], root first
+    actor_type        TEXT        NOT NULL DEFAULT 'member' CHECK (actor_type IN ('member', 'user', 'system', 'support')),
     actor_member_id   TEXT,
     actor_user_id     TEXT,
     actor_auth_type   TEXT,
     actor_key_id      TEXT,
+    actor_ref         TEXT,
     service           TEXT        NOT NULL,
     method            TEXT,
     route             TEXT,
@@ -30,11 +35,23 @@ CREATE TABLE audit_events (
     named_member_id   TEXT,
     finalized_seq     BIGINT,
     PRIMARY KEY (id, occurred_at),
-    -- The partition key must be in a unique constraint. A retried intent sends
-    -- the same body, so this is the request_id dedupe; the insert also checks
-    -- request_id within a ±1 day occurred_at window to prune monthly partitions.
-    UNIQUE (request_id, occurred_at)
+    CHECK (
+        (source = 'gateway' AND request_id IS NOT NULL)
+        OR (source = 'service' AND idempotency_key IS NOT NULL)
+    )
 ) PARTITION BY RANGE (occurred_at);
+
+-- Partition key must be in a unique index. Gateway intents dedupe on request_id
+-- within a ±1 day occurred_at window; service outbox events dedupe on
+-- idempotency_key within a ±1 day occurred_at window without colliding with a
+-- gateway event that shares the same request_id.
+CREATE UNIQUE INDEX audit_events_gateway_request_id
+    ON audit_events (request_id, occurred_at)
+    WHERE source = 'gateway';
+
+CREATE UNIQUE INDEX audit_events_service_idempotency_key
+    ON audit_events (idempotency_key, occurred_at)
+    WHERE source = 'service';
 
 CREATE INDEX audit_events_params ON audit_events USING GIN (params jsonb_path_ops);
 
@@ -54,8 +71,9 @@ CREATE TABLE audit_log_keys (
 
 -- Append-only, except one pending -> final transition that sets outcome,
 -- status, details, created_id, named nodes/member, and finalized_seq. Nothing
--- else ever changes. Dropping a partition (retention) is not a row delete and
--- does not fire this.
+-- else ever changes. Service events arrive final ('recorded') and can never be
+-- updated. Dropping a partition (retention) is not a row delete and does not
+-- fire this.
 CREATE FUNCTION audit_events_guard() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -63,19 +81,21 @@ BEGIN
         RAISE EXCEPTION 'audit events are not deleted';
     END IF;
     IF OLD.outcome <> 'pending' THEN
-        RAISE EXCEPTION 'audit event % already has an outcome', OLD.request_id;
+        RAISE EXCEPTION 'audit event % already has an outcome', COALESCE(OLD.request_id, OLD.id);
     END IF;
     IF NEW.outcome = 'pending'
         OR NEW.finalized_seq IS NULL
-        OR (NEW.id, NEW.occurred_at, NEW.request_id, NEW.root_id, NEW.nodes,
-            NEW.actor_member_id, NEW.actor_user_id, NEW.actor_auth_type, NEW.actor_key_id,
+        OR (NEW.id, NEW.occurred_at, NEW.source, NEW.request_id, NEW.idempotency_key, NEW.action,
+            NEW.root_id, NEW.nodes, NEW.actor_type, NEW.actor_member_id, NEW.actor_user_id,
+            NEW.actor_auth_type, NEW.actor_key_id, NEW.actor_ref,
             NEW.service, NEW.method, NEW.route, NEW.params, NEW.ip, NEW.user_agent)
            IS DISTINCT FROM
-           (OLD.id, OLD.occurred_at, OLD.request_id, OLD.root_id, OLD.nodes,
-            OLD.actor_member_id, OLD.actor_user_id, OLD.actor_auth_type, OLD.actor_key_id,
+           (OLD.id, OLD.occurred_at, OLD.source, OLD.request_id, OLD.idempotency_key, OLD.action,
+            OLD.root_id, OLD.nodes, OLD.actor_type, OLD.actor_member_id, OLD.actor_user_id,
+            OLD.actor_auth_type, OLD.actor_key_id, OLD.actor_ref,
             OLD.service, OLD.method, OLD.route, OLD.params, OLD.ip, OLD.user_agent)
     THEN
-        RAISE EXCEPTION 'audit event % may only gain an outcome', OLD.request_id;
+        RAISE EXCEPTION 'audit event % may only gain an outcome', COALESCE(OLD.request_id, OLD.id);
     END IF;
     RETURN NEW;
 END;
@@ -85,8 +105,8 @@ CREATE TRIGGER audit_events_guard
     BEFORE UPDATE OR DELETE ON audit_events
     FOR EACH ROW EXECUTE FUNCTION audit_events_guard();
 
--- Keys are only added: by the intent, and by the outcome for the nodes it
--- names.
+-- Keys are only added: by the intent/service write, and by the outcome for the
+-- nodes it names.
 CREATE FUNCTION audit_log_keys_guard() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN

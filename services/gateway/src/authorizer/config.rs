@@ -14,6 +14,8 @@ pub struct AuthorizerDoc {
     pub mode: String,
     #[serde(default)]
     pub roles_property: Option<String>,
+    #[serde(default)]
+    pub require_roles: bool,
 }
 
 /// Compiled deployment-wide authorizer (from process environment, activated
@@ -29,6 +31,9 @@ pub struct AuthorizerSpec {
     /// Dotted `subject.properties` path for Plat5-resolved roles when
     /// `authorizer` is combined with `roles`. `None` when `roles` is omitted.
     pub roles_property: Option<String>,
+    /// When true (opt-in adapter flag, e.g. Cerbos `minItems: 1`), short-circuit
+    /// empty `roles` to deny locally without calling the PDP. Default `false`.
+    pub require_roles: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -59,6 +64,9 @@ pub fn resolve_authorizer(
             doc.mode
         ));
     }
+    if doc.require_roles && doc.roles_property.is_none() {
+        return Err("authorizer.require_roles requires roles to be configured".to_string());
+    }
     if let Some(prop) = doc.roles_property.as_deref() {
         let mut parts = prop.split('.');
         let first = parts.next().unwrap_or("");
@@ -81,6 +89,7 @@ pub fn resolve_authorizer(
     };
     let mut resolved = spec.clone();
     resolved.roles_property = doc.roles_property.clone();
+    resolved.require_roles = doc.require_roles;
     Ok(Some(resolved))
 }
 
@@ -96,6 +105,7 @@ mod tests {
             negative_cache_ttl: Duration::from_secs(5),
             token: Some("secret-123".into()),
             roles_property: None,
+            require_roles: false,
         }
     }
 
@@ -104,6 +114,7 @@ mod tests {
         let doc = AuthorizerDoc {
             mode: "authzen".into(),
             roles_property: None,
+            require_roles: false,
         };
         let env = sample_spec();
         assert_eq!(
@@ -116,15 +127,26 @@ mod tests {
         let with_roles = AuthorizerDoc {
             mode: "authzen".into(),
             roles_property: Some("cerbos.roles".into()),
+            require_roles: true,
         };
         let resolved = resolve_authorizer(Some(&with_roles), Some(&env))
             .unwrap()
             .unwrap();
         assert_eq!(resolved.roles_property.as_deref(), Some("cerbos.roles"));
+        assert!(resolved.require_roles);
+
+        // require_roles without roles_property must fail.
+        let bad_req = AuthorizerDoc {
+            mode: "authzen".into(),
+            roles_property: None,
+            require_roles: true,
+        };
+        assert!(resolve_authorizer(Some(&bad_req), Some(&env)).is_err());
 
         let reserved = AuthorizerDoc {
             mode: "authzen".into(),
             roles_property: Some("root_id".into()),
+            require_roles: false,
         };
         assert!(resolve_authorizer(Some(&reserved), Some(&env)).is_err());
 
@@ -134,6 +156,7 @@ mod tests {
         let bad = AuthorizerDoc {
             mode: "unknown".into(),
             roles_property: None,
+            require_roles: false,
         };
         assert!(resolve_authorizer(Some(&bad), Some(&env)).is_err());
     }

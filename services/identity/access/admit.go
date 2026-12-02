@@ -28,13 +28,15 @@ type AdmitInput struct {
 }
 
 // IdPClaims is what the gateway read from a verified JWT. Name is the first
-// non-empty claim of AUTH_NAME_CLAIMS. When HasScopes is true, effective
-// permissions on kind routes are intersected with Scopes. PolicyClaims carries
-// the claims configured via control-plane `policy_claims` for per-root policy
-// enforcement.
+// non-empty claim of name_claims. Email is a verified email address (only sent
+// when verified by the IdP or explicitly trusted). When HasScopes is true,
+// effective permissions on kind routes are intersected with Scopes.
+// PolicyClaims carries the claims configured via control-plane `policy_claims`
+// for per-root policy enforcement.
 type IdPClaims struct {
 	Issuer, Subject string
 	Name            *string
+	Email           *string
 	HasScopes       bool
 	Scopes          []string
 	PolicyClaims    map[string][]string
@@ -52,36 +54,38 @@ type ChainNode struct {
 }
 
 const (
-	KeyTypeUser   = "user_key"
-	KeyTypeMember = "member_key"
+	KeyTypeUser           = "user_key"
+	KeyTypeMember         = "member_key"
+	KeyTypeServiceAccount = "service_account_key"
 )
 
 // Admitted is admit's answer. Empty strings are nulls on the wire.
 type Admitted struct {
-	Valid            bool
-	KeyID            string
-	KeyType          string
-	UserCredential   bool
-	AllowedCIDRs     []string
-	RootAllowedCIDRs []string
-	Nodes            []ChainNode
-	MemberID         string
-	MemberType       string
-	UserID           string
-	Permissions      []string
-	Roles            []string
-	CredentialScopes *[]string
-	RateLimitTier    *string
-	ExpiresAt        *time.Time
-	InvalidationSeq  int64
-	ConfigRevision   int64
+	Valid                 bool
+	KeyID                 string
+	KeyType               string
+	JWTAuthenticated      bool
+	AllowedCIDRs          []string
+	RootAllowedCIDRs      []string
+	Nodes                 []ChainNode
+	MemberID              string
+	MemberType            string
+	UserID                string
+	Permissions           []string
+	Roles                 []string
+	CredentialPermissions *[]string
+	RateLimitTier         *string
+	ExpiresAt             *time.Time
+	InvalidationSeq       int64
+	ConfigRevision        int64
 }
 
 type rootSecurityPolicy struct {
-	allowPersonalKeys bool
-	allowMemberKeys   bool
-	allowedCIDRs      []string
-	requiredIdPClaims map[string][]string
+	allowPersonalKeys       bool
+	allowMemberKeys         bool
+	allowServiceAccountKeys bool
+	allowedCIDRs            []string
+	requiredIdPClaims       map[string][]string
 }
 
 func matchesRequiredClaims(have, required map[string][]string) bool {
@@ -108,16 +112,16 @@ func matchesRequiredClaims(have, required map[string][]string) bool {
 type admitPrincipal struct {
 	id, kind, userID, keyID, keyType, memberID string
 	allowedCIDRs                               []string
-	scopes                                     []string
+	allowedPermissions                         []string
 	allowedRoots                               []string
 	expiresAt                                  *time.Time
 	invalidationSeq                            int64
 }
 
-func isUserCredential(p *admitPrincipal, idp *IdPClaims) bool {
+func isUnnarrowedUserCredential(p *admitPrincipal, idp *IdPClaims) bool {
 	return p.kind == principalUser &&
 		p.memberID == "" &&
-		len(p.scopes) == 0 &&
+		len(p.allowedPermissions) == 0 &&
 		len(p.allowedRoots) == 0 &&
 		(idp == nil || !idp.HasScopes)
 }
@@ -162,22 +166,34 @@ func (s *Store) Admit(ctx context.Context, snap *feed.Snapshot, in AdmitInput) (
 		op.OK("invalid")
 		return &Admitted{InvalidationSeq: seq, ConfigRevision: configRev}, nil
 	}
-	userCred := isUserCredential(p, in.IdP)
+	var credPerms *[]string
+	if len(p.allowedPermissions) > 0 {
+		cp := append([]string(nil), p.allowedPermissions...)
+		credPerms = &cp
+	} else if in.IdP != nil && in.IdP.HasScopes {
+		cp := append([]string(nil), in.IdP.Scopes...)
+		if cp == nil {
+			cp = []string{}
+		}
+		credPerms = &cp
+	}
+
 	out := &Admitted{
-		Valid:           true,
-		KeyID:           p.keyID,
-		KeyType:         p.keyType,
-		UserCredential:  userCred,
-		AllowedCIDRs:    p.allowedCIDRs,
-		ExpiresAt:       p.expiresAt,
-		InvalidationSeq: p.invalidationSeq,
-		ConfigRevision:  configRev,
+		Valid:                 true,
+		KeyID:                 p.keyID,
+		KeyType:               p.keyType,
+		JWTAuthenticated:      in.IdP != nil,
+		AllowedCIDRs:          p.allowedCIDRs,
+		CredentialPermissions: credPerms,
+		ExpiresAt:             p.expiresAt,
+		InvalidationSeq:       p.invalidationSeq,
+		ConfigRevision:        configRev,
 	}
 	if userRoute {
 		// A user's user id. A service account, member key, a personal key narrowed
-		// by scopes or allowed_roots, or a JWT narrowed by the scope claim gets no
-		// user_id and is refused with 403.
-		if userCred {
+		// by allowed_permissions or allowed_roots, or a JWT narrowed by the scope
+		// claim gets no user_id and is refused with 403.
+		if isUnnarrowedUserCredential(p, in.IdP) {
 			out.UserID = p.userID
 		}
 		op.OK("admitted")
@@ -213,8 +229,12 @@ func (s *Store) Admit(ctx context.Context, snap *feed.Snapshot, in AdmitInput) (
 		op.OK("personal keys disallowed")
 		return out, nil
 	}
-	if p.keyType == KeyTypeMember && p.kind == principalUser && !policy.allowMemberKeys {
+	if p.keyType == KeyTypeMember && !policy.allowMemberKeys {
 		op.OK("member keys disallowed")
+		return out, nil
+	}
+	if p.keyType == KeyTypeServiceAccount && !policy.allowServiceAccountKeys {
+		op.OK("service account keys disallowed")
 		return out, nil
 	}
 	if in.IdP != nil && len(policy.requiredIdPClaims) > 0 && !matchesRequiredClaims(in.IdP.PolicyClaims, policy.requiredIdPClaims) {
@@ -224,17 +244,6 @@ func (s *Store) Admit(ctx context.Context, snap *feed.Snapshot, in AdmitInput) (
 	if memberID == "" {
 		op.OK("no member")
 		return out, nil
-	}
-
-	if len(p.scopes) > 0 {
-		sc := append([]string(nil), p.scopes...)
-		out.CredentialScopes = &sc
-	} else if in.IdP != nil && in.IdP.HasScopes {
-		sc := append([]string(nil), in.IdP.Scopes...)
-		if sc == nil {
-			sc = []string{}
-		}
-		out.CredentialScopes = &sc
 	}
 
 	var perms []string
@@ -283,7 +292,9 @@ func (s *Store) keyPrincipalFor(ctx context.Context, key string) (*admitPrincipa
 	case secret.Parse(secret.UserKeyPrefix(s.brand), key):
 		return s.userKeyPrincipalFor(ctx, key)
 	case secret.Parse(secret.MemberKeyPrefix(s.brand), key):
-		return s.memberKeyPrincipalFor(ctx, key)
+		return s.scopedKeyPrincipalFor(ctx, key, "member_api_keys", KeyTypeMember, "user")
+	case secret.Parse(secret.ServiceAccountKeyPrefix(s.brand), key):
+		return s.scopedKeyPrincipalFor(ctx, key, "service_account_api_keys", KeyTypeServiceAccount, "service_account")
 	default:
 		return nil, 0, nil
 	}
@@ -294,14 +305,14 @@ func (s *Store) userKeyPrincipalFor(ctx context.Context, key string) (*admitPrin
 	var status string
 	var revoked bool
 	err := s.pool.QueryRow(ctx, `
-		SELECT p.id, p.kind, p.user_id, k.id, k.allowed_cidrs, k.scopes, k.allowed_roots, k.expires_at,
+		SELECT p.id, p.kind, p.user_id, k.id, k.allowed_cidrs, k.allowed_permissions, k.allowed_roots, k.expires_at,
 		       p.status, k.revoked_at IS NOT NULL,
 		       `+lifecycle.InvalidationHeadSQL+`
 		FROM user_api_keys k
 		JOIN principals p ON p.user_id = k.user_id
 		WHERE k.key_hash = $1
 	`, secret.Hash(key)).Scan(
-		&p.id, &p.kind, &p.userID, &p.keyID, &p.allowedCIDRs, &p.scopes, &p.allowedRoots, &p.expiresAt,
+		&p.id, &p.kind, &p.userID, &p.keyID, &p.allowedCIDRs, &p.allowedPermissions, &p.allowedRoots, &p.expiresAt,
 		&status, &revoked, &p.invalidationSeq,
 	)
 	if dbx.IsNoRows(err) {
@@ -317,22 +328,22 @@ func (s *Store) userKeyPrincipalFor(ctx context.Context, key string) (*admitPrin
 	return &p, p.invalidationSeq, nil
 }
 
-func (s *Store) memberKeyPrincipalFor(ctx context.Context, key string) (*admitPrincipal, int64, error) {
+func (s *Store) scopedKeyPrincipalFor(ctx context.Context, key, table, keyType, expectedMemberType string) (*admitPrincipal, int64, error) {
 	var p admitPrincipal
-	var status string
+	var status, memberType string
 	var revoked, removed bool
 	var nodeStatus *string
 	err := s.pool.QueryRow(ctx, `
-		SELECT p.id, p.kind, m.id, k.id, k.allowed_cidrs, k.scopes, k.expires_at,
+		SELECT p.id, p.kind, m.id, m.member_type, k.id, k.allowed_cidrs, k.allowed_permissions, k.expires_at,
 		       p.status, k.revoked_at IS NOT NULL, m.removed_at IS NOT NULL, bn.status,
 		       `+lifecycle.InvalidationHeadSQL+`
-		FROM member_api_keys k
+		FROM `+table+` k
 		JOIN members m ON m.id = k.member_id
 		JOIN principals p ON p.id = m.principal_id
 		LEFT JOIN nodes bn ON bn.id = p.node_id
 		WHERE k.key_hash = $1
 	`, secret.Hash(key)).Scan(
-		&p.id, &p.kind, &p.memberID, &p.keyID, &p.allowedCIDRs, &p.scopes, &p.expiresAt,
+		&p.id, &p.kind, &p.memberID, &memberType, &p.keyID, &p.allowedCIDRs, &p.allowedPermissions, &p.expiresAt,
 		&status, &revoked, &removed, &nodeStatus, &p.invalidationSeq,
 	)
 	if dbx.IsNoRows(err) {
@@ -341,10 +352,10 @@ func (s *Store) memberKeyPrincipalFor(ctx context.Context, key string) (*admitPr
 	if err != nil {
 		return nil, 0, err
 	}
-	if revoked || removed || (p.expiresAt != nil && !p.expiresAt.After(s.now().UTC())) || !admissible(status, nodeStatus) {
+	if revoked || removed || memberType != expectedMemberType || (p.expiresAt != nil && !p.expiresAt.After(s.now().UTC())) || !admissible(status, nodeStatus) {
 		return nil, p.invalidationSeq, nil
 	}
-	p.keyType = KeyTypeMember
+	p.keyType = keyType
 	return &p, p.invalidationSeq, nil
 }
 
@@ -354,21 +365,25 @@ func (s *Store) idpPrincipal(ctx context.Context, c IdPClaims) (*admitPrincipal,
 	if c.Name != nil {
 		name = claimName(*c.Name)
 	}
+	var email string
+	if c.Email != nil {
+		email = claimEmail(*c.Email)
+	}
 	var principalID, userID, status string
-	var current *string
+	var currentName, currentEmail *string
 	var seq int64
 	err := s.pool.QueryRow(ctx, `
-		SELECT p.id, p.user_id, p.status, p.name,
+		SELECT p.id, p.user_id, p.status, p.name, p.email,
 		       `+lifecycle.InvalidationHeadSQL+`
 		FROM idp_links l JOIN principals p ON p.id = l.principal_id
 		WHERE l.issuer = $1 AND l.subject = $2
-	`, issuer, subject).Scan(&principalID, &userID, &status, &current, &seq)
+	`, issuer, subject).Scan(&principalID, &userID, &status, &currentName, &currentEmail, &seq)
 	switch {
 	case dbx.IsNoRows(err):
 		if s.registrar == nil {
 			return nil, 0, errNoRegistrar
 		}
-		if principalID, userID, status, err = s.registrar.FirstSignIn(ctx, issuer, subject, name); err != nil {
+		if principalID, userID, status, err = s.registrar.FirstSignIn(ctx, issuer, subject, name, email); err != nil {
 			return nil, 0, err
 		}
 		if err := s.pool.QueryRow(ctx, `SELECT `+lifecycle.InvalidationHeadSQL).Scan(&seq); err != nil {
@@ -376,19 +391,36 @@ func (s *Store) idpPrincipal(ctx context.Context, c IdPClaims) (*admitPrincipal,
 		}
 	case err != nil:
 		return nil, 0, err
-	case name != "" && current == nil:
-		// Seed the person's name if it is still empty; preserve any concurrent edit.
-		if _, err := s.pool.Exec(ctx, `
-			UPDATE principals SET name = $2, updated_at = $3
-			WHERE id = $1 AND name IS NULL
-		`, principalID, name, s.now().UTC()); err != nil {
-			return nil, 0, err
+	default:
+		needName := name != "" && currentName == nil
+		needEmail := email != "" && (currentEmail == nil || *currentEmail != email)
+		if needName || needEmail {
+			// Seed name only when empty (preserving user edits); always sync
+			// verified IdP email when it changed.
+			if _, err := s.pool.Exec(ctx, `
+				UPDATE principals
+				SET name = CASE WHEN $2 = '' THEN name ELSE COALESCE(name, $2) END,
+				    email = CASE WHEN $3 = '' THEN email ELSE $3 END,
+				    updated_at = $4
+				WHERE id = $1
+			`, principalID, name, email, s.now().UTC()); err != nil {
+				return nil, 0, err
+			}
 		}
 	}
 	if !admissible(status, nil) {
 		return nil, seq, nil
 	}
 	return &admitPrincipal{id: principalID, kind: principalUser, userID: userID, invalidationSeq: seq}, seq, nil
+}
+
+// claimEmail normalizes a verified email claim from an IdP JWT.
+func claimEmail(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" || len(s) > 254 {
+		return ""
+	}
+	return s
 }
 
 // claimName is a name claim as a person's name: trimmed, and cut to the
@@ -420,7 +452,7 @@ func (s *Store) resolveAdmitChain(
 	refs []ChainRef,
 	allowDeleted bool,
 ) ([]ChainNode, string, []string, []string, *string, *time.Time, rootSecurityPolicy, int64, bool, error) {
-	defaultPolicy := rootSecurityPolicy{allowPersonalKeys: true, allowMemberKeys: true}
+	defaultPolicy := rootSecurityPolicy{allowPersonalKeys: true, allowMemberKeys: true, allowServiceAccountKeys: true}
 	n := len(refs)
 	pos := make([]int32, n)
 	kinds := make([]string, n)
@@ -449,6 +481,7 @@ func (s *Store) resolveAdmitChain(
 	var minExpiresAt *time.Time
 	var allowPersonalKeys *bool
 	var allowMemberKeys *bool
+	var allowServiceAccountKeys *bool
 	var rootAllowedCIDRs []string
 	var requiredClaimsRaw []byte
 	var invSeq int64
@@ -517,7 +550,7 @@ func (s *Store) resolveAdmitChain(
 				  AND m.suspended_at IS NULL
 			),
 			policy AS (
-				SELECT rsp.allow_personal_keys, rsp.allow_member_keys, rsp.allowed_cidrs, rsp.required_idp_claims
+				SELECT rsp.allow_personal_keys, rsp.allow_member_keys, rsp.allow_service_account_keys, rsp.allowed_cidrs, rsp.required_idp_claims
 				FROM resolved r
 				JOIN root_security_policies rsp ON rsp.root_id = r.id
 				WHERE r.pos = 1
@@ -548,12 +581,13 @@ func (s *Store) resolveAdmitChain(
 			(SELECT MIN(expires_at) FROM roles WHERE expires_at IS NOT NULL),
 			(SELECT allow_personal_keys FROM policy),
 			(SELECT allow_member_keys FROM policy),
+			(SELECT allow_service_account_keys FROM policy),
 			(SELECT allowed_cidrs FROM policy),
 			(SELECT required_idp_claims FROM policy),
 			`+lifecycle.InvalidationHeadSQL+`
 	`, pos, kinds, refVals, isIDs, n, allowDeleted, principalID, bindKinds, bindRoles, now, customRolesOn, skipRoles, boundMemberID).Scan(
 		&nodeIDs, &memberID, &roles, &customPerms, &rootTier, &minExpiresAt,
-		&allowPersonalKeys, &allowMemberKeys, &rootAllowedCIDRs, &requiredClaimsRaw, &invSeq,
+		&allowPersonalKeys, &allowMemberKeys, &allowServiceAccountKeys, &rootAllowedCIDRs, &requiredClaimsRaw, &invSeq,
 	)
 	if err != nil {
 		return nil, "", nil, nil, nil, nil, defaultPolicy, 0, false, err
@@ -571,6 +605,9 @@ func (s *Store) resolveAdmitChain(
 	}
 	if allowMemberKeys != nil {
 		policy.allowMemberKeys = *allowMemberKeys
+	}
+	if allowServiceAccountKeys != nil {
+		policy.allowServiceAccountKeys = *allowServiceAccountKeys
 	}
 	if len(rootAllowedCIDRs) > 0 {
 		policy.allowedCIDRs = rootAllowedCIDRs

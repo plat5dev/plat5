@@ -82,8 +82,12 @@ func TestCreateInvite(t *testing.T) {
 	e.expect(e.call("POST", "/nodes/"+p.ID+"/invites", "", `{"role": "viewer"}`), 404, "invite below root")
 	e.expect(e.call("GET", "/nodes/"+p.ID+"/invites", "", ""), 404, "list invites below root")
 
+	// Layer A: role-less invite without grants succeeds.
+	roleless := e.call("POST", "/nodes/"+org.ID+"/invites", "", `{}`)
+	e.expect(roleless, 201, "role-less invite")
+
 	for _, c := range []struct{ node, body, msg string }{
-		{org.ID, `{}`, "Choose a role or at least one grant."},
+		{org.ID, `{"email": "not-an-email"}`, "Must be a valid email address."},
 		{org.ID, `{"role": "member", "expires_in": "59s"}`, "Expiry must be between 60 seconds and 30 days."},
 		{org.ID, `{"role": "member", "expires_in": "31d"}`, "Expiry must be between 60 seconds and 30 days."},
 		{org.ID, `{"role": "member", "expires_in": "soon"}`, "Expiry must be between 60 seconds and 30 days."},

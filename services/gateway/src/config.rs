@@ -1,8 +1,11 @@
+use std::collections::{BTreeMap, HashSet};
 use std::env;
+use std::fs;
 use std::time::Duration;
 
-use crate::auth::jwt::Audiences;
-use crate::auth::{parse_claim_path, parse_subject_claim, NameClaims};
+use serde::Deserialize;
+
+use crate::auth::{is_valid_claim_key, IssuerConfig};
 use crate::authorizer::AuthorizerSpec;
 use crate::client_ip::TrustedProxies;
 use crate::duration::parse_duration;
@@ -13,12 +16,26 @@ const DEFAULT_PORT: &str = "5001";
 const DEFAULT_INTERNAL_PORT: &str = "8000";
 const DEFAULT_SUBJECT_CLAIM: &str = "sub";
 const DEFAULT_NAME_CLAIMS: &str = "name,preferred_username";
+const DEFAULT_EMAIL_CLAIM: &str = "email";
+const DEFAULT_EMAIL_VERIFIED_CLAIM: &str = "email_verified";
 const DEFAULT_ADMIT_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_ADMIT_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(10);
 const DEFAULT_AUTHORIZER_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_AUTHORIZER_CACHE_TTL: Duration = Duration::ZERO;
 const DEFAULT_RATE_LIMIT_AUTH_FAILURE_REQUESTS: u64 = 60;
 const DEFAULT_RATE_LIMIT_AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+
+const SINGLE_ISSUER_ENV_VARS: &[&str] = &[
+    "AUTH_ISSUER",
+    "AUTH_JWKS_URI",
+    "AUTH_ALLOWED_AUDIENCES",
+    "AUTH_SUBJECT_CLAIM",
+    "AUTH_NAME_CLAIMS",
+    "AUTH_EMAIL_CLAIM",
+    "AUTH_EMAIL_VERIFIED_CLAIM",
+    "AUTH_TRUST_EMAIL_CLAIM",
+    "AUTH_SCOPE_CLAIM",
+];
 
 /// Process configuration loaded from environment (docs/reference/env.md#gateway).
 #[derive(Clone, Debug)]
@@ -33,15 +50,8 @@ pub struct GatewayConfig {
     /// Key prefix for Valkey rate-limit counters (`VALKEY_KEY_PREFIX`).
     pub valkey_key_prefix: String,
 
-    pub auth_issuer: String,
-    pub auth_jwks_uri: Option<String>,
-    pub auth_allowed_audiences: Audiences,
-    /// Dotted claim path segments for the person's IdP subject (`AUTH_SUBJECT_CLAIM`).
-    pub auth_subject_claim: Vec<String>,
-    /// Dotted claim paths checked in order to seed a person's name on first sign-in (`AUTH_NAME_CLAIMS`).
-    pub auth_name_claims: NameClaims,
-    /// Optional dotted claim path for JWT OAuth scopes (`AUTH_SCOPE_CLAIM`).
-    pub auth_scope_claim: Option<Vec<String>>,
+    /// Trusted OIDC/JWT issuers (from `IDP_CONFIG_FILE` or single-issuer `AUTH_*` shorthand).
+    pub issuers: Vec<IssuerConfig>,
 
     /// Identity's internal base URL (`IDENTITY_INTERNAL_URL`); admit is at `/internal/admit`.
     pub identity_internal_url: String,
@@ -95,20 +105,7 @@ impl std::error::Error for GatewayConfigError {}
 
 impl GatewayConfig {
     pub fn from_env() -> Result<Self, GatewayConfigError> {
-        let auth_issuer = require_env("AUTH_ISSUER")?;
-        let auth_jwks_uri = env::var("AUTH_JWKS_URI")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
-        let auth_allowed_audiences = parse_audiences(&require_env("AUTH_ALLOWED_AUDIENCES")?)
-            .ok_or(GatewayConfigError::Invalid {
-                key: "AUTH_ALLOWED_AUDIENCES",
-                message: "list at least one audience, or *".to_string(),
-            })?;
-        let auth_name_claims = parse_name_claims(
-            &env::var("AUTH_NAME_CLAIMS").unwrap_or_else(|_| DEFAULT_NAME_CLAIMS.to_string()),
-        );
-        let auth_scope_claim = parse_scope_claim(env::var("AUTH_SCOPE_CLAIM").ok().as_deref());
+        let issuers = load_issuers_from_env()?;
         let identity_internal_url = base_url(require_env("IDENTITY_INTERNAL_URL")?);
         let control_plane_url = base_url(require_env("CONTROL_PLANE_URL")?);
         let valkey_url = optional_module_url(
@@ -163,15 +160,7 @@ impl GatewayConfig {
             valkey_url,
             valkey_key_prefix,
 
-            auth_issuer,
-            auth_jwks_uri,
-            auth_allowed_audiences,
-            auth_subject_claim: parse_subject_claim(
-                &env::var("AUTH_SUBJECT_CLAIM")
-                    .unwrap_or_else(|_| DEFAULT_SUBJECT_CLAIM.to_string()),
-            ),
-            auth_name_claims,
-            auth_scope_claim,
+            issuers,
 
             identity_internal_url,
 
@@ -195,31 +184,413 @@ impl GatewayConfig {
     }
 }
 
-/// `*` accepts any audience; otherwise a comma-separated list. None when empty.
-fn parse_audiences(raw: &str) -> Option<Audiences> {
-    if raw.trim() == "*" {
-        return Some(Audiences::Any);
+fn load_issuers_from_env() -> Result<Vec<IssuerConfig>, GatewayConfigError> {
+    let idp_file = env::var("IDP_CONFIG_FILE")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    if let Some(path) = idp_file {
+        for var in SINGLE_ISSUER_ENV_VARS {
+            if let Ok(val) = env::var(var) {
+                if !val.trim().is_empty() {
+                    return Err(GatewayConfigError::Invalid {
+                        key: "IDP_CONFIG_FILE",
+                        message: format!(
+                            "cannot be combined with {var}; configure all issuers inside IDP_CONFIG_FILE"
+                        ),
+                    });
+                }
+            }
+        }
+        let raw = fs::read_to_string(&path).map_err(|e| GatewayConfigError::Invalid {
+            key: "IDP_CONFIG_FILE",
+            message: format!("read {path:?}: {e}"),
+        })?;
+        return parse_idp_config(&raw);
     }
-    let list: Vec<String> = raw
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    (!list.is_empty()).then_some(Audiences::OneOf(list))
-}
 
-fn parse_name_claims(raw: &str) -> NameClaims {
-    raw.split(',')
+    let issuer = require_env("AUTH_ISSUER")?;
+    if !is_http_url(&issuer) {
+        return Err(GatewayConfigError::Invalid {
+            key: "AUTH_ISSUER",
+            message: "must be an http:// or https:// URL without whitespace".to_string(),
+        });
+    }
+    let jwks_uri = env::var("AUTH_JWKS_URI")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    if let Some(ref uri) = jwks_uri {
+        if !is_http_url(uri) {
+            return Err(GatewayConfigError::Invalid {
+                key: "AUTH_JWKS_URI",
+                message: "must be an http:// or https:// URL without whitespace".to_string(),
+            });
+        }
+    }
+    let audiences = parse_audiences(&require_env("AUTH_ALLOWED_AUDIENCES")?)?;
+    let subject_claim = match env::var("AUTH_SUBJECT_CLAIM") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim().to_string();
+            if !is_valid_claim_key(&trimmed) {
+                return Err(GatewayConfigError::Invalid {
+                    key: "AUTH_SUBJECT_CLAIM",
+                    message: "must be 1..256 visible ASCII bytes".to_string(),
+                });
+            }
+            trimmed
+        }
+        _ => DEFAULT_SUBJECT_CLAIM.to_string(),
+    };
+    let name_claims = match env::var("AUTH_NAME_CLAIMS") {
+        Ok(raw) if raw.trim().eq_ignore_ascii_case("none") => Vec::new(),
+        Ok(raw) if !raw.trim().is_empty() => parse_name_claims(&raw)?,
+        _ => parse_name_claims(DEFAULT_NAME_CLAIMS)?,
+    };
+    // Unset or empty -> default "email" (safe under Compose `${AUTH_EMAIL_CLAIM:-}`);
+    // "off" / "false" / "none" disables email syncing.
+    let email_claim = match env::var("AUTH_EMAIL_CLAIM") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(DEFAULT_EMAIL_CLAIM.to_string())
+            } else if matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "off" | "false" | "none"
+            ) {
+                None
+            } else if !is_valid_claim_key(trimmed) {
+                return Err(GatewayConfigError::Invalid {
+                    key: "AUTH_EMAIL_CLAIM",
+                    message: "must be off, empty, or 1..256 visible ASCII bytes".to_string(),
+                });
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Err(_) => Some(DEFAULT_EMAIL_CLAIM.to_string()),
+    };
+    let email_verified_claim = match env::var("AUTH_EMAIL_VERIFIED_CLAIM") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim().to_string();
+            if !is_valid_claim_key(&trimmed) {
+                return Err(GatewayConfigError::Invalid {
+                    key: "AUTH_EMAIL_VERIFIED_CLAIM",
+                    message: "must be 1..256 visible ASCII bytes".to_string(),
+                });
+            }
+            trimmed
+        }
+        _ => DEFAULT_EMAIL_VERIFIED_CLAIM.to_string(),
+    };
+    let trust_email_claim = match env::var("AUTH_TRUST_EMAIL_CLAIM")
+        .ok()
+        .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(parse_claim_path)
-        .filter(|p| !p.is_empty())
-        .collect()
+    {
+        None | Some("") | Some("false") => false,
+        Some("true") => true,
+        Some(other) => {
+            return Err(GatewayConfigError::Invalid {
+                key: "AUTH_TRUST_EMAIL_CLAIM",
+                message: format!("must be true or false, got {other:?}"),
+            })
+        }
+    };
+    let scope_claim = parse_scope_claim(env::var("AUTH_SCOPE_CLAIM").ok().as_deref())?;
+
+    Ok(vec![IssuerConfig {
+        name: "default".to_string(),
+        issuer,
+        jwks_uri,
+        audiences,
+        subject_claim,
+        name_claims,
+        email_claim,
+        email_verified_claim,
+        trust_email_claim,
+        scope_claim,
+        policy_claims: BTreeMap::new(),
+    }])
 }
 
-fn parse_scope_claim(raw: Option<&str>) -> Option<Vec<String>> {
-    let parts = parse_claim_path(raw?);
-    (!parts.is_empty()).then_some(parts)
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdpConfigDoc {
+    issuers: Vec<IssuerDoc>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssuerDoc {
+    name: String,
+    issuer: String,
+    #[serde(default)]
+    jwks_uri: Option<String>,
+    audiences: Vec<String>,
+    #[serde(default)]
+    subject_claim: Option<String>,
+    #[serde(default)]
+    name_claims: Option<Vec<String>>,
+    #[serde(default)]
+    email_claim: Option<String>,
+    #[serde(default)]
+    email_verified_claim: Option<String>,
+    #[serde(default)]
+    trust_email_claim: bool,
+    #[serde(default)]
+    scope_claim: Option<String>,
+    #[serde(default)]
+    policy_claims: BTreeMap<String, String>,
+}
+
+/// Parses and validates an `IDP_CONFIG_FILE` (YAML or JSON) matching `schema/idp_auth.json`.
+pub fn parse_idp_config(raw: &str) -> Result<Vec<IssuerConfig>, GatewayConfigError> {
+    let err = |msg: String| GatewayConfigError::Invalid {
+        key: "IDP_CONFIG_FILE",
+        message: msg,
+    };
+    let doc: IdpConfigDoc = serde_yaml::from_str(raw).map_err(|e| err(e.to_string()))?;
+    if doc.issuers.is_empty() || doc.issuers.len() > 32 {
+        return Err(err("issuers must contain between 1 and 32 entries".into()));
+    }
+    let mut seen_names = HashSet::with_capacity(doc.issuers.len());
+    let mut seen_issuers = HashSet::with_capacity(doc.issuers.len());
+    let mut out = Vec::with_capacity(doc.issuers.len());
+
+    for (idx, item) in doc.issuers.into_iter().enumerate() {
+        let prefix = format!("issuers[{idx}]");
+        if !is_valid_issuer_name(&item.name) {
+            return Err(err(format!(
+                "{prefix}.name {:?} must match ^[a-z][a-z0-9_-]{{0,63}}$",
+                item.name
+            )));
+        }
+        if !seen_names.insert(item.name.clone()) {
+            return Err(err(format!("{prefix}.name {:?} is duplicated", item.name)));
+        }
+        if !is_http_url(&item.issuer) {
+            return Err(err(format!(
+                "{prefix}.issuer {:?} must be an http:// or https:// URL without whitespace",
+                item.issuer
+            )));
+        }
+        if !seen_issuers.insert(item.issuer.clone()) {
+            return Err(err(format!(
+                "{prefix}.issuer {:?} is duplicated",
+                item.issuer
+            )));
+        }
+        if let Some(ref uri) = item.jwks_uri {
+            if !is_http_url(uri) {
+                return Err(err(format!(
+                    "{prefix}.jwks_uri {uri:?} must be an http:// or https:// URL without whitespace"
+                )));
+            }
+        }
+        if item.audiences.is_empty() || item.audiences.len() > 16 {
+            return Err(err(format!(
+                "{prefix}.audiences must contain between 1 and 16 entries"
+            )));
+        }
+        let mut seen_auds = HashSet::with_capacity(item.audiences.len());
+        let mut audiences = Vec::with_capacity(item.audiences.len());
+        for aud in item.audiences {
+            let trimmed = aud.trim().to_string();
+            if trimmed.is_empty() || trimmed.len() > 256 {
+                return Err(err(format!(
+                    "{prefix}.audiences entries must be 1..256 characters"
+                )));
+            }
+            if trimmed == "*" {
+                return Err(err(format!(
+                    "{prefix}.audiences must not contain wildcard \"*\""
+                )));
+            }
+            if !seen_auds.insert(trimmed.clone()) {
+                return Err(err(format!(
+                    "{prefix}.audiences contains duplicate {trimmed:?}"
+                )));
+            }
+            audiences.push(trimmed);
+        }
+
+        let subject_claim = match item.subject_claim {
+            None => DEFAULT_SUBJECT_CLAIM.to_string(),
+            Some(s) => {
+                if !is_valid_claim_key(&s) {
+                    return Err(err(format!("{prefix}.subject_claim {s:?} is invalid")));
+                }
+                s
+            }
+        };
+
+        let name_claims = match item.name_claims {
+            None => vec!["name".to_string(), "preferred_username".to_string()],
+            Some(list) => {
+                if list.len() > 16 {
+                    return Err(err(format!(
+                        "{prefix}.name_claims allows at most 16 entries"
+                    )));
+                }
+                let mut seen = HashSet::with_capacity(list.len());
+                for k in &list {
+                    if !is_valid_claim_key(k) {
+                        return Err(err(format!("{prefix}.name_claims entry {k:?} is invalid")));
+                    }
+                    if !seen.insert(k.as_str()) {
+                        return Err(err(format!("{prefix}.name_claims duplicate {k:?}")));
+                    }
+                }
+                list
+            }
+        };
+
+        let email_claim = match item.email_claim {
+            None => Some(DEFAULT_EMAIL_CLAIM.to_string()),
+            Some(s) if s.is_empty() => None,
+            Some(s) => {
+                if !is_valid_claim_key(&s) {
+                    return Err(err(format!("{prefix}.email_claim {s:?} is invalid")));
+                }
+                Some(s)
+            }
+        };
+
+        let email_verified_claim = match item.email_verified_claim {
+            None => DEFAULT_EMAIL_VERIFIED_CLAIM.to_string(),
+            Some(s) => {
+                if !is_valid_claim_key(&s) {
+                    return Err(err(format!(
+                        "{prefix}.email_verified_claim {s:?} is invalid"
+                    )));
+                }
+                s
+            }
+        };
+
+        let scope_claim = match item.scope_claim {
+            None => None,
+            Some(s) if s.is_empty() => None,
+            Some(s) => {
+                if !is_valid_claim_key(&s) {
+                    return Err(err(format!("{prefix}.scope_claim {s:?} is invalid")));
+                }
+                Some(s)
+            }
+        };
+
+        if item.policy_claims.len() > 32 {
+            return Err(err(format!(
+                "{prefix}.policy_claims allows at most 32 mappings"
+            )));
+        }
+        for (logical, idp_key) in &item.policy_claims {
+            if !is_valid_claim_key(logical) || !is_valid_claim_key(idp_key) {
+                return Err(err(format!(
+                    "{prefix}.policy_claims entry {logical:?} -> {idp_key:?} is invalid"
+                )));
+            }
+        }
+
+        out.push(IssuerConfig {
+            name: item.name,
+            issuer: item.issuer,
+            jwks_uri: item.jwks_uri,
+            audiences,
+            subject_claim,
+            name_claims,
+            email_claim,
+            email_verified_claim,
+            trust_email_claim: item.trust_email_claim,
+            scope_claim,
+            policy_claims: item.policy_claims,
+        });
+    }
+    Ok(out)
+}
+
+fn is_valid_issuer_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+}
+
+fn is_http_url(raw: &str) -> bool {
+    (raw.starts_with("https://") || raw.starts_with("http://"))
+        && !raw.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20)
+        && raw.len() > "http://".len()
+}
+
+/// Comma-separated non-empty audiences; wildcard `*` is forbidden (Level 3.3).
+fn parse_audiences(raw: &str) -> Result<Vec<String>, GatewayConfigError> {
+    let mut list = Vec::new();
+    let mut seen = HashSet::new();
+    for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if item == "*" {
+            return Err(GatewayConfigError::Invalid {
+                key: "AUTH_ALLOWED_AUDIENCES",
+                message: "wildcard \"*\" is forbidden; list explicit audiences".to_string(),
+            });
+        }
+        if item.len() > 256 {
+            return Err(GatewayConfigError::Invalid {
+                key: "AUTH_ALLOWED_AUDIENCES",
+                message: "each audience must be at most 256 characters".to_string(),
+            });
+        }
+        if seen.insert(item.to_string()) {
+            list.push(item.to_string());
+        }
+    }
+    if list.is_empty() {
+        return Err(GatewayConfigError::Invalid {
+            key: "AUTH_ALLOWED_AUDIENCES",
+            message: "list at least one explicit audience".to_string(),
+        });
+    }
+    if list.len() > 16 {
+        return Err(GatewayConfigError::Invalid {
+            key: "AUTH_ALLOWED_AUDIENCES",
+            message: "at most 16 audiences allowed".to_string(),
+        });
+    }
+    Ok(list)
+}
+
+fn parse_name_claims(raw: &str) -> Result<Vec<String>, GatewayConfigError> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_valid_claim_key(item) {
+            return Err(GatewayConfigError::Invalid {
+                key: "AUTH_NAME_CLAIMS",
+                message: format!("invalid claim key {item:?}"),
+            });
+        }
+        if seen.insert(item.to_string()) {
+            out.push(item.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn parse_scope_claim(raw: Option<&str>) -> Result<Option<String>, GatewayConfigError> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !is_valid_claim_key(val) {
+        return Err(GatewayConfigError::Invalid {
+            key: "AUTH_SCOPE_CLAIM",
+            message: format!("invalid claim key {val:?}"),
+        });
+    }
+    Ok(Some(val.to_string()))
 }
 
 fn base_url(raw: String) -> String {
@@ -657,6 +1028,7 @@ fn parse_authorizer_env(
         negative_cache_ttl,
         token,
         roles_property: None,
+        require_roles: false,
     }))
 }
 
@@ -705,24 +1077,79 @@ mod tests {
 
     #[test]
     fn audiences_and_name_claims_parse() {
-        assert_eq!(parse_audiences("*"), Some(Audiences::Any));
-        assert_eq!(
-            parse_audiences("api, console"),
-            Some(Audiences::OneOf(vec!["api".into(), "console".into()]))
+        assert!(parse_audiences("*").is_err(), "wildcard * is forbidden");
+        assert!(
+            parse_audiences("api, *").is_err(),
+            "wildcard * is forbidden"
         );
-        assert_eq!(parse_audiences(" , "), None);
         assert_eq!(
-            parse_name_claims("profile.display_name, name"),
-            vec![vec!["profile", "display_name"], vec!["name"]]
+            parse_audiences("api, console").unwrap(),
+            vec!["api".to_string(), "console".to_string()]
         );
-        assert_eq!(parse_scope_claim(None), None);
-        assert_eq!(parse_scope_claim(Some("")), None);
-        assert_eq!(parse_scope_claim(Some("  . ")), None);
-        assert_eq!(parse_scope_claim(Some("scope")), Some(vec!["scope".into()]));
+        assert!(parse_audiences(" , ").is_err());
         assert_eq!(
-            parse_scope_claim(Some("auth.scp")),
-            Some(vec!["auth".into(), "scp".into()])
+            parse_name_claims("profile.display_name, name").unwrap(),
+            vec!["profile.display_name".to_string(), "name".to_string()]
         );
+        assert_eq!(parse_scope_claim(None).unwrap(), None);
+        assert_eq!(parse_scope_claim(Some("")).unwrap(), None);
+        assert_eq!(
+            parse_scope_claim(Some("scope")).unwrap(),
+            Some("scope".into())
+        );
+        assert_eq!(
+            parse_scope_claim(Some("https://app.example/scp")).unwrap(),
+            Some("https://app.example/scp".into())
+        );
+    }
+
+    #[test]
+    fn idp_config_file_parses_multi_issuer_and_forbids_wildcards() {
+        let yaml = r#"
+issuers:
+  - name: plat5-auth
+    issuer: https://auth.example.com
+    audiences: [plat5-api]
+  - name: auth0
+    issuer: https://tenant.us.auth0.com/
+    audiences: [https://api.example.com]
+    email_claim: ""
+    trust_email_claim: true
+    scope_claim: permissions
+    policy_claims:
+      roles: https://api.example.com/roles
+      groups: cognito:groups
+"#;
+        let issuers = parse_idp_config(yaml).unwrap();
+        assert_eq!(issuers.len(), 2);
+        assert_eq!(issuers[0].email_claim.as_deref(), Some("email"));
+        assert_eq!(issuers[0].email_verified_claim, "email_verified");
+        assert!(!issuers[0].trust_email_claim);
+        assert_eq!(issuers[1].email_claim, None);
+        assert!(issuers[1].trust_email_claim);
+        assert_eq!(
+            issuers[1].policy_claims.get("roles").map(String::as_str),
+            Some("https://api.example.com/roles")
+        );
+
+        let wildcard = r#"
+issuers:
+  - name: bad
+    issuer: https://auth.example.com
+    audiences: ["*"]
+"#;
+        assert!(parse_idp_config(wildcard).is_err());
+
+        let dup_issuer = r#"
+issuers:
+  - name: a
+    issuer: https://auth.example.com
+    audiences: [api]
+  - name: b
+    issuer: https://auth.example.com
+    audiences: [api]
+"#;
+        assert!(parse_idp_config(dup_issuer).is_err());
     }
 
     #[test]

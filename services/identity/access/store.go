@@ -27,9 +27,10 @@ const (
 )
 
 // UserRegistrar creates a user on first sign-in for a new IdP subject,
-// seeding their display name when present. *members.Store implements it.
+// seeding their display name and recording verified email when present.
+// *members.Store implements it.
 type UserRegistrar interface {
-	FirstSignIn(ctx context.Context, issuer, subject, name string) (principalID, userID, status string, err error)
+	FirstSignIn(ctx context.Context, issuer, subject, name, email string) (principalID, userID, status string, err error)
 }
 
 // Store decides access questions against identity's Postgres tables and the

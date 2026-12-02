@@ -2,7 +2,7 @@
 
 Plat5's **identity** and **audit** APIs paginate lists this way. Your services can follow the same cursor pattern so clients have one pagination shape across every list endpoint.
 
-Small fixed lists (`GET /revisions`, `GET /nodes/{node_id}/roles`) return the full set without pagination.
+Small fixed lists (`GET /nodes/{node_id}/roles`) return the full set without pagination. Control-plane `GET /revisions` supports `limit` and `starting_after` (revision integer cursor) with `has_more`.
 
 ## Query
 

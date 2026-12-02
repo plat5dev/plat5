@@ -5,29 +5,49 @@ import (
 	"time"
 )
 
-// Outcomes (docs/reference/api/audit.md#event). Pending is the one an intent
-// writes; a rejected intent arrives final.
+// Event origin (Contract 7: two-tier audit).
+const (
+	SourceGateway = "gateway"
+	SourceService = "service"
+)
+
+// Outcomes (docs/reference/api/audit.md#event). Pending is the one a gateway
+// intent writes; a rejected intent or service outbox event arrives final.
 const (
 	OutcomePending    = "pending"
 	OutcomeRejected   = "rejected"
 	OutcomeResponded  = "responded"
 	OutcomeNoResponse = "no_response"
+	OutcomeRecorded   = "recorded"
 )
 
 // Credential type used on an audited request.
 const (
-	AuthJWT       = "jwt"
-	AuthUserKey   = "user_key"
-	AuthMemberKey = "member_key"
+	AuthJWT               = "jwt"
+	AuthUserKey           = "user_key"
+	AuthMemberKey         = "member_key"
+	AuthServiceAccountKey = "service_account_key"
 )
 
-// Actor is who the gateway admitted. On a kind route MemberID is set; on a
-// user route UserID is. KeyID is nil for a JWT.
+// Discriminated actor types (Contract 7).
+const (
+	ActorMember  = "member"
+	ActorUser    = "user"
+	ActorSystem  = "system"
+	ActorSupport = "support"
+)
+
+// Actor identifies who performed the audited action. On a kind route Type is
+// "member" and MemberID is set; on a user route Type is "user" and UserID is
+// set; service outbox events may also record "system" or "support" actors with
+// an optional opaque Ref (worker name, job id, sanitized ticket reference).
 type Actor struct {
+	Type     string  `json:"type"`
 	MemberID *string `json:"member_id"`
 	UserID   *string `json:"user_id"`
 	AuthType *string `json:"auth_type"`
 	KeyID    *string `json:"key_id"`
+	Ref      *string `json:"ref"`
 }
 
 // Node is one node of the chain a route addressed.
@@ -36,24 +56,29 @@ type Node struct {
 	ID   string `json:"id"`
 }
 
-// Intent is what the gateway knows before forward. RootID is Nodes[0].ID, nil
-// on a user route, whose Nodes is empty.
+// Intent is the immutable core of an audit event (what the gateway knew before
+// forwarding, or the event metadata submitted by a service outbox).
+// RootID is Nodes[0].ID, nil on a user route or a nodeless service event.
 type Intent struct {
-	RequestID  string
-	OccurredAt time.Time
-	RootID     *string
-	Nodes      []Node
-	Actor      Actor
-	Service    string
-	Method     *string
-	Route      *string
-	Params     map[string]string
-	IP         *string
-	UserAgent  *string
+	Source         string
+	RequestID      *string
+	IdempotencyKey *string
+	Action         *string
+	OccurredAt     time.Time
+	RootID         *string
+	Nodes          []Node
+	Actor          Actor
+	Service        string
+	Method         *string
+	Route          *string
+	Params         map[string]string
+	IP             *string
+	UserAgent      *string
 }
 
 // Outcome is how the request ended. Status is nil when the client was gone
-// before an answer. Details is nil for null.
+// before an answer or for service outbox events (outcome = "recorded").
+// Details is nil for null.
 //
 // CreatedID is the id a create produced. NamedNodeIDs and NamedMemberID are the
 // chain a user route changed and the member in it: they add the event to
@@ -86,6 +111,8 @@ type Filter struct {
 	NodeRead       bool
 	Limit          int
 	StartingAfter  string
+	Source         string
+	Action         string
 	ActorMemberID  string
 	Service        string
 	Method         string

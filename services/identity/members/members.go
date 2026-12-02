@@ -22,6 +22,7 @@ type Member struct {
 	RootID    string
 	Type      string // "user" or "service_account"
 	Name      *string
+	Email     *string
 	Suspended bool
 	Removed   bool
 	CreatedAt time.Time
@@ -40,14 +41,14 @@ func (m *Member) Status() string {
 
 func memberSelect(where string) string {
 	return `
-		SELECT m.id, m.root_id, m.member_type, p.name, m.suspended_at IS NOT NULL, m.removed_at IS NOT NULL, m.created_at
+		SELECT m.id, m.root_id, m.member_type, p.name, p.email, m.suspended_at IS NOT NULL, m.removed_at IS NOT NULL, m.created_at
 		FROM members m LEFT JOIN principals p ON p.id = m.principal_id
 		WHERE ` + where
 }
 
 func scanMember(row dbx.Scannable) (*Member, error) {
 	var m Member
-	if err := row.Scan(&m.ID, &m.RootID, &m.Type, &m.Name, &m.Suspended, &m.Removed, &m.CreatedAt); err != nil {
+	if err := row.Scan(&m.ID, &m.RootID, &m.Type, &m.Name, &m.Email, &m.Suspended, &m.Removed, &m.CreatedAt); err != nil {
 		return nil, err
 	}
 	return &m, nil
@@ -89,8 +90,8 @@ func (s *Store) ensureUser(ctx context.Context, w *write, issuer, subject string
 		return "", "", err
 	}
 	if _, err := w.tx.Exec(ctx, `
-		INSERT INTO idp_links (issuer, subject, principal_id, created_at) VALUES ($1, $2, $3, $4)
-	`, issuer, subject, principalID, now); err != nil {
+		INSERT INTO idp_links (id, issuer, subject, principal_id, created_at) VALUES ($1, $2, $3, $4, $5)
+	`, id.New(), issuer, subject, principalID, now); err != nil {
 		return "", "", err
 	}
 	w.event(lifecycle.UserCreated(userID))
@@ -98,9 +99,9 @@ func (s *Store) ensureUser(ctx context.Context, w *write, issuer, subject string
 }
 
 // FirstSignIn creates the user behind a new IdP subject, seeding their name
-// from the claim if present and not already set. It implements
-// access.UserRegistrar.
-func (s *Store) FirstSignIn(ctx context.Context, issuer, subject, name string) (principalID, userID, status string, err error) {
+// from the claim if present and not already set, and recording a verified IdP
+// email if supplied. It implements access.UserRegistrar.
+func (s *Store) FirstSignIn(ctx context.Context, issuer, subject, name, email string) (principalID, userID, status string, err error) {
 	w, err := s.begin(ctx)
 	if err != nil {
 		return "", "", "", err
@@ -110,18 +111,23 @@ func (s *Store) FirstSignIn(ctx context.Context, issuer, subject, name string) (
 	if err != nil {
 		return "", "", "", err
 	}
+	normEmail := strings.ToLower(strings.TrimSpace(email))
 	if err := w.tx.QueryRow(ctx, `
 		UPDATE principals
 		SET name = CASE
 				WHEN $2 = '' THEN name
 				ELSE COALESCE(name, $2)
 			END,
-			updated_at = CASE
-				WHEN $2 = '' OR name IS NOT NULL THEN updated_at
+			email = CASE
+				WHEN $3 = '' THEN email
 				ELSE $3
+			END,
+			updated_at = CASE
+				WHEN ($2 = '' OR name IS NOT NULL) AND ($3 = '' OR email IS NOT DISTINCT FROM $3) THEN updated_at
+				ELSE $4
 			END
 		WHERE id = $1 RETURNING user_id, status
-	`, principalID, name, s.now().UTC()).Scan(&userID, &status); err != nil {
+	`, principalID, name, normEmail, s.now().UTC()).Scan(&userID, &status); err != nil {
 		return "", "", "", err
 	}
 	return principalID, userID, status, w.commit(ctx)
@@ -191,12 +197,13 @@ func (s *Store) addMember(ctx context.Context, snap *feed.Snapshot, rootID strin
 	if err := nodes.Writable(root); err != nil {
 		return nil, nil, op.Reject(err)
 	}
+	role := strings.TrimSpace(in.Role)
 	if !snap.ManagesRoles() {
-		if strings.TrimSpace(in.Role) != "" {
+		if role != "" {
 			return nil, nil, op.Expected("invalid", errors.FieldError("role", "Roles are managed by the external authorizer."))
 		}
-	} else {
-		if err := rbac.CheckRoleTx(ctx, w.tx, snap, root.ID, in.Role, root.Kind, "role"); err != nil {
+	} else if role != "" {
+		if err := rbac.CheckRoleTx(ctx, w.tx, snap, root.ID, role, root.Kind, "role"); err != nil {
 			return nil, nil, op.Expected("invalid", err)
 		}
 	}
@@ -219,8 +226,8 @@ func (s *Store) addMember(ctx context.Context, snap *feed.Snapshot, rootID strin
 		return nil, nil, op.Fail(err)
 	}
 	var b *rbac.Binding
-	if snap.ManagesRoles() {
-		b, err = rbac.InsertMemberBindingTx(ctx, w.tx, memberID, root.ID, in.Role, nil, s.now().UTC())
+	if snap.ManagesRoles() && role != "" {
+		b, err = rbac.InsertMemberBindingTx(ctx, w.tx, memberID, root.ID, role, nil, s.now().UTC())
 		if err != nil {
 			return nil, nil, op.Reject(err)
 		}
@@ -283,6 +290,45 @@ func (s *Store) GetMember(ctx context.Context, rootID, memberID string) (*Member
 	}
 	op.OK("ok")
 	return m, nil
+}
+
+const maxLookupMemberIDs = 100
+
+// LookupMembers returns members of rootID whose IDs appear in memberIDs
+// (1..100 valid ULIDs, deduplicated). Removed members are included, while
+// unknown IDs or IDs from other roots are omitted for closed-world isolation.
+func (s *Store) LookupMembers(ctx context.Context, rootID string, memberIDs []string) ([]*Member, error) {
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "lookup_members", dbx.DefaultTimeout)
+	defer cancel()
+	defer op.End()
+	if len(memberIDs) == 0 || len(memberIDs) > maxLookupMemberIDs {
+		return nil, op.Expected("invalid", errors.FieldError("member_ids", "Provide between 1 and 100 member IDs."))
+	}
+	seen := make(map[string]struct{}, len(memberIDs))
+	unique := make([]string, 0, len(memberIDs))
+	for _, raw := range memberIDs {
+		if !id.Valid(raw) {
+			return nil, op.Expected("invalid", errors.FieldError("member_ids", "Every member ID must be a valid ULID."))
+		}
+		if _, dup := seen[raw]; dup {
+			continue
+		}
+		seen[raw] = struct{}{}
+		unique = append(unique, raw)
+	}
+	if err := s.checkRoot(ctx, rootID); err != nil {
+		return nil, op.Reject(err, nodes.ErrNotFound)
+	}
+	rows, err := s.pool.Query(ctx, memberSelect(`m.root_id = $1 AND m.id = ANY($2) ORDER BY m.id`), rootID, unique)
+	if err != nil {
+		return nil, op.Fail(err)
+	}
+	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (*Member, error) { return scanMember(r) })
+	if err != nil {
+		return nil, op.Fail(err)
+	}
+	op.OK("ok")
+	return out, nil
 }
 
 // RemoveMember removes a member (user or service account) from a root's tree:
@@ -370,6 +416,9 @@ func (s *Store) SetMemberStatus(ctx context.Context, rootID, memberID, status st
 		if status == StatusSuspended {
 			now := s.now().UTC()
 			suspendedAt = &now
+			w.event(lifecycle.MemberEvent(lifecycle.TypeMemberSuspended, m.id, m.memberType, m.rootID))
+		} else {
+			w.event(lifecycle.MemberEvent(lifecycle.TypeMemberReactivated, m.id, m.memberType, m.rootID))
 		}
 		if _, err := w.tx.Exec(ctx, `UPDATE members SET suspended_at = $2 WHERE id = $1`, m.id, suspendedAt); err != nil {
 			return "", nil, op.Fail(err)
@@ -384,7 +433,11 @@ func (s *Store) SetMemberStatus(ctx context.Context, rootID, memberID, status st
 				w.invalidate(lifecycle.InvalidateUser(userID))
 			}
 		}
-		rows, err := w.tx.Query(ctx, `SELECT id FROM member_api_keys WHERE member_id = $1 AND revoked_at IS NULL`, m.id)
+		keyTable := "member_api_keys"
+		if m.memberType == MemberTypeServiceAccount {
+			keyTable = "service_account_api_keys"
+		}
+		rows, err := w.tx.Query(ctx, `SELECT id FROM `+keyTable+` WHERE member_id = $1 AND revoked_at IS NULL`, m.id)
 		if err != nil {
 			return "", nil, op.Fail(err)
 		}

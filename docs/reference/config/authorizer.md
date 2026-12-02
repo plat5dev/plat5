@@ -28,7 +28,7 @@ authorizer:
 |-------|------|
 | `authorizer` | External OpenID AuthZEN 1.0 PDP configuration. Combine with `roles` + `creator_role` (without `permissions` or `custom_roles`) so Plat5 stores bindings and passes resolved roles to the PDP, or omit `roles` to leave both assignments and policy to the PDP |
 | `mode` | External authorization protocol. Currently only `authzen` (OpenID AuthZEN 1.0). Runtime PDP wiring (`AUTHORIZER_URL`, `AUTHORIZER_TOKEN`, `AUTHORIZER_TIMEOUT`, `AUTHORIZER_CACHE_TTL`, `AUTHORIZER_NEGATIVE_CACHE_TTL`) belongs to gateway and identity process environment |
-| `roles_property` | Optional dot-separated path inside AuthZEN `subject.properties` where Plat5 places the member's resolved role slugs when `authorizer` is combined with `roles`. Defaults to `roles`. Example: `cerbos.roles` produces `{"cerbos": {"roles": [...]}}`. Valid only when `roles` is configured; the top-level segment cannot be `root_id` or `member_type` |
+| `roles_property` | Optional property key inside AuthZEN `subject.properties` where Plat5 places the member's resolved role slugs when `authorizer` is combined with `roles`. Defaults to `roles`. Example: `cerbos.roles` produces `{"cerbos.roles": [...]}`. Valid only when `roles` is configured; cannot collide with `root_id` or `member_type` |
 <!-- end generated -->
 
 ## Record-level resources
@@ -55,7 +55,7 @@ By default, the gateway checks every kind-scoped route against its scope node (`
 
 Plat5 calls `POST {url}/access/v1/evaluation` for a single action and `POST {url}/access/v1/evaluations` for multi-permission OR routes (`evaluations_semantic: "permit_on_first_permit"`), `POST /access/routes` UI checks, and identity node-list filtering (`evaluations_semantic: "execute_all"`).
 
-- **Subject:** `{ "type": "member", "id": "<member_id>", "properties": { "root_id": "<root_id>", "member_type": "user" | "service_account" } }`. When `roles` is also configured, Plat5 places the member's resolved role slugs (including ancestor bindings, groups, and transitive `includes`) at `roles_property` (dot-nested under `subject.properties`; default `roles`, e.g. `cerbos.roles` → `{"cerbos": {"roles": [...]}}`), and denies immediately without calling the PDP if the member holds zero roles on the target node.
+- **Subject:** `{ "type": "member", "id": "<member_id>", "properties": { "root_id": "<root_id>", "member_type": "user" | "service_account" } }`. When `roles` is also configured, Plat5 places the member's resolved role slugs (including ancestor bindings, groups, and transitive `includes`) at `roles_property` (property key under `subject.properties`; default `roles`, e.g. `cerbos.roles` → `{"cerbos.roles": [...]}`), and short-circuits empty roles to deny only when `require_roles: true` is opted in.
 - **Resource:** Defaults to `{ "type": "<scope_kind>", "id": "<leaf_node_id>" }` (or the route's `resource: { type, id }` template filled with resolved IDs and route params), with `properties` carrying `root_id`, `<kind>_id` for each chain node, and `nodes`.
 - **Action:** Each permission in the route's `permissions` (for kind list filtering in identity, the kind's `list_permission`). Gateway requests also include `action.properties: { "method": "<HTTP_METHOD>", "route": "<route_template>" }`.
 - **Context:** Gateway requests include `client_ip`, `request_id`, and matched route `params`.

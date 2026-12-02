@@ -185,6 +185,13 @@ func (e *env) memberKey(memberID string) string {
 	return keyID
 }
 
+func (e *env) serviceAccountKey(memberID string) string {
+	e.t.Helper()
+	keyID := id.New()
+	e.exec(`INSERT INTO service_account_api_keys (id, member_id, name, key_prefix, key_hash) VALUES ($1, $2, 'k', 'plat5-sa-1-AAAA', $1)`, keyID, memberID)
+	return keyID
+}
+
 func (e *env) userKey(principalID string) string {
 	e.t.Helper()
 	var userID string
@@ -444,7 +451,7 @@ func TestDeleteRevokesNothing(t *testing.T) {
 	org := e.create(nil, "organization", "Gruow")
 	folder := e.create(org, "folder", "Web")
 	_, saMember := e.principal("service_account", folder, org, folder)
-	saKey := e.memberKey(saMember)
+	saKey := e.serviceAccountKey(saMember)
 	person, _ := e.principal("user", nil, org, folder)
 	personKey := e.userKey(person)
 	inviteID := id.New()
@@ -454,7 +461,7 @@ func TestDeleteRevokesNothing(t *testing.T) {
 	e.delete(folder)
 	kept := func() {
 		t.Helper()
-		if e.count(`SELECT count(*) FROM member_api_keys WHERE id = $1 AND revoked_at IS NULL`, saKey) != 1 ||
+		if e.count(`SELECT count(*) FROM service_account_api_keys WHERE id = $1 AND revoked_at IS NULL`, saKey) != 1 ||
 			e.count(`SELECT count(*) FROM user_api_keys WHERE id = $1 AND revoked_at IS NULL`, personKey) != 1 {
 			t.Fatal("a key was revoked")
 		}

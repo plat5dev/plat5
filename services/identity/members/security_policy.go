@@ -22,34 +22,37 @@ const (
 	maxPolicyClaimValLen = 256
 )
 
-var policyClaimKeyRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+var policyClaimKeyRe = regexp.MustCompile(`^[\x21-\x7e]{1,256}$`)
 
 // RootSecurityPolicy is a root tree's authentication and credential policy
 // (docs/reference/api/identity.md#security-policy).
 type RootSecurityPolicy struct {
-	AllowPersonalKeys bool                `json:"allow_personal_keys"`
-	AllowMemberKeys   bool                `json:"allow_member_keys"`
-	AllowedCIDRs      []string            `json:"allowed_cidrs"`
-	RequiredIdPClaims map[string][]string `json:"required_idp_claims"`
-	UpdatedAt         *time.Time          `json:"-"`
+	AllowPersonalKeys       bool                `json:"allow_personal_keys"`
+	AllowMemberKeys         bool                `json:"allow_member_keys"`
+	AllowServiceAccountKeys bool                `json:"allow_service_account_keys"`
+	AllowedCIDRs            []string            `json:"allowed_cidrs"`
+	RequiredIdPClaims       map[string][]string `json:"required_idp_claims"`
+	UpdatedAt               *time.Time          `json:"-"`
 }
 
 // SecurityPolicyPatch is a partial update to a root's security policy.
 type SecurityPolicyPatch struct {
-	AllowPersonalKeys    *bool
-	AllowMemberKeys      *bool
-	AllowedCIDRsSet      bool
-	AllowedCIDRs         []string
-	RequiredIdPClaimsSet bool
-	RequiredIdPClaims    map[string][]string
+	AllowPersonalKeys       *bool
+	AllowMemberKeys         *bool
+	AllowServiceAccountKeys *bool
+	AllowedCIDRsSet         bool
+	AllowedCIDRs            []string
+	RequiredIdPClaimsSet    bool
+	RequiredIdPClaims       map[string][]string
 }
 
 func defaultSecurityPolicy() *RootSecurityPolicy {
 	return &RootSecurityPolicy{
-		AllowPersonalKeys: true,
-		AllowMemberKeys:   true,
-		AllowedCIDRs:      []string{},
-		RequiredIdPClaims: map[string][]string{},
+		AllowPersonalKeys:       true,
+		AllowMemberKeys:         true,
+		AllowServiceAccountKeys: true,
+		AllowedCIDRs:            []string{},
+		RequiredIdPClaims:       map[string][]string{},
 	}
 }
 
@@ -64,7 +67,7 @@ func normalizeRequiredIdPClaims(snap *feed.Snapshot, raw map[string][]string) (m
 	for k, vals := range raw {
 		key := strings.TrimSpace(k)
 		if !policyClaimKeyRe.MatchString(key) {
-			return nil, errors.FieldError("required_idp_claims", "Claim names must be 1 to 64 of letters, digits, '.', '_' or '-'.")
+			return nil, errors.FieldError("required_idp_claims", "Claim names must be 1 to 256 printable non-space ASCII characters.")
 		}
 		if snap == nil || !snap.PolicyClaims[key] {
 			return nil, errors.FieldError("required_idp_claims."+key, fmt.Sprintf("Claim %q is not enabled in policy_claims.", key))
@@ -89,14 +92,14 @@ func normalizeRequiredIdPClaims(snap *feed.Snapshot, raw map[string][]string) (m
 }
 
 func readSecurityPolicy(ctx context.Context, q dbx.Querier, rootID string) (*RootSecurityPolicy, error) {
-	var allowPersonal, allowMember bool
+	var allowPersonal, allowMember, allowSA bool
 	var cidrs []string
 	var claimsRaw []byte
 	var updatedAt time.Time
 	err := q.QueryRow(ctx, `
-		SELECT allow_personal_keys, allow_member_keys, allowed_cidrs, required_idp_claims, updated_at
+		SELECT allow_personal_keys, allow_member_keys, allow_service_account_keys, allowed_cidrs, required_idp_claims, updated_at
 		FROM root_security_policies WHERE root_id = $1
-	`, rootID).Scan(&allowPersonal, &allowMember, &cidrs, &claimsRaw, &updatedAt)
+	`, rootID).Scan(&allowPersonal, &allowMember, &allowSA, &cidrs, &claimsRaw, &updatedAt)
 	if dbx.IsNoRows(err) {
 		return defaultSecurityPolicy(), nil
 	}
@@ -117,11 +120,12 @@ func readSecurityPolicy(ctx context.Context, q dbx.Querier, rootID string) (*Roo
 	}
 	t := updatedAt.UTC()
 	return &RootSecurityPolicy{
-		AllowPersonalKeys: allowPersonal,
-		AllowMemberKeys:   allowMember,
-		AllowedCIDRs:      cidrs,
-		RequiredIdPClaims: claims,
-		UpdatedAt:         &t,
+		AllowPersonalKeys:       allowPersonal,
+		AllowMemberKeys:         allowMember,
+		AllowServiceAccountKeys: allowSA,
+		AllowedCIDRs:            cidrs,
+		RequiredIdPClaims:       claims,
+		UpdatedAt:               &t,
 	}, nil
 }
 
@@ -162,7 +166,7 @@ func (s *Store) PatchSecurityPolicy(ctx context.Context, snap *feed.Snapshot, ro
 	defer cancel()
 	defer op.End()
 
-	if patch.AllowPersonalKeys == nil && patch.AllowMemberKeys == nil && !patch.AllowedCIDRsSet && !patch.RequiredIdPClaimsSet {
+	if patch.AllowPersonalKeys == nil && patch.AllowMemberKeys == nil && patch.AllowServiceAccountKeys == nil && !patch.AllowedCIDRsSet && !patch.RequiredIdPClaimsSet {
 		return nil, nil, op.Expected("invalid", errors.FieldError("", "Nothing to update."))
 	}
 	var cidrs []string
@@ -200,17 +204,21 @@ func (s *Store) PatchSecurityPolicy(ctx context.Context, snap *feed.Snapshot, ro
 		return nil, nil, op.Fail(err)
 	}
 	next := &RootSecurityPolicy{
-		AllowPersonalKeys: before.AllowPersonalKeys,
-		AllowMemberKeys:   before.AllowMemberKeys,
-		AllowedCIDRs:      slices.Clone(before.AllowedCIDRs),
-		RequiredIdPClaims: before.RequiredIdPClaims,
-		UpdatedAt:         before.UpdatedAt,
+		AllowPersonalKeys:       before.AllowPersonalKeys,
+		AllowMemberKeys:         before.AllowMemberKeys,
+		AllowServiceAccountKeys: before.AllowServiceAccountKeys,
+		AllowedCIDRs:            slices.Clone(before.AllowedCIDRs),
+		RequiredIdPClaims:       before.RequiredIdPClaims,
+		UpdatedAt:               before.UpdatedAt,
 	}
 	if patch.AllowPersonalKeys != nil {
 		next.AllowPersonalKeys = *patch.AllowPersonalKeys
 	}
 	if patch.AllowMemberKeys != nil {
 		next.AllowMemberKeys = *patch.AllowMemberKeys
+	}
+	if patch.AllowServiceAccountKeys != nil {
+		next.AllowServiceAccountKeys = *patch.AllowServiceAccountKeys
 	}
 	if patch.AllowedCIDRsSet {
 		next.AllowedCIDRs = cidrs
@@ -221,6 +229,7 @@ func (s *Store) PatchSecurityPolicy(ctx context.Context, snap *feed.Snapshot, ro
 
 	changed := before.AllowPersonalKeys != next.AllowPersonalKeys ||
 		before.AllowMemberKeys != next.AllowMemberKeys ||
+		before.AllowServiceAccountKeys != next.AllowServiceAccountKeys ||
 		!slices.Equal(before.AllowedCIDRs, next.AllowedCIDRs) ||
 		!claimMapsEqual(before.RequiredIdPClaims, next.RequiredIdPClaims)
 	if changed || before.UpdatedAt == nil {
@@ -230,15 +239,16 @@ func (s *Store) PatchSecurityPolicy(ctx context.Context, snap *feed.Snapshot, ro
 		}
 		now := s.now().UTC()
 		if _, err := w.tx.Exec(ctx, `
-			INSERT INTO root_security_policies (root_id, allow_personal_keys, allow_member_keys, allowed_cidrs, required_idp_claims, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6)
+			INSERT INTO root_security_policies (root_id, allow_personal_keys, allow_member_keys, allow_service_account_keys, allowed_cidrs, required_idp_claims, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7)
 			ON CONFLICT (root_id) DO UPDATE SET
-				allow_personal_keys = EXCLUDED.allow_personal_keys,
-				allow_member_keys   = EXCLUDED.allow_member_keys,
-				allowed_cidrs       = EXCLUDED.allowed_cidrs,
-				required_idp_claims = EXCLUDED.required_idp_claims,
-				updated_at          = EXCLUDED.updated_at
-		`, root.ID, next.AllowPersonalKeys, next.AllowMemberKeys, next.AllowedCIDRs, claimsJSON, now); err != nil {
+				allow_personal_keys        = EXCLUDED.allow_personal_keys,
+				allow_member_keys          = EXCLUDED.allow_member_keys,
+				allow_service_account_keys = EXCLUDED.allow_service_account_keys,
+				allowed_cidrs              = EXCLUDED.allowed_cidrs,
+				required_idp_claims        = EXCLUDED.required_idp_claims,
+				updated_at                 = EXCLUDED.updated_at
+		`, root.ID, next.AllowPersonalKeys, next.AllowMemberKeys, next.AllowServiceAccountKeys, next.AllowedCIDRs, claimsJSON, now); err != nil {
 			return nil, nil, op.Fail(err)
 		}
 		next.UpdatedAt = &now

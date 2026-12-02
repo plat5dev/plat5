@@ -304,6 +304,7 @@ mod tests {
             negative_cache_ttl: Duration::from_secs(cache_secs),
             token: None,
             roles_property: None,
+            require_roles: false,
         }
     }
 

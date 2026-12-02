@@ -2,13 +2,20 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://plat5.com/schema/settings.json",
   "title": "Settings",
-  "description": "Deployment-wide settings: deletion_grace, reserved_slugs, policy_claims and defaults.",
+  "description": "Deployment-wide settings: deletion_grace, permission_separator, reserved_slugs, policy_claims and defaults.",
   "type": "object",
   "properties": {
     "deletion_grace": {
       "title": "deletion_grace",
       "description": "How long a deleted node stays restorable before it's purged. One value for every kind. A duration: a whole number and `s`, `m`, `h` or `d` (`30d`, `12h`). Default `30d`. A change applies to new deletes only.",
       "$ref": "#/$defs/duration"
+    },
+    "permission_separator": {
+      "title": "permission_separator",
+      "description": "Separator joining permission segments in built-in `identity` and `audit` routes (`:` default, or `_`, `.`, `-`). Example: `:` produces `organization:read`, `_` produces `organization_read`.",
+      "type": "string",
+      "enum": [":", "_", ".", "-"],
+      "default": ":"
     },
     "reserved_slugs": {
       "title": "reserved_slugs",
@@ -19,15 +26,11 @@
     },
     "policy_claims": {
       "title": "policy_claims",
-      "description": "JWT claim paths (dot-separated for nested objects, e.g. `acr`, `amr`, `org.sso`) extracted by the gateway for root security policy `required_idp_claims` checks. Identity rejects `required_idp_claims` keys not listed here. Applies to JWTs only; set both `allow_personal_keys: false` and `allow_member_keys: false` on the root security policy to block personal and user member API keys as well.",
+      "description": "Logical JWT claim keys (exact top-level key or dot-separated path, e.g. `amr`, `acr`, `org.sso`, `https://app.example/roles`, `cognito:groups`) extracted by the gateway for root security policy `required_idp_claims` checks. Identity rejects `required_idp_claims` keys not listed here. Applies to JWTs only; set `allow_personal_keys: false`, `allow_member_keys: false`, and/or `allow_service_account_keys: false` on the root security policy to restrict API keys as well.",
       "type": "array",
       "maxItems": 32,
       "uniqueItems": true,
-      "items": {
-        "type": "string",
-        "maxLength": 64,
-        "pattern": "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*$"
-      }
+      "items": { "$ref": "#/$defs/claim_key" }
     },
     "defaults": {
       "title": "defaults",
@@ -36,6 +39,14 @@
     }
   },
   "$defs": {
+    "claim_key": {
+      "title": "claim key",
+      "description": "JWT claim key or dot-separated path: 1–256 printable non-whitespace ASCII characters (exact top-level key is checked before dot-traversal, supporting URI and colon-namespaced claims such as `https://app.example/roles` and `cognito:groups`).",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[\\x21-\\x7e]{1,256}$"
+    },
     "defaults": {
       "type": "object",
       "additionalProperties": false,

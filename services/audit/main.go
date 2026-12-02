@@ -241,6 +241,7 @@ func newInternalApp(
 		return c.JSON(fiber.Map{"status": "healthy"})
 	})
 	app.Get("/metrics", adaptor.HTTPHandler(metrics.Handler()))
+	app.Get("/internal/routes", routesManifestHandler)
 	// The export feed is long-polled: off traces and request metrics, like
 	// health, with only a 5xx logged. Mounted before /internal's traced group.
 	app.Get(events.ExportPath, middleware.FailureLogger(telem), handler.Export)

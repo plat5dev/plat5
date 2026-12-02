@@ -70,9 +70,21 @@ func TestParseDatabaseURL(t *testing.T) {
 func TestLoadRequiresDatabaseURL(t *testing.T) {
 	t.Setenv("CONTROL_PLANE_URL", "http://control-plane:5003")
 	t.Setenv("DATABASE_URL", "")
-	_, err := Load()
+	_, err := Load("serve")
 	if err == nil || !strings.Contains(err.Error(), "DATABASE_URL") {
 		t.Fatalf("want DATABASE_URL error, got %v", err)
+	}
+}
+
+func TestLoadMigrateDoesNotRequireControlPlaneURL(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://identity_owner:pw@localhost:5432/plat5?sslmode=disable")
+	t.Setenv("CONTROL_PLANE_URL", "")
+	cfg, err := Load("migrate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AppRole != "identity_app" {
+		t.Fatalf("default APP_ROLE: got %q", cfg.AppRole)
 	}
 }
 
@@ -83,7 +95,7 @@ func TestLoadIgnoresSMTP(t *testing.T) {
 	t.Setenv("SMTP_USER", "u")
 	t.Setenv("SMTP_PASS", "p")
 	t.Setenv("SMTP_FROM", "noreply@example.com")
-	cfg, err := Load()
+	cfg, err := Load("serve")
 	if err != nil {
 		t.Fatal(err)
 	}

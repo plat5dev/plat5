@@ -33,7 +33,7 @@ func (s *Store) CreateChild(ctx context.Context, snap *feed.Snapshot, parentID s
 	if err != nil {
 		return nil, nil, op.Reject(err, nodes.ErrNotFound)
 	}
-	w.event(lifecycle.NodeEvent(lifecycle.TypeNodeCreated, n.Kind, n.ID, n.RootID))
+	w.event(lifecycle.NodeEvent(lifecycle.TypeNodeCreated, n.Kind, n.ID, n.RootID, n.ParentID))
 
 	var b *rbac.Binding
 	if callerID != "" {
@@ -88,7 +88,7 @@ func (s *Store) CreateRoot(ctx context.Context, snap *feed.Snapshot, in nodes.Cr
 	if err != nil {
 		return nil, "", op.Reject(err, nodes.ErrNotFound)
 	}
-	w.event(lifecycle.NodeEvent(lifecycle.TypeNodeCreated, n.Kind, n.ID, n.RootID))
+	w.event(lifecycle.NodeEvent(lifecycle.TypeNodeCreated, n.Kind, n.ID, n.RootID, n.ParentID))
 
 	var memberID string
 	if u != nil {
@@ -324,7 +324,7 @@ func (s *Store) visible(ctx context.Context, snap *feed.Snapshot, cands []*liste
 			rolesProp := ""
 			if managesRoles {
 				roles = access.ResolveRoles(snap, held[i])
-				if len(roles) == 0 {
+				if len(roles) == 0 && snap.Authorizer.RequireRoles {
 					continue
 				}
 				rolesProp = snap.Authorizer.RolesProperty

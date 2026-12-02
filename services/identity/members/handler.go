@@ -40,6 +40,7 @@ func (h *Handler) Mount(r fiber.Router) {
 
 	r.Get("/nodes/:node_id/members", h.ListMembers)
 	r.Post("/nodes/:node_id/members", h.AddMember)
+	r.Post("/nodes/:node_id/members/lookup", h.LookupMembers)
 	r.Get("/nodes/:node_id/members/:member_id", h.GetMember)
 	r.Patch("/nodes/:node_id/members/:member_id/status", h.SetMemberStatus)
 	r.Delete("/nodes/:node_id/members/:member_id", h.RemoveMember)
@@ -54,6 +55,9 @@ func (h *Handler) Mount(r fiber.Router) {
 	r.Patch("/users/:user_id", h.SetName)
 	r.Delete("/users/:user_id", h.DeleteAccount)
 	r.Patch("/users/:user_id/status", h.SetStatus)
+	r.Get("/users/:user_id/idp-links", h.ListIdPLinks)
+	r.Post("/users/:user_id/idp-links", h.AddIdPLink)
+	r.Delete("/users/:user_id/idp-links/:link_id", h.DeleteIdPLink)
 	r.Get("/users/:user_id/nodes", h.UserNodes)
 	r.Get("/users/:user_id/keys", h.ListUserKeys)
 	r.Post("/users/:user_id/keys", h.CreateUserKey)
@@ -82,13 +86,22 @@ type MemberResponse struct {
 	ID     string  `json:"id"`
 	Type   string  `json:"type"`
 	Name   *string `json:"name"`
+	Email  *string `json:"email"`
 	Status string  `json:"status"`
 }
 
 type UserResponse struct {
 	ID     string  `json:"id"`
 	Name   *string `json:"name"`
+	Email  *string `json:"email"`
 	Status string  `json:"status"`
+}
+
+type IdPLinkResponse struct {
+	ID        string `json:"id"`
+	Issuer    string `json:"issuer"`
+	Subject   string `json:"subject"`
+	CreatedAt string `json:"created_at"`
 }
 
 type ServiceAccountResponse struct {
@@ -100,33 +113,34 @@ type ServiceAccountResponse struct {
 }
 
 type UserKeyResponse struct {
-	ID           string   `json:"id"`
-	Name         string   `json:"name"`
-	KeyPrefix    string   `json:"key_prefix"`
-	AllowedCIDRs []string `json:"allowed_cidrs"`
-	Scopes       []string `json:"scopes"`
-	AllowedRoots []string `json:"allowed_roots"`
-	ExpiresAt    *string  `json:"expires_at"`
-	CreatedAt    string   `json:"created_at"`
-	RevokedAt    *string  `json:"revoked_at"`
-	Key          string   `json:"key,omitempty"`
+	ID                 string   `json:"id"`
+	Name               string   `json:"name"`
+	KeyPrefix          string   `json:"key_prefix"`
+	AllowedCIDRs       []string `json:"allowed_cidrs"`
+	AllowedPermissions []string `json:"allowed_permissions"`
+	AllowedRoots       []string `json:"allowed_roots"`
+	ExpiresAt          *string  `json:"expires_at"`
+	CreatedAt          string   `json:"created_at"`
+	RevokedAt          *string  `json:"revoked_at"`
+	Key                string   `json:"key,omitempty"`
 }
 
 type MemberKeyResponse struct {
-	ID           string   `json:"id"`
-	Name         string   `json:"name"`
-	KeyPrefix    string   `json:"key_prefix"`
-	AllowedCIDRs []string `json:"allowed_cidrs"`
-	Scopes       []string `json:"scopes"`
-	ExpiresAt    *string  `json:"expires_at"`
-	CreatedAt    string   `json:"created_at"`
-	RevokedAt    *string  `json:"revoked_at"`
-	Key          string   `json:"key,omitempty"`
+	ID                 string   `json:"id"`
+	Name               string   `json:"name"`
+	KeyPrefix          string   `json:"key_prefix"`
+	AllowedCIDRs       []string `json:"allowed_cidrs"`
+	AllowedPermissions []string `json:"allowed_permissions"`
+	ExpiresAt          *string  `json:"expires_at"`
+	CreatedAt          string   `json:"created_at"`
+	RevokedAt          *string  `json:"revoked_at"`
+	Key                string   `json:"key,omitempty"`
 }
 
 type InviteResponse struct {
 	ID          string   `json:"id"`
 	RootID      string   `json:"root_id"`
+	Email       *string  `json:"email"`
 	Role        *string  `json:"role,omitempty"`
 	Grants      *[]Grant `json:"grants,omitempty"`
 	MaxUses     *int     `json:"max_uses"` // null: unlimited
@@ -139,11 +153,12 @@ type InviteResponse struct {
 }
 
 type SecurityPolicyResponse struct {
-	AllowPersonalKeys bool                `json:"allow_personal_keys"`
-	AllowMemberKeys   bool                `json:"allow_member_keys"`
-	AllowedCIDRs      []string            `json:"allowed_cidrs"`
-	RequiredIdPClaims map[string][]string `json:"required_idp_claims"`
-	UpdatedAt         *string             `json:"updated_at"`
+	AllowPersonalKeys       bool                `json:"allow_personal_keys"`
+	AllowMemberKeys         bool                `json:"allow_member_keys"`
+	AllowServiceAccountKeys bool                `json:"allow_service_account_keys"`
+	AllowedCIDRs            []string            `json:"allowed_cidrs"`
+	RequiredIdPClaims       map[string][]string `json:"required_idp_claims"`
+	UpdatedAt               *string             `json:"updated_at"`
 }
 
 type RedeemResponse struct {
@@ -161,20 +176,30 @@ func securityPolicyResponse(p *RootSecurityPolicy) SecurityPolicyResponse {
 		claims = map[string][]string{}
 	}
 	return SecurityPolicyResponse{
-		AllowPersonalKeys: p.AllowPersonalKeys,
-		AllowMemberKeys:   p.AllowMemberKeys,
-		AllowedCIDRs:      cidrs,
-		RequiredIdPClaims: claims,
-		UpdatedAt:         httpx.FormatTimePtr(p.UpdatedAt),
+		AllowPersonalKeys:       p.AllowPersonalKeys,
+		AllowMemberKeys:         p.AllowMemberKeys,
+		AllowServiceAccountKeys: p.AllowServiceAccountKeys,
+		AllowedCIDRs:            cidrs,
+		RequiredIdPClaims:       claims,
+		UpdatedAt:               httpx.FormatTimePtr(p.UpdatedAt),
 	}
 }
 
 func memberResponse(m *Member) MemberResponse {
-	return MemberResponse{ID: m.ID, Type: m.Type, Name: m.Name, Status: m.Status()}
+	return MemberResponse{ID: m.ID, Type: m.Type, Name: m.Name, Email: m.Email, Status: m.Status()}
 }
 
 func userResponse(u *User) UserResponse {
-	return UserResponse{ID: u.ID, Name: u.Name, Status: u.Status}
+	return UserResponse{ID: u.ID, Name: u.Name, Email: u.Email, Status: u.Status}
+}
+
+func idpLinkResponse(l *IdPLink) IdPLinkResponse {
+	return IdPLinkResponse{
+		ID:        l.ID,
+		Issuer:    l.Issuer,
+		Subject:   l.Subject,
+		CreatedAt: httpx.FormatTime(l.CreatedAt),
+	}
 }
 
 func serviceAccountResponse(sa *ServiceAccount) ServiceAccountResponse {
@@ -187,9 +212,9 @@ func userKeyResponse(k *UserKey) UserKeyResponse {
 	if cidrs == nil {
 		cidrs = []string{}
 	}
-	scopes := k.Scopes
-	if scopes == nil {
-		scopes = []string{}
+	perms := k.AllowedPermissions
+	if perms == nil {
+		perms = []string{}
 	}
 	roots := k.AllowedRoots
 	if roots == nil {
@@ -197,7 +222,7 @@ func userKeyResponse(k *UserKey) UserKeyResponse {
 	}
 	return UserKeyResponse{
 		ID: k.ID, Name: k.Name, KeyPrefix: k.KeyPrefix,
-		AllowedCIDRs: cidrs, Scopes: scopes, AllowedRoots: roots,
+		AllowedCIDRs: cidrs, AllowedPermissions: perms, AllowedRoots: roots,
 		ExpiresAt: httpx.FormatTimePtr(k.ExpiresAt),
 		CreatedAt: httpx.FormatTime(k.CreatedAt), RevokedAt: httpx.FormatTimePtr(k.RevokedAt),
 		Key: k.Secret,
@@ -209,26 +234,26 @@ func memberKeyResponse(k *MemberKey) MemberKeyResponse {
 	if cidrs == nil {
 		cidrs = []string{}
 	}
-	scopes := k.Scopes
-	if scopes == nil {
-		scopes = []string{}
+	perms := k.AllowedPermissions
+	if perms == nil {
+		perms = []string{}
 	}
 	return MemberKeyResponse{
 		ID: k.ID, Name: k.Name, KeyPrefix: k.KeyPrefix,
-		AllowedCIDRs: cidrs, Scopes: scopes,
+		AllowedCIDRs: cidrs, AllowedPermissions: perms,
 		ExpiresAt: httpx.FormatTimePtr(k.ExpiresAt),
 		CreatedAt: httpx.FormatTime(k.CreatedAt), RevokedAt: httpx.FormatTimePtr(k.RevokedAt),
 		Key: k.Secret,
 	}
 }
 
-func inviteResponse(inv *Invite, externalAuthz bool) InviteResponse {
+func inviteResponse(inv *Invite, omitRoles bool) InviteResponse {
 	resp := InviteResponse{
-		ID: inv.ID, RootID: inv.RootID,
+		ID: inv.ID, RootID: inv.RootID, Email: inv.Email,
 		MaxUses: inv.MaxUses, UseCount: inv.UseCount, Status: inv.Status, ExpiresAt: httpx.FormatTime(inv.ExpiresAt),
 		TokenPrefix: inv.TokenPrefix, CreatedAt: httpx.FormatTime(inv.CreatedAt), Token: inv.Token,
 	}
-	if !externalAuthz {
+	if !omitRoles {
 		resp.Role = inv.Role
 		grants := inv.Grants
 		if grants == nil {

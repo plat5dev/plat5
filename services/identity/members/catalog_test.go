@@ -181,7 +181,7 @@ func documented(r catalogRoute) int {
 	switch {
 	case r.Method == "DELETE":
 		return 204
-	case r.Method == "POST" && (strings.HasSuffix(r.Upstream, "/restore") || strings.HasSuffix(r.Upstream, "/redeem")):
+	case r.Method == "POST" && (strings.HasSuffix(r.Upstream, "/restore") || strings.HasSuffix(r.Upstream, "/redeem") || strings.HasSuffix(r.Upstream, "/lookup")):
 		return 200
 	case r.Method == "POST":
 		return 201
@@ -263,8 +263,8 @@ func (e *edgeEnv) walkNode(admin, path, other, invited, role, deletedList string
 	id := e.want(200, admin, "GET", path, "").str("id")
 	e.want(200, admin, "PATCH", path, `{"display_name": "Renamed"}`)
 	e.want(200, admin, "GET", path+"/roles", "")
-	if m := e.want(200, admin, "GET", path+"/membership", ""); !slices.Contains(permissionsOf(m), "*") {
-		e.t.Fatalf("membership at %s: %v", path, m.body)
+	if m := e.want(200, admin, "GET", path+"/membership/bindings", ""); !slices.Contains(permissionsOf(m), "*") {
+		e.t.Fatalf("membership/bindings at %s: %v", path, m.body)
 	}
 
 	e.want(200, admin, "GET", path+"/bindings", "")
@@ -278,10 +278,31 @@ func (e *edgeEnv) walkNode(admin, path, other, invited, role, deletedList string
 	e.want(200, admin, "PATCH", path+"/service-accounts/"+sa, `{"name": "deploy"}`)
 	k := e.want(201, admin, "POST", path+"/service-accounts/"+sa+"/keys", `{}`).str("id")
 	e.want(200, admin, "GET", path+"/service-accounts/"+sa+"/keys", "")
+	e.want(200, admin, "PATCH", path+"/service-accounts/"+sa+"/keys/"+k, `{"name": "ci-key"}`)
 	e.want(204, admin, "DELETE", path+"/service-accounts/"+sa+"/keys/"+k, "")
 	e.want(204, admin, "DELETE", path+"/service-accounts/"+sa, "")
 
 	if isRoot {
+		e.want(200, admin, "GET", path+"/membership", "")
+		mk := e.want(201, admin, "POST", path+"/membership/keys", `{"name": "self-key"}`).str("id")
+		e.want(200, admin, "GET", path+"/membership/keys", "")
+		e.want(200, admin, "PATCH", path+"/membership/keys/"+mk, `{"name": "self-key-2"}`)
+		e.want(204, admin, "DELETE", path+"/membership/keys/"+mk, "")
+
+		e.want(200, admin, "GET", path+"/security-policy", "")
+		e.want(200, admin, "PATCH", path+"/security-policy", `{"allow_service_account_keys": true}`)
+
+		e.want(200, admin, "GET", path+"/roles/admin", "")
+
+		g := e.want(201, admin, "POST", path+"/groups", `{"name": "ops"}`).str("id")
+		e.want(200, admin, "GET", path+"/groups", "")
+		e.want(200, admin, "GET", path+"/groups/"+g, "")
+		e.want(200, admin, "PATCH", path+"/groups/"+g, `{"name": "platform"}`)
+		e.want(201, admin, "POST", path+"/groups/"+g+"/members", fmt.Sprintf(`{"member_id": %q}`, other))
+		e.want(200, admin, "GET", path+"/groups/"+g+"/members", "")
+		e.want(204, admin, "DELETE", path+"/groups/"+g+"/members/"+other, "")
+		e.want(204, admin, "DELETE", path+"/groups/"+g, "")
+
 		invite := fmt.Sprintf(`{"role": %q}`, role)
 		e.want(200, admin, "GET", path+"/invites", "")
 		i := e.want(201, admin, "POST", path+"/invites", invite).str("id")
@@ -301,7 +322,16 @@ func (e *edgeEnv) walkNode(admin, path, other, invited, role, deletedList string
 }
 
 func TestCatalogEveryUpstreamIsServed(t *testing.T) {
-	e := setupCatalog(t, nil)
+	e := setupCatalog(t, func(f map[string]any) {
+		f["custom_roles"] = map[string]any{
+			"permissions": map[string]any{
+				"project:read": map[string]any{
+					"description": "Read projects",
+					"bindable_at": []any{"organization", "project"},
+				},
+			},
+		}
+	})
 	org := e.want(201, "alice", "POST", "/orgs", `{"display_name": "Gruow", "slug": "gruow"}`).str("id")
 	project := e.want(201, "alice", "POST", "/orgs/gruow/projects", `{"display_name": "Gatheroom", "slug": "gatheroom"}`).str("id")
 	env := e.want(201, "alice", "POST", "/orgs/gruow/projects/gatheroom/envs", `{"display_name": "Prod", "slug": "prod"}`).str("id")
@@ -323,7 +353,18 @@ func TestCatalogEveryUpstreamIsServed(t *testing.T) {
 			t.Fatalf("members %v: no %s", members, m)
 		}
 	}
+	e.want(200, "alice", "GET", "/orgs/gruow/permissions", "")
+	cr := e.want(201, "alice", "POST", "/orgs/gruow/roles", `{"display_name": "Reporter", "permissions": ["project:read"], "bindable_at": ["project"]}`).str("id")
+	e.want(200, "alice", "PATCH", "/orgs/gruow/roles/"+cr, `{"display_name": "Project Reporter"}`)
+	e.want(204, "alice", "DELETE", "/orgs/gruow/roles/"+cr, "")
+
 	e.want(200, "alice", "GET", "/orgs/gruow/members/"+bob, "")
+	e.want(200, "alice", "POST", "/orgs/gruow/members/lookup", fmt.Sprintf(`{"member_ids":[%q]}`, bob))
+	e.want(200, "alice", "PATCH", "/orgs/gruow/members/"+bob+"/status", `{"status": "suspended"}`)
+	e.want(200, "alice", "PATCH", "/orgs/gruow/members/"+bob+"/status", `{"status": "active"}`)
+	bmk := e.want(201, "bob", "POST", "/orgs/gruow/membership/keys", `{"name": "bob-key"}`).str("id")
+	e.want(200, "alice", "GET", "/orgs/gruow/members/"+bob+"/keys", "")
+	e.want(204, "alice", "DELETE", "/orgs/gruow/members/"+bob+"/keys/"+bmk, "")
 	e.want(204, "alice", "DELETE", "/orgs/gruow/members/"+bob, "")
 	if got := e.want(200, "alice", "GET", "/orgs/gruow/members/"+bob, "").str("status"); got != "removed" {
 		t.Fatalf("bob: %s, want removed", got)
@@ -346,6 +387,7 @@ func TestCatalogEveryUpstreamIsServed(t *testing.T) {
 	}
 	k := e.want(201, "alice", "POST", "/user/keys", `{"name": "laptop"}`).str("id")
 	e.want(200, "alice", "GET", "/user/keys", "")
+	e.want(200, "alice", "PATCH", "/user/keys/"+k, `{"name": "laptop-2"}`)
 	e.want(204, "alice", "DELETE", "/user/keys/"+k, "")
 	e.want(204, "zed", "DELETE", "/user", "")
 

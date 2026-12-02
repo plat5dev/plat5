@@ -175,20 +175,43 @@ func (s *Store) CreateBinding(ctx context.Context, snap *feed.Snapshot, nodeID, 
 	})
 }
 
+// BindingsFilter narrows ListBindings by subject (at most one of MemberID or GroupID).
+type BindingsFilter struct {
+	Inherited bool
+	MemberID  string
+	GroupID   string
+}
+
 // ListBindings is the access list: every unexpired binding that counts at a
 // node, on it and on each ancestor, or with inherited false only its own.
-func (s *Store) ListBindings(ctx context.Context, snap *feed.Snapshot, nodeID string, inherited bool, limit int, startingAfter string) ([]*Binding, bool, error) {
+// Optional MemberID or GroupID narrows the list to direct bindings of one subject.
+func (s *Store) ListBindings(ctx context.Context, snap *feed.Snapshot, nodeID string, filter BindingsFilter, limit int, startingAfter string) ([]*Binding, bool, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "list_bindings", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
 	if !snap.ManagesRoles() {
 		return nil, false, op.Expected("disabled", ErrDisabled)
 	}
+	if filter.MemberID != "" && filter.GroupID != "" {
+		return nil, false, op.Expected("invalid", errors.FieldError("group_id", "Send either member_id or group_id, not both."))
+	}
+	if filter.MemberID != "" && !id.Valid(filter.MemberID) {
+		return nil, false, op.Expected("invalid", errors.FieldError("member_id", errors.FallbackValidation))
+	}
+	if filter.GroupID != "" && !id.Valid(filter.GroupID) {
+		return nil, false, op.Expected("invalid", errors.FieldError("group_id", errors.FallbackValidation))
+	}
 	if _, err := s.nodes.Get(ctx, nodeID); err != nil {
 		return nil, false, op.Reject(err, nodes.ErrNotFound)
 	}
-	rows, err := s.pool.Query(ctx, bindingSelect(`($2 OR b.node_id = $1) AND (b.expires_at IS NULL OR b.expires_at > $5) AND b.id > $3 ORDER BY b.id LIMIT $4`),
-		nodeID, inherited, startingAfter, limit+1, s.now().UTC())
+	rows, err := s.pool.Query(ctx, bindingSelect(`
+		($2 OR b.node_id = $1)
+		AND ($6 = '' OR b.member_id = $6)
+		AND ($7 = '' OR b.group_id = $7)
+		AND (b.expires_at IS NULL OR b.expires_at > $5)
+		AND b.id > $3
+		ORDER BY b.id LIMIT $4`),
+		nodeID, filter.Inherited, startingAfter, limit+1, s.now().UTC(), filter.MemberID, filter.GroupID)
 	if err != nil {
 		return nil, false, op.Fail(err)
 	}
@@ -355,14 +378,13 @@ func (s *Store) DeleteBinding(ctx context.Context, snap *feed.Snapshot, nodeID, 
 }
 
 // Membership is what one member holds at a node: its status, the unexpired
-// bindings that count for it there, and the permissions they grant.
-// Available when Plat5 manages roles (404 when an external authorizer is
-// configured without `roles`).
+// bindings that count for it there, and the permissions they grant (nil when
+// an external authorizer owns Layer C decisions).
 type Membership struct {
 	MemberID    string
 	Status      string
 	Bindings    []*Binding
-	Permissions []string
+	Permissions *[]string
 }
 
 // Membership is GET /nodes/{node_id}/memberships/{member_id}. The member must
@@ -408,34 +430,41 @@ func (s *Store) Membership(ctx context.Context, snap *feed.Snapshot, nodeID, mem
 		return nil, op.Fail(err)
 	}
 
-	perms := []string{}
-	if !m.Removed && !m.Suspended && !snap.ExternalAuthz() {
-		var chainLive, principalActive bool
-		err := tx.QueryRow(ctx, `
-			SELECT
-				NOT EXISTS (
-					SELECT 1 FROM node_ancestors a JOIN nodes an ON an.id = a.ancestor_id
-					WHERE a.node_id = $1 AND an.status <> 'active'
-				),
-				COALESCE((
-					SELECT p.status = 'active' AND (sn.id IS NULL OR sn.status = 'active')
-					FROM members m
-					JOIN principals p ON p.id = m.principal_id
-					LEFT JOIN nodes sn ON sn.id = p.node_id
-					WHERE m.id = $2
-				), false)
-		`, n.ID, m.ID).Scan(&chainLive, &principalActive)
-		if err != nil {
-			return nil, op.Fail(err)
-		}
-		if chainLive && principalActive {
-			held, heldCustom, err := access.HeldOnTargets(ctx, tx, snap, []access.MemberTarget{{MemberID: m.ID, NodeID: n.ID}}, false, now)
+	var permsPtr *[]string
+	if !snap.ExternalAuthz() {
+		perms := []string{}
+		if !m.Removed && !m.Suspended {
+			var chainLive, principalActive bool
+			err := tx.QueryRow(ctx, `
+				SELECT
+					NOT EXISTS (
+						SELECT 1 FROM node_ancestors a JOIN nodes an ON an.id = a.ancestor_id
+						WHERE a.node_id = $1 AND an.status <> 'active'
+					),
+					COALESCE((
+						SELECT p.status = 'active' AND (sn.id IS NULL OR sn.status = 'active')
+						FROM members m
+						JOIN principals p ON p.id = m.principal_id
+						LEFT JOIN nodes sn ON sn.id = p.node_id
+						WHERE m.id = $2
+					), false)
+			`, n.ID, m.ID).Scan(&chainLive, &principalActive)
 			if err != nil {
 				return nil, op.Fail(err)
 			}
-			perms = access.ResolveWithCustom(snap, held[0], heldCustom[0]).List()
+			if chainLive && principalActive {
+				held, heldCustom, err := access.HeldOnTargets(ctx, tx, snap, []access.MemberTarget{{MemberID: m.ID, NodeID: n.ID}}, false, now)
+				if err != nil {
+					return nil, op.Fail(err)
+				}
+				perms = access.ResolveWithCustom(snap, held[0], heldCustom[0]).List()
+				if perms == nil {
+					perms = []string{}
+				}
+			}
 		}
+		permsPtr = &perms
 	}
 	op.OK("ok")
-	return &Membership{MemberID: m.ID, Status: m.Status(), Bindings: bindings, Permissions: perms}, nil
+	return &Membership{MemberID: m.ID, Status: m.Status(), Bindings: bindings, Permissions: permsPtr}, nil
 }

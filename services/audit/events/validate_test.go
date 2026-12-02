@@ -55,18 +55,62 @@ func TestParseIntent(t *testing.T) {
 	if err != nil || final != nil {
 		t.Fatal(err, final)
 	}
+	if in.Source != SourceGateway || in.RequestID == nil || *in.RequestID != "7d6f1c2e-4b0a-4e8e-9a51-3f2b8c1d9e04" {
+		t.Fatalf("gateway metadata: %+v", in)
+	}
 	if !in.OccurredAt.Equal(time.Date(2026, 10, 8, 18, 30, 0, 123_000_000, time.UTC)) {
 		t.Fatalf("occurred_at is kept to the millisecond: %v", in.OccurredAt)
 	}
-	if *in.RootID != "01j9zx4k7m2p5q8r1s3t6v9w0y" || in.Nodes[1].Kind != "project" || *in.Actor.MemberID == "" ||
+	if *in.RootID != "01j9zx4k7m2p5q8r1s3t6v9w0y" || in.Nodes[1].Kind != "project" || in.Actor.Type != ActorMember || *in.Actor.MemberID == "" ||
 		in.Actor.UserID != nil || *in.Actor.KeyID != "01j9zx5c" || in.Params["binding_id"] == "" || *in.UserAgent != "curl/8.7.1" {
 		t.Fatalf("parsed: %+v", in)
 	}
 
 	in, _, err = ParseIntent("r", []byte(userIntent))
-	if err != nil || in.RootID != nil || len(in.Nodes) != 0 || in.Actor.MemberID != nil || *in.Actor.UserID != "01j9zx7u" ||
+	if err != nil || in.RootID != nil || len(in.Nodes) != 0 || in.Actor.Type != ActorUser || in.Actor.MemberID != nil || *in.Actor.UserID != "01j9zx7u" ||
 		in.Actor.KeyID != nil || in.UserAgent != nil {
 		t.Fatalf("a user route's intent: %+v %v", in, err)
+	}
+}
+
+func TestParseServiceEvent(t *testing.T) {
+	body := `{
+		"idempotency_key": "outbox-01ja2z6q",
+		"occurred_at": "2026-10-08T18:30:00.123456Z",
+		"service": "billing",
+		"action": "invoice.finalized",
+		"nodes": [{"kind": "organization", "id": "01o"}],
+		"actor": {"type": "system", "ref": "billing-worker"},
+		"details": {"amount_cents": 4200},
+		"created_id": "01inv"
+	}`
+	in, out, err := ParseServiceEvent([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.Source != SourceService || in.RequestID != nil || *in.IdempotencyKey != "outbox-01ja2z6q" ||
+		*in.Action != "invoice.finalized" || in.Service != "billing" || *in.RootID != "01o" ||
+		in.Actor.Type != ActorSystem || *in.Actor.Ref != "billing-worker" {
+		t.Fatalf("parsed service event: %+v", in)
+	}
+	if out.Outcome != OutcomeRecorded || out.Status != nil || *out.CreatedID != "01inv" || string(out.Details) != `{"amount_cents": 4200}` {
+		t.Fatalf("parsed service outcome: %+v", out)
+	}
+
+	for name, tc := range map[string]struct{ body, field string }{
+		"missing idempotency_key": {`{"occurred_at":"2026-10-08T18:30:00Z","service":"billing","action":"a","actor":{"type":"system"}}`, "idempotency_key"},
+		"missing action":          {`{"idempotency_key":"k1","occurred_at":"2026-10-08T18:30:00Z","service":"billing","actor":{"type":"system"}}`, "action"},
+		"bad actor type":          {`{"idempotency_key":"k1","occurred_at":"2026-10-08T18:30:00Z","service":"billing","action":"a","actor":{"type":"bot"}}`, "actor.type"},
+		"empty request_id":        {`{"idempotency_key":"k1","occurred_at":"2026-10-08T18:30:00Z","service":"billing","action":"a","actor":{"type":"support"},"request_id":""}`, "request_id"},
+		"non-object details":      {`{"idempotency_key":"k1","occurred_at":"2026-10-08T18:30:00Z","service":"billing","action":"a","actor":{"type":"system"},"details":[1]}`, "details"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := ParseServiceEvent([]byte(tc.body))
+			paths := fieldPaths(t, err)
+			if len(paths) != 1 || paths[0] != tc.field {
+				t.Fatalf("want %s, got %v", tc.field, paths)
+			}
+		})
 	}
 }
 
@@ -76,6 +120,7 @@ func TestParseIntentAcceptsWhatItCanStore(t *testing.T) {
 	for name, tc := range map[string]struct{ from, to string }{
 		"unknown fields":           {`"ip": "203.0.113.7",`, `"ip": "203.0.113.7", "region": "eu", "actor_v2": {"x": 1},`},
 		"far from now":             {`2026-10-08T18:30:00.123456Z`, `2019-01-01T00:00:00Z`},
+		"service account key":      {`"auth_type": "member_key"`, `"auth_type": "service_account_key"`},
 		"service account jwt":      {`"auth_type": "member_key"`, `"auth_type": "jwt"`},
 		"user key":                 {`"auth_type": "member_key"`, `"auth_type": "user_key"`},
 		"a new auth_type":          {`"member_key"`, `"mtls"`},

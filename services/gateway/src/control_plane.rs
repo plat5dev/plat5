@@ -19,7 +19,7 @@ use tokio::time::sleep;
 use tracing::{error, info, warn};
 
 use crate::auth::invalidations::InvalidationTracker;
-use crate::auth::parse_claim_path;
+use crate::auth::is_valid_claim_key;
 use crate::authorizer::{resolve_authorizer, AuthorizerDoc, AuthorizerSpec};
 use crate::kinds::{KindDoc, Kinds};
 use crate::metrics;
@@ -39,8 +39,8 @@ pub struct Snapshot {
     pub default_policies: Vec<Policy>,
     /// Deployment-wide external AuthZEN 1.0 authorizer, if configured.
     pub authorizer: Option<AuthorizerSpec>,
-    /// Dotted claim paths forwarded from JWTs to identity for per-root security policy checks.
-    pub policy_claims: Vec<(String, Vec<String>)>,
+    /// Logical claim names forwarded from JWTs to identity for per-root security policy checks.
+    pub policy_claims: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -379,18 +379,20 @@ pub fn build_with_authorizer(
     const MAX_POLICY_CLAIMS: usize = 32;
     let mut policy_claims = Vec::new();
     for item in &feed.policy_claims {
-        let parts = parse_claim_path(item);
-        if parts.is_empty() {
+        let key = item.trim();
+        if key.is_empty() {
             continue;
         }
-        let canonical = parts.join(".");
-        if !policy_claims.iter().any(|(name, _)| name == &canonical) {
+        if !is_valid_claim_key(key) {
+            return Err(format!("policy_claims: invalid claim key {key:?}"));
+        }
+        if !policy_claims.iter().any(|name| name == key) {
             if policy_claims.len() >= MAX_POLICY_CLAIMS {
                 return Err(format!(
                     "policy_claims: at most {MAX_POLICY_CLAIMS} claims allowed"
                 ));
             }
-            policy_claims.push((canonical, parts));
+            policy_claims.push(key.to_string());
         }
     }
     Ok(Snapshot {

@@ -139,7 +139,7 @@ func (s *Store) Create(ctx context.Context, snap *feed.Snapshot, in CreateInput)
 	if err != nil {
 		return nil, op.Reject(err, ErrNotFound)
 	}
-	if err := lifecycle.Record(ctx, tx, lifecycle.NodeEvent(lifecycle.TypeNodeCreated, n.Kind, n.ID, n.RootID)); err != nil {
+	if err := lifecycle.Record(ctx, tx, lifecycle.NodeEvent(lifecycle.TypeNodeCreated, n.Kind, n.ID, n.RootID, n.ParentID)); err != nil {
 		return nil, op.Fail(err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -479,7 +479,7 @@ func (s *Store) Delete(ctx context.Context, snap *feed.Snapshot, nodeID string) 
 		SET status = 'deleted', deleted_at = $2, purge_after = $3, deletion_id = $4, updated_at = $2
 		WHERE n.status = 'active'
 		  AND n.id IN (SELECT node_id FROM node_ancestors WHERE ancestor_id = $1)
-		RETURNING n.id, n.kind, n.root_id, (SELECT count(*) - 1 FROM node_ancestors WHERE node_id = n.id)
+		RETURNING n.id, n.kind, n.parent_id, n.root_id, (SELECT count(*) - 1 FROM node_ancestors WHERE node_id = n.id)
 	`, n.ID, now, now.Add(snap.DeletionGrace), id.New())
 	if err != nil {
 		return false, op.Fail(err)
@@ -510,6 +510,7 @@ func (s *Store) Delete(ctx context.Context, snap *feed.Snapshot, nodeID string) 
 // changedNode is one node a cascade changed, for its event.
 type changedNode struct {
 	id, kind, rootID string
+	parentID         *string
 	depth            int
 }
 
@@ -591,12 +592,8 @@ func (s *Store) Restore(ctx context.Context, nodeID string) (*Node, bool, error)
 // coming back with it, so nothing live ever sits under a deleted node.
 // topParent is the restored node's parent, live, or nil for a root.
 func (s *Store) restoreTopDown(ctx context.Context, tx pgx.Tx, rows pgx.Rows, topParent *string) ([]changedNode, error) {
-	type cand struct {
-		changedNode
-		parentID *string
-	}
-	cands, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (cand, error) {
-		var c cand
+	cands, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (changedNode, error) {
+		var c changedNode
 		err := r.Scan(&c.id, &c.kind, &c.rootID, &c.parentID, &c.depth)
 		return c, err
 	})
@@ -614,7 +611,7 @@ func (s *Store) restoreTopDown(ctx context.Context, tx pgx.Tx, rows pgx.Rows, to
 			continue
 		}
 		live[c.id] = true
-		restored = append(restored, c.changedNode)
+		restored = append(restored, c)
 		ids = append(ids, c.id)
 	}
 	if len(ids) == 0 {
@@ -731,7 +728,7 @@ func (s *Store) purgeTree(ctx context.Context, rootID string, now time.Time) (in
 			SELECT a.node_id FROM node_ancestors a JOIN nodes due ON due.id = a.ancestor_id
 			WHERE due.root_id = $1 AND due.status = 'deleted' AND due.purge_after <= $2
 		)
-		RETURNING n.id, n.kind, n.root_id, (SELECT count(*) - 1 FROM node_ancestors WHERE node_id = n.id)
+		RETURNING n.id, n.kind, n.parent_id, n.root_id, (SELECT count(*) - 1 FROM node_ancestors WHERE node_id = n.id)
 	`, rootID, now, now)
 	if err != nil {
 		return 0, err
@@ -755,17 +752,25 @@ func (s *Store) purgeTree(ctx context.Context, rootID string, now time.Time) (in
 		return 0, err
 	}
 
-	var removedIDs []string
+	type removedMember struct {
+		id         string
+		memberType string
+	}
+	var removed []removedMember
 	removeMembers := func(sql string, args ...any) error {
 		r, err := tx.Query(ctx, sql, args...)
 		if err != nil {
 			return err
 		}
-		got, err := pgx.CollectRows(r, pgx.RowTo[string])
+		got, err := pgx.CollectRows(r, func(row pgx.CollectableRow) (removedMember, error) {
+			var rm removedMember
+			err := row.Scan(&rm.id, &rm.memberType)
+			return rm, err
+		})
 		if err != nil {
 			return err
 		}
-		removedIDs = append(removedIDs, got...)
+		removed = append(removed, got...)
 		return nil
 	}
 
@@ -774,7 +779,7 @@ func (s *Store) purgeTree(ctx context.Context, rootID string, now time.Time) (in
 		UPDATE members m SET removed_at = $2, suspended_at = NULL
 		FROM principals p
 		WHERE p.id = m.principal_id AND p.node_id = ANY($1) AND m.removed_at IS NULL
-		RETURNING m.id
+		RETURNING m.id, m.member_type
 	`, ids, now); err != nil {
 		return 0, err
 	}
@@ -782,13 +787,21 @@ func (s *Store) purgeTree(ctx context.Context, rootID string, now time.Time) (in
 		if err := removeMembers(`
 			UPDATE members m SET removed_at = $2, suspended_at = NULL
 			WHERE m.root_id = $1 AND m.removed_at IS NULL
-			RETURNING m.id
+			RETURNING m.id, m.member_type
 		`, rootID, now); err != nil {
 			return 0, err
 		}
 	}
+	removedIDs := make([]string, len(removed))
+	for i, rm := range removed {
+		removedIDs[i] = rm.id
+	}
 	if len(removedIDs) > 0 {
-		mkRows, err := tx.Query(ctx, `SELECT id FROM member_api_keys WHERE member_id = ANY($1) AND revoked_at IS NULL`, removedIDs)
+		mkRows, err := tx.Query(ctx, `
+			SELECT id FROM member_api_keys WHERE member_id = ANY($1) AND revoked_at IS NULL
+			UNION ALL
+			SELECT id FROM service_account_api_keys WHERE member_id = ANY($1) AND revoked_at IS NULL
+		`, removedIDs)
 		if err != nil {
 			return 0, err
 		}
@@ -798,6 +811,9 @@ func (s *Store) purgeTree(ctx context.Context, rootID string, now time.Time) (in
 		}
 		invs = appendUniqueKeyInvalidations(invs, mkIDs)
 		if _, err := tx.Exec(ctx, `DELETE FROM member_api_keys WHERE member_id = ANY($1)`, removedIDs); err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM service_account_api_keys WHERE member_id = ANY($1)`, removedIDs); err != nil {
 			return 0, err
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM group_members WHERE member_id = ANY($1)`, removedIDs); err != nil {
@@ -825,13 +841,13 @@ func (s *Store) purgeTree(ctx context.Context, rootID string, now time.Time) (in
 		return 0, err
 	}
 
-	sort.Strings(removedIDs)
-	events := make([]lifecycle.Event, 0, len(purged)+len(removedIDs))
+	sort.Slice(removed, func(i, j int) bool { return removed[i].id < removed[j].id })
+	events := make([]lifecycle.Event, 0, len(purged)+len(removed))
 	for _, n := range purged {
-		events = append(events, lifecycle.NodeEvent(lifecycle.TypeNodePurged, n.kind, n.id, n.rootID))
+		events = append(events, lifecycle.NodeEvent(lifecycle.TypeNodePurged, n.kind, n.id, n.rootID, n.parentID))
 	}
-	for _, mid := range removedIDs {
-		events = append(events, lifecycle.MemberEvent(lifecycle.TypeMemberRemoved, mid, rootID))
+	for _, rm := range removed {
+		events = append(events, lifecycle.MemberEvent(lifecycle.TypeMemberRemoved, rm.id, rm.memberType, rootID))
 	}
 	invHead, err := lifecycle.RecordCommit(ctx, tx, events, invs)
 	if err != nil {
@@ -948,7 +964,7 @@ func LockTrees(ctx context.Context, tx pgx.Tx, rootIDs []string) error {
 func collectChanged(rows pgx.Rows) ([]changedNode, error) {
 	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (changedNode, error) {
 		var c changedNode
-		err := r.Scan(&c.id, &c.kind, &c.rootID, &c.depth)
+		err := r.Scan(&c.id, &c.kind, &c.parentID, &c.rootID, &c.depth)
 		return c, err
 	})
 	sortChanged(out)
@@ -971,7 +987,7 @@ func nodeInvalidations(ctx context.Context, tx pgx.Tx, rootID string, changed []
 		nodeIDs[i] = c.id
 	}
 	rows, err := tx.Query(ctx, `
-		SELECT k.id FROM member_api_keys k
+		SELECT k.id FROM service_account_api_keys k
 		JOIN members m ON m.id = k.member_id
 		JOIN principals p ON p.id = m.principal_id
 		WHERE p.kind = 'service_account' AND p.node_id = ANY($1) AND k.revoked_at IS NULL
@@ -1011,7 +1027,7 @@ func appendUniqueKeyInvalidations(invs []lifecycle.Invalidation, keyIDs []string
 func recordNodeCommit(ctx context.Context, tx pgx.Tx, typ string, nodes []changedNode, invs []lifecycle.Invalidation) (int64, error) {
 	events := make([]lifecycle.Event, len(nodes))
 	for i, n := range nodes {
-		events[i] = lifecycle.NodeEvent(typ, n.kind, n.id, n.rootID)
+		events[i] = lifecycle.NodeEvent(typ, n.kind, n.id, n.rootID, n.parentID)
 	}
 	return lifecycle.RecordCommit(ctx, tx, events, invs)
 }

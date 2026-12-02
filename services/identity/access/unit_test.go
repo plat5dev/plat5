@@ -172,10 +172,11 @@ func TestReadResourceSearchValidation(t *testing.T) {
 		"resource": {"type": "project", "id": "ignored"},
 		"scope": {"node_id": %q},
 		"page": {"limit": 25, "token": %q},
+		"options": {"allow_wildcard": true},
 		"context": {"extra": true}
 	}`, uid, uid, uid))
 	if in.MemberID != uid || in.Permission != "project:read" || in.Kind != "project" ||
-		in.ScopeNodeID != uid || in.Limit != 25 || in.After != uid {
+		in.ScopeNodeID != uid || in.Limit != 25 || in.After != uid || !in.AllowWildcard {
 		t.Fatalf("parsed %+v", in)
 	}
 
@@ -193,6 +194,7 @@ func TestReadResourceSearchValidation(t *testing.T) {
 		{"limit zero", fmt.Sprintf(`{"subject":{"type":"member","id":%q},"action":{"name":"a"},"resource":{"type":"project"},"page":{"limit":0}}`, uid), "page.limit"},
 		{"limit too high", fmt.Sprintf(`{"subject":{"type":"member","id":%q},"action":{"name":"a"},"resource":{"type":"project"},"page":{"limit":1001}}`, uid), "page.limit"},
 		{"bad page token", fmt.Sprintf(`{"subject":{"type":"member","id":%q},"action":{"name":"a"},"resource":{"type":"project"},"page":{"token":"not-ulid"}}`, uid), "page.token"},
+		{"bad allow_wildcard", fmt.Sprintf(`{"subject":{"type":"member","id":%q},"action":{"name":"a"},"resource":{"type":"project"},"options":{"allow_wildcard":"yes"}}`, uid), "options.allow_wildcard"},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -211,7 +213,7 @@ func TestReadResourceSearchValidation(t *testing.T) {
 func TestAdmitResponseAlwaysIncludesEveryField(t *testing.T) {
 	// The gateway requires every AdmitResponse field to be present on the wire,
 	// even when nil (it treats a missing key as identity failing with 503).
-	raw, err := json.Marshal(admitResponse(&Admitted{Valid: true, UserID: "01u", KeyType: KeyTypeUser, UserCredential: true}))
+	raw, err := json.Marshal(admitResponse(&Admitted{Valid: true, UserID: "01u", KeyType: KeyTypeUser, JWTAuthenticated: false}))
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
@@ -223,7 +225,7 @@ func TestAdmitResponseAlwaysIncludesEveryField(t *testing.T) {
 		"valid",
 		"key_id",
 		"key_type",
-		"user_credential",
+		"jwt_authenticated",
 		"allowed_cidrs",
 		"root_allowed_cidrs",
 		"nodes",
@@ -232,7 +234,7 @@ func TestAdmitResponseAlwaysIncludesEveryField(t *testing.T) {
 		"user_id",
 		"permissions",
 		"roles",
-		"credential_scopes",
+		"credential_permissions",
 		"rate_limit_tier",
 		"expires_at",
 		"invalidation_seq",
@@ -242,12 +244,12 @@ func TestAdmitResponseAlwaysIncludesEveryField(t *testing.T) {
 			t.Errorf("AdmitResponse JSON missing required key %q: %s", key, string(raw))
 		}
 	}
-	if m["key_type"] != KeyTypeUser || m["user_credential"] != true {
-		t.Errorf("unexpected key_type/user_credential: %s", string(raw))
+	if m["key_type"] != KeyTypeUser || m["jwt_authenticated"] != false {
+		t.Errorf("unexpected key_type/jwt_authenticated: %s", string(raw))
 	}
 }
 
-func TestIsUserCredential(t *testing.T) {
+func TestIsUnnarrowedUserCredential(t *testing.T) {
 	cases := []struct {
 		name string
 		p    admitPrincipal
@@ -272,8 +274,8 @@ func TestIsUserCredential(t *testing.T) {
 			want: true,
 		},
 		{
-			name: "scope-narrowed personal user_key",
-			p:    admitPrincipal{kind: principalUser, userID: "01u", keyID: "01k", keyType: KeyTypeUser, scopes: []string{"project:read"}},
+			name: "permission-narrowed personal user_key",
+			p:    admitPrincipal{kind: principalUser, userID: "01u", keyID: "01k", keyType: KeyTypeUser, allowedPermissions: []string{"project:read"}},
 			want: false,
 		},
 		{
@@ -287,15 +289,15 @@ func TestIsUserCredential(t *testing.T) {
 			want: false,
 		},
 		{
-			name: "service account member_key",
-			p:    admitPrincipal{kind: "service_account", memberID: "01m", keyID: "01k", keyType: KeyTypeMember},
+			name: "service account key",
+			p:    admitPrincipal{kind: "service_account", memberID: "01m", keyID: "01k", keyType: KeyTypeServiceAccount},
 			want: false,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := isUserCredential(&tc.p, tc.idp); got != tc.want {
-				t.Fatalf("isUserCredential() = %v, want %v", got, tc.want)
+			if got := isUnnarrowedUserCredential(&tc.p, tc.idp); got != tc.want {
+				t.Fatalf("isUnnarrowedUserCredential() = %v, want %v", got, tc.want)
 			}
 		})
 	}

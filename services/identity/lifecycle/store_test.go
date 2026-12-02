@@ -58,10 +58,11 @@ func TestRecordAndList(t *testing.T) {
 	if head, err := store.Head(ctx); err != nil || head != 0 {
 		t.Fatalf("empty head: %d %v", head, err)
 	}
+	parent := n1
 	record(t, pool,
-		NodeEvent(TypeNodeCreated, "organization", n1, n1),
-		NodeEvent(TypeNodePurged, "project", n2, n1),
-		MemberEvent(TypeMemberRemoved, m1, n1),
+		NodeEvent(TypeNodeCreated, "organization", n1, n1, nil),
+		NodeEvent(TypeNodePurged, "project", n2, n1, &parent),
+		MemberEvent(TypeMemberRemoved, m1, "user", n1),
 		UserCreated(u1),
 		UserDeleted(u2),
 	)
@@ -71,14 +72,14 @@ func TestRecordAndList(t *testing.T) {
 	if err != nil || !slices.Equal(ids(page), []int64{1, 2}) || !more {
 		t.Fatalf("page 1: %v %v %v", ids(page), more, err)
 	}
-	if p := page[1]; p.Type != TypeNodePurged || *p.Kind != "project" || *p.NodeID != n2 || *p.RootID != n1 || p.MemberID != nil || p.UserID != nil {
+	if p := page[1]; p.Type != TypeNodePurged || *p.Kind != "project" || *p.NodeID != n2 || p.ParentID == nil || *p.ParentID != n1 || *p.RootID != n1 || p.MemberID != nil || p.UserID != nil {
 		t.Fatalf("node event: %+v", p)
 	}
 	rest, more, err := store.List(ctx, 2, 50, nil)
 	if err != nil || !slices.Equal(ids(rest), []int64{3, 4, 5}) || more {
 		t.Fatalf("page 2: %v %v %v", ids(rest), more, err)
 	}
-	if m := rest[0]; m.Type != TypeMemberRemoved || m.Kind != nil || m.NodeID != nil || *m.MemberID != m1 || *m.RootID != n1 || m.UserID != nil {
+	if m := rest[0]; m.Type != TypeMemberRemoved || m.Kind != nil || m.NodeID != nil || *m.MemberID != m1 || m.MemberType == nil || *m.MemberType != "user" || *m.RootID != n1 || m.UserID != nil {
 		t.Fatalf("member event: %+v", m)
 	}
 	if u := rest[2]; u.Type != TypeUserDeleted || *u.UserID != u2 || u.RootID != nil || u.MemberID != nil || u.NodeID != nil {
@@ -117,22 +118,24 @@ func TestEventChecks(t *testing.T) {
 	ctx := context.Background()
 	s := func(v string) *string { return &v }
 	bad := map[string]Event{
-		"unknown type":          {Type: "node.moved", Kind: s("project"), NodeID: s(n1), RootID: s(n1)},
-		"node without kind":     {Type: TypeNodeCreated, NodeID: s(n1), RootID: s(n1)},
-		"node without node_id":  {Type: TypeNodeCreated, Kind: s("project"), RootID: s(n1)},
-		"node without root_id":  {Type: TypeNodeCreated, Kind: s("project"), NodeID: s(n1)},
-		"node with a member":    {Type: TypeNodeCreated, Kind: s("project"), NodeID: s(n1), RootID: s(n1), MemberID: s(m1)},
-		"node with a user id":   {Type: TypeNodeCreated, Kind: s("project"), NodeID: s(n1), RootID: s(n1), UserID: s(u1)},
-		"member without member": {Type: TypeMemberCreated, RootID: s(n1)},
-		"member without root":   {Type: TypeMemberCreated, MemberID: s(m1)},
-		"member with a kind":    {Type: TypeMemberCreated, MemberID: s(m1), RootID: s(n1), Kind: s("project")},
-		"member with a node_id": {Type: TypeMemberCreated, MemberID: s(m1), RootID: s(n1), NodeID: s(n1)},
-		"member with a user id": {Type: TypeMemberRemoved, MemberID: s(m1), RootID: s(n1), UserID: s(u1)},
-		"user without user id":  {Type: TypeUserCreated},
-		"user with a root":      {Type: TypeUserDeleted, UserID: s(u1), RootID: s(n1)},
-		"user with a member":    {Type: TypeUserDeleted, UserID: s(u1), MemberID: s(m1)},
-		"user with a node":      {Type: TypeUserDeleted, UserID: s(u1), NodeID: s(n1)},
-		"user with a kind":      {Type: TypeUserDeleted, UserID: s(u1), Kind: s("project")},
+		"unknown type":               {Type: "node.moved", Kind: s("project"), NodeID: s(n1), RootID: s(n1)},
+		"node without kind":          {Type: TypeNodeCreated, NodeID: s(n1), RootID: s(n1)},
+		"node without node_id":       {Type: TypeNodeCreated, Kind: s("project"), RootID: s(n1)},
+		"node without root_id":       {Type: TypeNodeCreated, Kind: s("project"), NodeID: s(n1)},
+		"node with a member":         {Type: TypeNodeCreated, Kind: s("project"), NodeID: s(n1), RootID: s(n1), MemberID: s(m1)},
+		"node with a user id":        {Type: TypeNodeCreated, Kind: s("project"), NodeID: s(n1), RootID: s(n1), UserID: s(u1)},
+		"member without member":      {Type: TypeMemberCreated, MemberType: s("user"), RootID: s(n1)},
+		"member without member_type": {Type: TypeMemberCreated, MemberID: s(m1), RootID: s(n1)},
+		"member bad member_type":     {Type: TypeMemberCreated, MemberID: s(m1), MemberType: s("bot"), RootID: s(n1)},
+		"member without root":        {Type: TypeMemberCreated, MemberID: s(m1), MemberType: s("user")},
+		"member with a kind":         {Type: TypeMemberCreated, MemberID: s(m1), MemberType: s("user"), RootID: s(n1), Kind: s("project")},
+		"member with a node_id":      {Type: TypeMemberCreated, MemberID: s(m1), MemberType: s("user"), RootID: s(n1), NodeID: s(n1)},
+		"member with a user id":      {Type: TypeMemberRemoved, MemberID: s(m1), MemberType: s("user"), RootID: s(n1), UserID: s(u1)},
+		"user without user id":       {Type: TypeUserCreated},
+		"user with a root":           {Type: TypeUserDeleted, UserID: s(u1), RootID: s(n1)},
+		"user with a member":         {Type: TypeUserDeleted, UserID: s(u1), MemberID: s(m1)},
+		"user with a node":           {Type: TypeUserDeleted, UserID: s(u1), NodeID: s(n1)},
+		"user with a kind":           {Type: TypeUserDeleted, UserID: s(u1), Kind: s("project")},
 	}
 	for name, e := range bad {
 		tx, err := pool.Begin(ctx)
@@ -146,10 +149,15 @@ func TestEventChecks(t *testing.T) {
 		}
 	}
 	// The constructors' events all pass.
+	parent := n1
 	record(t, pool,
-		NodeEvent(TypeNodeDeleted, "project", n2, n1),
-		MemberEvent(TypeMemberCreated, m1, n1),
+		NodeEvent(TypeNodeDeleted, "project", n2, n1, &parent),
+		MemberEvent(TypeMemberCreated, m1, "user", n1),
+		MemberEvent(TypeMemberSuspended, m1, "user", n1),
+		MemberEvent(TypeMemberReactivated, m1, "user", n1),
 		UserCreated(u1),
+		UserSuspended(u1),
+		UserReactivated(u1),
 	)
 }
 
@@ -171,7 +179,7 @@ func TestConcurrentWritersLeaveNoGap(t *testing.T) {
 		defer tx.Rollback(ctx)
 		// An account deletion's shape: member events, then the user event.
 		for range 1 + rand.IntN(3) {
-			if err := Record(ctx, tx, MemberEvent(TypeMemberRemoved, m1, n1)); err != nil {
+			if err := Record(ctx, tx, MemberEvent(TypeMemberRemoved, m1, "user", n1)); err != nil {
 				return err
 			}
 		}
@@ -274,7 +282,7 @@ func TestWaitWakesOnCommit(t *testing.T) {
 
 	go func() {
 		time.Sleep(100 * time.Millisecond)
-		if err := write(pool, NodeEvent(TypeNodeCreated, "organization", n1, n1), UserDeleted(u1)); err != nil {
+		if err := write(pool, NodeEvent(TypeNodeCreated, "organization", n1, n1, nil), UserDeleted(u1)); err != nil {
 			t.Error(err)
 		}
 	}()

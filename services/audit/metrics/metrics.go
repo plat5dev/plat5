@@ -25,14 +25,15 @@ const (
 )
 
 var (
-	initOnce        sync.Once
-	requestDuration *prometheus.HistogramVec
-	requestsTotal   *prometheus.CounterVec
-	intentsTotal    *prometheus.CounterVec
-	outcomesTotal   *prometheus.CounterVec
-	dbOpsTotal      *prometheus.CounterVec
-	dbOpsErrors     *prometheus.CounterVec
-	dbOpsDuration   *prometheus.HistogramVec
+	initOnce           sync.Once
+	requestDuration    *prometheus.HistogramVec
+	requestsTotal      *prometheus.CounterVec
+	intentsTotal       *prometheus.CounterVec
+	serviceEventsTotal *prometheus.CounterVec
+	outcomesTotal      *prometheus.CounterVec
+	dbOpsTotal         *prometheus.CounterVec
+	dbOpsErrors        *prometheus.CounterVec
+	dbOpsDuration      *prometheus.HistogramVec
 )
 
 // Init registers service metrics on the default Prometheus registry.
@@ -53,6 +54,11 @@ func Init() {
 		intentsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "audit_intents_total",
 			Help: "Audit intents by result (created, or existing for a retry)",
+		}, []string{"result"})
+
+		serviceEventsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "audit_service_events_total",
+			Help: "Opt-in service audit events by result (created, or existing for a retry)",
 		}, []string{"result"})
 
 		outcomesTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -82,6 +88,7 @@ func Init() {
 			requestDuration,
 			requestsTotal,
 			intentsTotal,
+			serviceEventsTotal,
 			outcomesTotal,
 			dbOpsTotal,
 			dbOpsErrors,
@@ -110,6 +117,11 @@ func ObserveRequest(route, method string, status int, duration time.Duration) {
 func RecordIntent(result string) {
 	Init()
 	intentsTotal.WithLabelValues(result).Inc()
+}
+
+func RecordServiceEvent(result string) {
+	Init()
+	serviceEventsTotal.WithLabelValues(result).Inc()
 }
 
 func RecordOutcome(result string) {

@@ -61,14 +61,18 @@ const BACKGROUND_BACKOFF: &[Duration] = &[
     Duration::from_secs(60),
 ];
 
-/// Whose credential was admitted, and which credential: the member on a kind
-/// route, the user on a user route. A JWT has no key id.
+/// Whose credential was admitted, and which credential: `"member"` on a kind
+/// route, `"user"` on a user route. A JWT has no key id.
 #[derive(Debug, Clone, Serialize)]
 pub struct Actor {
+    #[serde(rename = "type")]
+    pub r#type: &'static str,
     pub member_id: Option<String>,
     pub user_id: Option<String>,
     pub auth_type: &'static str,
     pub key_id: Option<String>,
+    #[serde(rename = "ref")]
+    pub actor_ref: Option<String>,
 }
 
 /// Everything the gateway knows before forward. `request_id` is in the URL.
@@ -741,8 +745,8 @@ mod tests {
             serde_json::json!({
                 "occurred_at": tree.occurred_at,
                 "nodes": [{ "kind": "organization", "id": "01o" }, { "kind": "project", "id": "01p" }],
-                "actor": { "member_id": "01m", "user_id": null,
-                           "auth_type": "member_key", "key_id": "01k" },
+                "actor": { "type": "member", "member_id": "01m", "user_id": null,
+                           "auth_type": "member_key", "key_id": "01k", "ref": null },
                 "service": "s", "method": "PATCH",
                 "route": "/orgs/{organization}/projects/{project}/bindings/{binding_id}",
                 "params": { "binding_id": "01b" }, "ip": "127.0.0.1", "user_agent": null
@@ -753,10 +757,12 @@ mod tests {
         let user_intent = Intent {
             nodes: vec![],
             actor: Actor {
+                r#type: "user",
                 member_id: None,
                 user_id: Some("01u".into()),
                 auth_type: "jwt",
                 key_id: None,
+                actor_ref: None,
             },
             ..intent()
         };
@@ -764,8 +770,8 @@ mod tests {
         assert_eq!(v["nodes"], serde_json::json!([]));
         assert_eq!(
             v["actor"],
-            serde_json::json!({ "member_id": null, "user_id": "01u",
-                                "auth_type": "jwt", "key_id": null })
+            serde_json::json!({ "type": "user", "member_id": null, "user_id": "01u",
+                                "auth_type": "jwt", "key_id": null, "ref": null })
         );
 
         let rejected = Rejected {
@@ -844,10 +850,12 @@ mod tests {
                 id: "01o".into(),
             }],
             actor: Actor {
+                r#type: "member",
                 member_id: Some("01m".into()),
                 user_id: None,
                 auth_type: "member_key",
                 key_id: Some("01k".into()),
+                actor_ref: None,
             },
             service: "s".into(),
             method: "POST".into(),

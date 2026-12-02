@@ -16,7 +16,7 @@ import (
 // table (docs/concepts/access.md#how-a-request-is-decided).
 
 // admitFields is every field of every answer.
-var admitFields = []string{"valid", "key_id", "key_type", "user_credential", "allowed_cidrs", "root_allowed_cidrs", "nodes", "member_id", "user_id", "permissions", "invalidation_seq", "config_revision"}
+var admitFields = []string{"valid", "key_id", "key_type", "jwt_authenticated", "allowed_cidrs", "root_allowed_cidrs", "nodes", "member_id", "user_id", "permissions", "credential_permissions", "invalidation_seq", "config_revision"}
 
 // gatewayStatus is what the gateway answers for an admit response on a route
 // requiring need (nil on a user route, "any_member" for any member).
@@ -150,7 +150,7 @@ func TestAdmit(t *testing.T) {
 	}
 
 	var saKeyID string
-	if err := e.pool.QueryRow(e.ctx, `SELECT id FROM member_api_keys WHERE key_hash = $1`, secret.Hash(saKey)).Scan(&saKeyID); err != nil {
+	if err := e.pool.QueryRow(e.ctx, `SELECT id FROM service_account_api_keys WHERE key_hash = $1`, secret.Hash(saKey)).Scan(&saKeyID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -414,8 +414,8 @@ func TestAdmitMemberAndUserKeys(t *testing.T) {
 
 	bobUserKey := e.userKey(bobUserID)
 	bobNarrowedUserKey, err := e.members.CreateUserKey(e.ctx, bobUserID, members.UserKeyCreate{
-		Name:   "narrowed",
-		Scopes: []string{"project:read"},
+		Name:               "narrowed",
+		AllowedPermissions: []string{"project:read"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -426,35 +426,35 @@ func TestAdmitMemberAndUserKeys(t *testing.T) {
 	webChain := []string{"organization", "gruow", "folder", "apps", "project", "web"}
 	otherChain := []string{"organization", "other"}
 
-	// 1. Un-narrowed personal user_key: key_type="user_key", user_credential=true on user & org routes.
+	// 1. Un-narrowed personal user_key: key_type="user_key", jwt_authenticated=false on user & org routes.
 	r := e.admit(keyBody(bobUserKey))
-	if r.body["valid"] != true || r.body["key_type"] != "user_key" || r.body["user_credential"] != true || r.body["user_id"] != bobUserID {
+	if r.body["valid"] != true || r.body["key_type"] != "user_key" || r.body["jwt_authenticated"] != false || r.body["user_id"] != bobUserID {
 		t.Fatalf("unrestricted personal user key on user route: %v", r.body)
 	}
 	r = e.admit(keyBody(bobUserKey, webChain...))
-	if r.body["valid"] != true || r.body["key_type"] != "user_key" || r.body["user_credential"] != true || r.body["member_id"] != bobGruowM {
+	if r.body["valid"] != true || r.body["key_type"] != "user_key" || r.body["jwt_authenticated"] != false || r.body["member_id"] != bobGruowM {
 		t.Fatalf("unrestricted personal user key on org route: %v", r.body)
 	}
 
-	// 2. Scope-narrowed personal user_key: key_type="user_key", user_credential=false, refused on user route.
+	// 2. Permission-narrowed personal user_key: key_type="user_key", refused on user route.
 	r = e.admit(keyBody(bobNarrowedUserKey.Secret))
-	if r.body["valid"] != true || r.body["key_type"] != "user_key" || r.body["user_credential"] != false || r.body["user_id"] != nil {
+	if r.body["valid"] != true || r.body["key_type"] != "user_key" || r.body["jwt_authenticated"] != false || r.body["user_id"] != nil {
 		t.Fatalf("narrowed personal user key on user route: %v", r.body)
 	}
 	r = e.admit(keyBody(bobNarrowedUserKey.Secret, webChain...))
-	if r.body["valid"] != true || r.body["key_type"] != "user_key" || r.body["user_credential"] != false || r.body["member_id"] != bobGruowM {
+	if r.body["valid"] != true || r.body["key_type"] != "user_key" || r.body["jwt_authenticated"] != false || r.body["member_id"] != bobGruowM {
 		t.Fatalf("narrowed personal user key on org route: %v", r.body)
 	}
 
-	// 3. Org-scoped user member_key: key_type="member_key", user_credential=false, admitted in own org,
+	// 3. Org-scoped user member_key: key_type="member_key", admitted in own org,
 	//    denied on user routes and denied cross-org (even though bob is a member of other).
 	r = e.admit(keyBody(bobMemberKey, webChain...))
-	if r.body["valid"] != true || r.body["key_type"] != "member_key" || r.body["user_credential"] != false ||
+	if r.body["valid"] != true || r.body["key_type"] != "member_key" || r.body["jwt_authenticated"] != false ||
 		r.body["member_id"] != bobGruowM || r.body["member_type"] != "user" {
 		t.Fatalf("user member key in own org: %v", r.body)
 	}
 	r = e.admit(keyBody(bobMemberKey))
-	if gatewayStatus(r, nil) != 403 || r.body["key_type"] != "member_key" || r.body["user_credential"] != false || r.body["user_id"] != nil {
+	if gatewayStatus(r, nil) != 403 || r.body["key_type"] != "member_key" || r.body["jwt_authenticated"] != false || r.body["user_id"] != nil {
 		t.Fatalf("user member key on user route: %v", r.body)
 	}
 	r = e.admit(keyBody(bobMemberKey, otherChain...))
@@ -462,11 +462,11 @@ func TestAdmitMemberAndUserKeys(t *testing.T) {
 		t.Fatalf("user member key cross-org must be denied: %v", r.body)
 	}
 
-	// 4. Service account member_key: key_type="member_key", user_credential=false, member_type="service_account".
+	// 4. Service account key: key_type="service_account_key", member_type="service_account".
 	r = e.admit(keyBody(saKey, webChain...))
-	if r.body["valid"] != true || r.body["key_type"] != "member_key" || r.body["user_credential"] != false ||
+	if r.body["valid"] != true || r.body["key_type"] != "service_account_key" || r.body["jwt_authenticated"] != false ||
 		r.body["member_id"] != saM || r.body["member_type"] != "service_account" {
-		t.Fatalf("service account member key: %v", r.body)
+		t.Fatalf("service account key: %v", r.body)
 	}
 
 	// 5. allow_member_keys: false blocks user member keys while keeping service account keys working.

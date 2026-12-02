@@ -34,6 +34,11 @@ func (h *Handler) CreateChild(c fiber.Ctx) error {
 	return h.store.nodes.Respond(c, fiber.StatusCreated, n)
 }
 
+type CreateRootResponse struct {
+	nodes.NodeResponse
+	CreatorMemberID *string `json:"creator_member_id,omitempty"`
+}
+
 func (h *Handler) CreateRoot(c fiber.Ctx) error {
 	var req CreateNodeRequest
 	if err := httpx.Body(c, &req); err != nil {
@@ -45,13 +50,22 @@ func (h *Handler) CreateRoot(c fiber.Ctx) error {
 		return mapErr(c, err, "failed to create root", "node", "")
 	}
 	d := auditx.Details{"node_id": n.ID}
+	var creatorMemberID *string
 	if memberID != "" {
 		d["member_id"] = memberID
 		auditx.SetNamed(c, []string{n.ID}, memberID)
+		creatorMemberID = &memberID
 	}
 	auditx.Set(c, d)
 	auditx.SetCreated(c, n.ID)
-	return h.store.nodes.Respond(c, fiber.StatusCreated, n)
+	presented, err := h.store.nodes.Present(c.Context(), n)
+	if err != nil {
+		return httpx.MapDB(c.Context(), err, "failed to read node", httpx.DBErr{})
+	}
+	return c.Status(fiber.StatusCreated).JSON(CreateRootResponse{
+		NodeResponse:    presented[0],
+		CreatorMemberID: creatorMemberID,
+	})
 }
 
 func (h *Handler) ListChildren(c fiber.Ctx) error {
@@ -74,10 +88,11 @@ func (h *Handler) ListChildren(c fiber.Ctx) error {
 // --- security policy ---
 
 type PatchSecurityPolicyRequest struct {
-	AllowPersonalKeys *bool            `json:"allow_personal_keys"`
-	AllowMemberKeys   *bool            `json:"allow_member_keys"`
-	AllowedCIDRs      httpx.PatchField `json:"allowed_cidrs"`
-	RequiredIdPClaims httpx.PatchField `json:"required_idp_claims"`
+	AllowPersonalKeys       *bool            `json:"allow_personal_keys"`
+	AllowMemberKeys         *bool            `json:"allow_member_keys"`
+	AllowServiceAccountKeys *bool            `json:"allow_service_account_keys"`
+	AllowedCIDRs            httpx.PatchField `json:"allowed_cidrs"`
+	RequiredIdPClaims       httpx.PatchField `json:"required_idp_claims"`
 }
 
 func (h *Handler) GetSecurityPolicy(c fiber.Ctx) error {
@@ -96,6 +111,7 @@ func (h *Handler) PatchSecurityPolicy(c fiber.Ctx) error {
 	var patch SecurityPolicyPatch
 	patch.AllowPersonalKeys = req.AllowPersonalKeys
 	patch.AllowMemberKeys = req.AllowMemberKeys
+	patch.AllowServiceAccountKeys = req.AllowServiceAccountKeys
 	if req.AllowedCIDRs.Set {
 		patch.AllowedCIDRsSet = true
 		cidrs, err := httpx.DecodePatch[[]string](req.AllowedCIDRs, "allowed_cidrs")
@@ -126,6 +142,9 @@ func (h *Handler) PatchSecurityPolicy(c fiber.Ctx) error {
 	}
 	if before.AllowMemberKeys != after.AllowMemberKeys {
 		d["allow_member_keys"] = auditx.Change{From: before.AllowMemberKeys, To: after.AllowMemberKeys}
+	}
+	if before.AllowServiceAccountKeys != after.AllowServiceAccountKeys {
+		d["allow_service_account_keys"] = auditx.Change{From: before.AllowServiceAccountKeys, To: after.AllowServiceAccountKeys}
 	}
 	if !slices.Equal(before.AllowedCIDRs, after.AllowedCIDRs) {
 		d["allowed_cidrs"] = auditx.Change{From: before.AllowedCIDRs, To: after.AllowedCIDRs}

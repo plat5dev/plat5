@@ -26,6 +26,7 @@ const (
 
 type store interface {
 	CreateIntent(ctx context.Context, in *Intent, final *Outcome) (bool, error)
+	RecordServiceEvent(ctx context.Context, in *Intent, out *Outcome) (string, bool, error)
 	ApplyOutcome(ctx context.Context, requestID string, out *Outcome) (string, error)
 	List(ctx context.Context, f Filter) ([]*Event, bool, error)
 	ExportHead(ctx context.Context) (int64, error)
@@ -59,20 +60,40 @@ func (h *Handler) Notify(seq int64) {
 	}
 }
 
-// MountInternal registers the gateway's write routes on a router scoped under
-// /internal. The deployment-wide export feed (ExportPath) is mounted separately
-// off traces and request metrics.
+// MountInternal registers the gateway and opt-in service outbox write routes on
+// a router scoped under /internal. The deployment-wide export feed (ExportPath)
+// is mounted separately off traces and request metrics.
 func (h *Handler) MountInternal(router fiber.Router) {
+	router.Post("/events", h.PostEvent)
 	router.Put("/events/:request_id", h.PutIntent)
 	router.Patch("/events/:request_id", h.PatchOutcome)
 }
 
-// MountPublic registers the reads. services/audit.yml publishes them as
-// …/audit-events at every kind and /user/audit-events
+// MountPublic registers the reads. Declarative audit: true in plat5.yml
+// publishes them as …/audit-events at every kind and /user/audit-events
 // (docs/reference/api/audit.md#reading).
 func (h *Handler) MountPublic(router fiber.Router) {
 	router.Get("/nodes/:node_id/audit-events", h.ListNode)
 	router.Get("/users/:user_id/audit-events", h.ListUser)
+}
+
+// PostEvent ingests an opt-in transactional outbox or background-job audit
+// event (Contract 7). Writes are idempotent on idempotency_key within ±1 day.
+func (h *Handler) PostEvent(c fiber.Ctx) error {
+	in, out, err := ParseServiceEvent(c.Body())
+	if err != nil {
+		return err
+	}
+	eventID, created, err := h.store.RecordServiceEvent(c.Context(), in, out)
+	if err != nil {
+		return dbError(c.Context(), "record service audit event", err)
+	}
+	if !created {
+		metrics.RecordServiceEvent(metrics.IntentExisting)
+		return c.Status(fiber.StatusOK).JSON(fiber.Map{"id": eventID})
+	}
+	metrics.RecordServiceEvent(metrics.IntentCreated)
+	return c.Status(fiber.StatusCreated).JSON(fiber.Map{"id": eventID})
 }
 
 // PutIntent creates the event, pending or, for a gateway refusal, final. An
@@ -131,7 +152,9 @@ type exportResponse struct {
 type eventResponse struct {
 	ID            string            `json:"id"`
 	OccurredAt    string            `json:"occurred_at"`
-	RequestID     string            `json:"request_id"`
+	Source        string            `json:"source"`
+	RequestID     *string           `json:"request_id"`
+	Action        *string           `json:"action"`
 	RootID        *string           `json:"root_id"`
 	Nodes         []Node            `json:"nodes"`
 	Actor         Actor             `json:"actor"`
@@ -150,6 +173,21 @@ type eventResponse struct {
 }
 
 func toResponse(e *Event) eventResponse {
+	source := e.Source
+	if source == "" {
+		source = SourceGateway
+	}
+	actor := e.Actor
+	if actor.Type == "" {
+		switch {
+		case actor.MemberID != nil:
+			actor.Type = ActorMember
+		case actor.UserID != nil:
+			actor.Type = ActorUser
+		default:
+			actor.Type = ActorSystem
+		}
+	}
 	nodes := e.Nodes
 	if nodes == nil {
 		nodes = []Node{}
@@ -169,10 +207,12 @@ func toResponse(e *Event) eventResponse {
 	return eventResponse{
 		ID:            e.ID,
 		OccurredAt:    e.OccurredAt.UTC().Format("2006-01-02T15:04:05.000Z07:00"),
+		Source:        source,
 		RequestID:     e.RequestID,
+		Action:        e.Action,
 		RootID:        e.RootID,
 		Nodes:         nodes,
-		Actor:         e.Actor,
+		Actor:         actor,
 		Service:       e.Service,
 		Method:        e.Method,
 		Route:         e.Route,
@@ -373,6 +413,14 @@ func parseFilter(c fiber.Ctx) (Filter, error) {
 				continue
 			}
 			f.StartingAfter = value
+		case "source":
+			if value != SourceGateway && value != SourceService {
+				bad.add(key)
+				continue
+			}
+			f.Source = value
+		case "action":
+			f.Action = filterText(&bad, key, value)
 		case "actor_member_id":
 			f.ActorMemberID = filterText(&bad, key, value)
 		case "service":

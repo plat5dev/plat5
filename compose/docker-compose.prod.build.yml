@@ -1,11 +1,20 @@
 # Optional override: build images from this repo instead of pulling GHCR.
 # docker compose -f docker-compose.prod.yml -f docker-compose.prod.build.yml --env-file .env up --build -d
 services:
+  control-plane-migrate:
+    build:
+      context: ../services/control-plane
+      additional_contexts:
+        plat5: ..
+      target: prod
+      args:
+        VERSION: ${PLAT5_VERSION:?set PLAT5_VERSION}
+        REVISION: ${PLAT5_REVISION:-}
   control-plane:
     build:
       context: ../services/control-plane
       additional_contexts:
-        schema: ../schema
+        plat5: ..
       target: prod
       args:
         VERSION: ${PLAT5_VERSION:?set PLAT5_VERSION}
@@ -13,6 +22,13 @@ services:
   gateway:
     build:
       context: ../services/gateway
+      target: prod
+      args:
+        VERSION: ${PLAT5_VERSION:?set PLAT5_VERSION}
+        REVISION: ${PLAT5_REVISION:-}
+  identity-migrate:
+    build:
+      context: ../services/identity
       target: prod
       args:
         VERSION: ${PLAT5_VERSION:?set PLAT5_VERSION}

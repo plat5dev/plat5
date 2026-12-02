@@ -8,7 +8,7 @@ use prometheus::{Encoder, TextEncoder};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::auth::jwt::JwtValidatorState;
+use crate::auth::MultiIssuerValidator;
 use crate::control_plane::Snapshot;
 use crate::rate_limit::RateLimiter;
 
@@ -16,20 +16,20 @@ use crate::rate_limit::RateLimiter;
 pub struct HealthState {
     start_time: Instant,
     snapshot: Arc<ArcSwapOption<Snapshot>>,
-    jwt_validator: JwtValidatorState,
+    jwt_validators: MultiIssuerValidator,
     limiter: RateLimiter,
 }
 
 impl HealthState {
     pub fn new(
         snapshot: Arc<ArcSwapOption<Snapshot>>,
-        jwt_validator: JwtValidatorState,
+        jwt_validators: MultiIssuerValidator,
         limiter: RateLimiter,
     ) -> Self {
         Self {
             start_time: Instant::now(),
             snapshot,
-            jwt_validator,
+            jwt_validators,
             limiter,
         }
     }
@@ -80,7 +80,7 @@ impl HealthHttpApp {
     async fn ready_response(&self) -> Response<Vec<u8>> {
         let uptime_ms = self.state.start_time.elapsed().as_millis() as u64;
         let config_ready = self.state.snapshot.load_full().is_some();
-        let jwks_ready = self.state.jwt_validator.is_ready();
+        let jwks_ready = self.state.jwt_validators.is_ready();
         let valkey_ready =
             !self.state.limiter.is_enabled() || self.state.limiter.ping().await.is_ok();
 

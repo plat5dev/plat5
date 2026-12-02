@@ -6,7 +6,7 @@ How nodes and members are created, deleted, restored and purged, how a user's ac
 
 Nodes are created through identity's routes ([generated routes](../reference/config/generated-routes.md)), or identity's service API by another front door. The creator gets `creator_role` on the new node when its kind binds its creator ([access](access.md#assigning)). A slug is fixed at creation ([ids and slugs](model.md#ids-and-slugs)). Identity writes `node.created`. Nothing is created under a deleted or purged parent (**409**).
 
-A service never creates a node in its own tables first: it creates it through the node API, so the gateway's check never runs ahead of Plat5. When a deployment needs synchronous checks or provisioning around a lifecycle write (plan quotas, delete guards, default child nodes, or writing initial tuples to an external authorizer), claim that route in your own service (`services/api.yml`) and call identity's service API internally rather than letting the request go straight to `services/identity.yml` ([wrapping identity routes](../guides/write-a-service.md#wrapping-identity-routes-for-custom-orchestration)).
+A service never creates a node in its own tables first: it creates it through the node API, so the gateway's check never runs ahead of Plat5. When a deployment needs synchronous checks or provisioning around a lifecycle write (plan quotas, delete guards, default child nodes, or writing initial tuples to an external authorizer), claim that route in your own service (`services/api.yml`) — user routes automatically take precedence over declarative `identity: true` routes — and call identity's service API internally ([wrapping identity routes](../guides/write-a-service.md#wrapping-identity-routes-for-custom-orchestration)).
 
 ## Deleting, restoring and purging
 
@@ -50,20 +50,24 @@ What's created and what ends, for other services to act on, in one log on identi
 
 | Event | When |
 |-------|------|
-| `node.created` | A node is created |
-| `node.deleted` | Soft delete, directly or by cascade |
-| `node.restored` | Restore within the grace period |
-| `node.purged` | `deletion_grace` after delete |
-| `member.created` | A user or service account joins a tree: a redeemed invite, an admin add, a service account create, a root create |
-| `member.removed` | Removed, left, account deleted, a service account deleted (or its node purged), or its root purged |
+| `node.created` | A node is created (includes nullable `parent_id`) |
+| `node.deleted` | Soft delete, directly or by cascade (includes nullable `parent_id`) |
+| `node.restored` | Restore within the grace period (includes nullable `parent_id`) |
+| `node.purged` | `deletion_grace` after delete (includes nullable `parent_id`) |
+| `member.created` | A user or service account joins a tree (includes `member_type`: `user` or `service_account`) |
+| `member.suspended` | A member is suspended within a tree (includes `member_type`) |
+| `member.reactivated` | A suspended member is reactivated (includes `member_type`) |
+| `member.removed` | Removed, left, account deleted, a service account deleted (or its node purged), or its root purged (includes `member_type`) |
 | `user.created` | A user comes to exist: first sign-in, or an admin adding someone who has never signed in |
+| `user.suspended` | A user is suspended deployment-wide |
+| `user.reactivated` | A suspended user is reactivated |
 | `user.deleted` | The account is deleted ([deleting an account](#deleting-an-account)) |
 
-The set of types is fixed, whatever kinds a deployment declares. A cascade writes one event per node, parents before children. Node events carry the node's `kind`; member events carry `member_id` and `root_id`.
+The set of 12 types is fixed, whatever kinds a deployment declares. A cascade writes one event per node, parents before children. Node events carry `kind`, `node_id`, `root_id`, and nullable `parent_id`; member events carry `member_id`, `root_id`, and `member_type`.
 
 Events hold the same line as `X-Plat5-Member-Id` and `X-Plat5-User-Id`: a node or member event never carries a user id, and a user event carries the user's `user_id` and nothing else: no tree, no member, no name. No event carries a role.
 
-Binding changes and suspension aren't events: they're access, which is asked for, not pushed. A service asks identity when its work runs ([access](access.md#outside-a-request)).
+Suspension and reactivation events (`member.suspended`, `member.reactivated`, `user.suspended`, `user.reactivated`) allow services maintaining long-lived streams (WebSockets, SSE, gRPC) to tear down or restore sessions promptly. Binding changes aren't lifecycle events: access checks are asked for, not pushed ([access](access.md#outside-a-request)).
 
 ### What the log guarantees
 

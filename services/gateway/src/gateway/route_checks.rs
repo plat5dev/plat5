@@ -36,11 +36,7 @@ impl Gateway {
 
         let presented = self
             .authenticator
-            .present(
-                session.req_header(),
-                &self.name_claims,
-                &snapshot.policy_claims,
-            )
+            .present(session.req_header(), &snapshot.policy_claims)
             .await;
         ctx.credential.auth_type = match &presented {
             Ok(p) => Some(p.auth_type()),

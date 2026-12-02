@@ -1,72 +1,54 @@
-# syntax=docker/dockerfile:1
-#
-# Build context: services/control-plane/, plus a named context `schema`: the
-# repo's schema/ (compose: additional_contexts; CI: build-contexts).
+# syntax=docker/dockerfile:1.7
 
-FROM rust:1-bookworm AS local
+# ======================================================================
+# Local Stage for development
+FROM golang:1.25-bookworm AS local
 
-WORKDIR /app
+WORKDIR /plat5/services/control-plane
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake curl \
-    && rm -rf /var/lib/apt/lists/*
+RUN GOTOOLCHAIN=auto go install github.com/air-verse/air@v1.62.0
 
-RUN cargo install cargo-watch
+COPY --from=plat5 go.mod go.sum /plat5/
+COPY --from=plat5 schema /plat5/schema
+COPY --from=plat5 pkg/config /plat5/pkg/config
 
-ENV PLAT5_SCHEMA_DIR=/schema
-COPY --from=schema . /schema
-COPY Cargo.toml Cargo.lock build.rs ./
-RUN mkdir -p src && echo "fn main() {}" > src/main.rs \
-    && cargo build \
-    && rm -rf src \
-    && rm -f target/debug/deps/control_plane* \
-    && mkdir -p src && echo "fn main() {}" > src/main.rs
+COPY go.mod go.sum ./
+RUN go mod download
 
-COPY src ./src
-COPY migrations ./migrations
-RUN cargo build
+COPY . .
 
-CMD ["cargo", "watch", "-x", "run"]
+CMD ["air", "-c", ".air.toml"]
 
-FROM lukemathwalker/cargo-chef:latest-rust-1 AS chef
-WORKDIR /app
+# ======================================================================
+# Builder Stage
+FROM golang:1.25-bookworm AS builder
 
-FROM chef AS planner
-COPY Cargo.toml Cargo.lock build.rs ./
-COPY src ./src
-COPY migrations ./migrations
-RUN cargo chef prepare --recipe-path recipe.json
+WORKDIR /plat5/services/control-plane
 
-FROM rust:1-bookworm AS builder
+COPY --from=plat5 go.mod go.sum /plat5/
+COPY --from=plat5 schema /plat5/schema
+COPY --from=plat5 pkg/config /plat5/pkg/config
 
-WORKDIR /app
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go mod download
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake \
-    && rm -rf /var/lib/apt/lists/*
+COPY . .
 
-RUN cargo install cargo-chef --locked
-
-COPY --from=planner /app/recipe.json recipe.json
-RUN cargo chef cook --release --recipe-path recipe.json
-
-ENV PLAT5_SCHEMA_DIR=/schema
-COPY --from=schema . /schema
-COPY Cargo.toml Cargo.lock build.rs ./
-COPY src ./src
-COPY migrations ./migrations
-# The release this binary reports as service.version (option_env!("VERSION")); dev without one.
 ARG VERSION=dev
-RUN VERSION="${VERSION}" cargo build --release
+RUN --mount=type=cache,target=/go/pkg/mod \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/server ./
 
+# ======================================================================
+# Prod Stage
 FROM debian:bookworm-slim AS prod
 
 ARG VERSION=dev
-ARG REVISION=
+ARG REVISION=unknown
 ARG SOURCE=https://github.com/plat5dev/plat5
 
 LABEL org.opencontainers.image.title="control-plane" \
-      org.opencontainers.image.description="Plat5 control plane" \
+      org.opencontainers.image.description="Plat5 control-plane service" \
       org.opencontainers.image.source="${SOURCE}" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}" \
@@ -79,10 +61,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -r app && useradd -r -g app app
 
-COPY --from=builder /app/target/release/control-plane ./control-plane
+COPY --from=builder /out/server ./server
 
 USER app
 
-EXPOSE 5002
+EXPOSE 5002 5003
 
-CMD ["./control-plane"]
+ENTRYPOINT ["./server"]
+CMD ["serve"]

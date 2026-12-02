@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,7 +20,9 @@ import (
 )
 
 type fakeStore struct {
+	mu           sync.Mutex
 	byRequest    map[string]*Event
+	byIdemKey    map[string]*Event
 	lastList     Filter
 	list         []*Event
 	exportHead   int64
@@ -37,15 +40,38 @@ func (f *fakeStore) CreateIntent(_ context.Context, in *Intent, final *Outcome) 
 	if f.byRequest == nil {
 		f.byRequest = map[string]*Event{}
 	}
-	if _, ok := f.byRequest[in.RequestID]; ok {
+	reqID := ""
+	if in.RequestID != nil {
+		reqID = *in.RequestID
+	}
+	if _, ok := f.byRequest[reqID]; ok {
 		return false, nil
 	}
 	e := &Event{Intent: *in, Outcome: Outcome{Outcome: OutcomePending}}
 	if final != nil {
 		e.Outcome = *final
 	}
-	f.byRequest[in.RequestID] = e
+	f.byRequest[reqID] = e
 	return true, nil
+}
+
+func (f *fakeStore) RecordServiceEvent(_ context.Context, in *Intent, out *Outcome) (string, bool, error) {
+	if f.err != nil {
+		return "", false, f.err
+	}
+	if f.byIdemKey == nil {
+		f.byIdemKey = map[string]*Event{}
+	}
+	key := ""
+	if in.IdempotencyKey != nil {
+		key = *in.IdempotencyKey
+	}
+	if existing, ok := f.byIdemKey[key]; ok {
+		return existing.ID, false, nil
+	}
+	id := "01svc" + key
+	f.byIdemKey[key] = &Event{ID: id, Intent: *in, Outcome: *out}
+	return id, true, nil
 }
 
 func (f *fakeStore) ApplyOutcome(_ context.Context, requestID string, out *Outcome) (string, error) {
@@ -72,6 +98,8 @@ func (f *fakeStore) List(_ context.Context, filter Filter) ([]*Event, bool, erro
 }
 
 func (f *fakeStore) ExportHead(_ context.Context) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.err != nil {
 		return 0, f.err
 	}
@@ -79,6 +107,8 @@ func (f *fakeStore) ExportHead(_ context.Context) (int64, error) {
 }
 
 func (f *fakeStore) Export(_ context.Context, after int64, limit int) ([]*Event, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.err != nil {
 		return nil, false, f.err
 	}
@@ -154,15 +184,42 @@ func TestRejectedIsWrittenFinal(t *testing.T) {
 	}
 }
 
+func TestPostServiceEvent(t *testing.T) {
+	s := &fakeStore{}
+	app := newTestApp(s)
+
+	body := `{
+		"idempotency_key": "outbox-1",
+		"occurred_at": "2026-10-08T18:30:00Z",
+		"service": "billing",
+		"action": "invoice.finalized",
+		"nodes": [{"kind": "organization", "id": "01o"}],
+		"actor": {"type": "system", "ref": "billing-worker"},
+		"details": {"amount": 100}
+	}`
+	code, resp := do(t, app, http.MethodPost, "/internal/events", body)
+	if code != http.StatusCreated || !strings.Contains(string(resp), `"id":"01svcoutbox-1"`) {
+		t.Fatalf("first service event: %d %s", code, resp)
+	}
+	code, resp = do(t, app, http.MethodPost, "/internal/events", body)
+	if code != http.StatusOK || !strings.Contains(string(resp), `"id":"01svcoutbox-1"`) {
+		t.Fatalf("duplicate service event is 200: %d %s", code, resp)
+	}
+	if code, _ := do(t, app, http.MethodPost, "/internal/events", `{}`); code != http.StatusUnprocessableEntity {
+		t.Fatalf("malformed service event: %d", code)
+	}
+}
+
 func TestListShape(t *testing.T) {
 	s := &fakeStore{list: []*Event{{
 		ID: "01ja2z6q3y8d5v2k9n4r7t1w0x",
 		Intent: Intent{
-			RequestID:  "req-1",
+			Source:     SourceGateway,
+			RequestID:  strPtr("req-1"),
 			OccurredAt: time.Date(2026, 10, 8, 18, 30, 0, 120_000_000, time.UTC),
 			RootID:     strPtr("01o"),
 			Nodes:      []Node{{Kind: "organization", ID: "01o"}},
-			Actor: Actor{MemberID: strPtr("01m"), AuthType: strPtr(AuthMemberKey),
+			Actor: Actor{Type: ActorMember, MemberID: strPtr("01m"), AuthType: strPtr(AuthMemberKey),
 				KeyID: strPtr("01k")},
 			Service: "identity",
 			Method:  strPtr("DELETE"),
@@ -188,7 +245,10 @@ func TestListShape(t *testing.T) {
 	if e["occurred_at"] != "2026-10-08T18:30:00.120Z" {
 		t.Fatalf("occurred_at is UTC with milliseconds: %v", e["occurred_at"])
 	}
-	for _, k := range []string{"details", "user_agent", "created_id", "named_member_id"} {
+	if e["source"] != "gateway" {
+		t.Fatalf("source: %s", body)
+	}
+	for _, k := range []string{"details", "user_agent", "created_id", "named_member_id", "action"} {
 		if v, ok := e[k]; !ok || v != nil {
 			t.Fatalf("%s is present and null: %s", k, body)
 		}
@@ -203,8 +263,8 @@ func TestListShape(t *testing.T) {
 		t.Fatalf("root and chain: %s", body)
 	}
 	actor := e["actor"].(map[string]any)
-	if actor["member_id"] != "01m" || actor["user_id"] != nil ||
-		actor["auth_type"] != "member_key" || actor["key_id"] != "01k" {
+	if actor["type"] != "member" || actor["member_id"] != "01m" || actor["user_id"] != nil ||
+		actor["auth_type"] != "member_key" || actor["key_id"] != "01k" || actor["ref"] != nil {
 		t.Fatalf("actor: %s", body)
 	}
 	if _, ok := actor["principal"]; ok {
@@ -219,8 +279,8 @@ func TestListShape(t *testing.T) {
 
 	// A person's own log: a user route's event has no root and empty nodes.
 	s.list = []*Event{{ID: "01ja2z6q3y8d5v2k9n4r7t1w0x", Intent: Intent{
-		RequestID: "req-2", OccurredAt: testNow, Nodes: []Node{},
-		Actor:   Actor{UserID: strPtr("01u"), AuthType: strPtr(AuthJWT)},
+		Source: SourceGateway, RequestID: strPtr("req-2"), OccurredAt: testNow, Nodes: []Node{},
+		Actor:   Actor{Type: ActorUser, UserID: strPtr("01u"), AuthType: strPtr(AuthJWT)},
 		Service: "identity", Method: strPtr("POST"), Route: strPtr("/orgs"), IP: strPtr("203.0.113.7"),
 	}, Outcome: Outcome{Outcome: OutcomeResponded, Status: intPtr(201), NamedNodeIDs: []string{"01o"}, NamedMemberID: strPtr("01m")}}}
 	code, body = do(t, app, http.MethodGet, "/users/01u/audit-events", "")
@@ -244,7 +304,7 @@ func TestListFilters(t *testing.T) {
 	s := &fakeStore{}
 	app := newTestApp(s)
 
-	q := "?limit=500&starting_after=01ja2z6q3y8d5v2k9n4r7t1w0x&actor_member_id=01m&service=identity&method=PATCH" +
+	q := "?limit=500&starting_after=01ja2z6q3y8d5v2k9n4r7t1w0x&source=service&action=invoice.finalized&actor_member_id=01m&service=identity&method=PATCH" +
 		"&route=%2Forgs%2F%7Borganization%7D%2Fmembers%2F%7Bmember_id%7D&outcome=pending&status=403&request_id=req-1&created_id=01c" +
 		"&params%5Bmember_id%5D=01n&occurred_after=2026-10-01T00:00:00Z&occurred_before=2026-10-09T00:00:00Z"
 	if code, body := do(t, app, http.MethodGet, "/nodes/01o/audit-events"+q, ""); code != http.StatusOK {
@@ -254,7 +314,8 @@ func TestListFilters(t *testing.T) {
 	if f.Limit != 100 {
 		t.Fatalf("limit is clamped to 100: %d", f.Limit)
 	}
-	if f.Route != "/orgs/{organization}/members/{member_id}" || f.Params["member_id"] != "01n" || f.ActorMemberID != "01m" ||
+	if f.Source != SourceService || f.Action != "invoice.finalized" ||
+		f.Route != "/orgs/{organization}/members/{member_id}" || f.Params["member_id"] != "01n" || f.ActorMemberID != "01m" ||
 		f.Method != "PATCH" || f.Outcome != OutcomePending || f.Status == nil || *f.Status != 403 || f.RequestID != "req-1" ||
 		f.CreatedID != "01c" || f.OccurredAfter == nil || f.OccurredBefore == nil {
 		t.Fatalf("filter: %+v", f)
@@ -262,6 +323,8 @@ func TestListFilters(t *testing.T) {
 
 	for name, q := range map[string]string{
 		"unknown param":            "?actor=01m",
+		"bad source":               "?source=operator",
+		"empty action":             "?action=",
 		"repeated param":           "?service=a&service=b",
 		"bad status":               "?status=4xx",
 		"status overflow":          "?status=9999999999",
@@ -295,6 +358,7 @@ func TestStoreErrorStatusMapping(t *testing.T) {
 		path   string
 		body   string
 	}{
+		{"post service event", http.MethodPost, "/internal/events", `{"idempotency_key":"k1","occurred_at":"2026-10-08T18:30:00Z","service":"billing","action":"invoice.finalized","actor":{"type":"system"}}`},
 		{"put intent", http.MethodPut, "/internal/events/req-1", validIntent},
 		{"patch outcome", http.MethodPatch, "/internal/events/req-1", `{"outcome":"responded","status":200}`},
 		{"export", http.MethodGet, "/internal/events", ""},
@@ -346,11 +410,12 @@ func TestExport(t *testing.T) {
 			ID:           "01ja2z6q3y8d5v2k9n4r7t1w0x",
 			FinalizedSeq: &seq1,
 			Intent: Intent{
-				RequestID:  "req-export-1",
+				Source:     SourceGateway,
+				RequestID:  strPtr("req-export-1"),
 				OccurredAt: time.Date(2026, 10, 8, 18, 30, 0, 120_000_000, time.UTC),
 				RootID:     strPtr("01o"),
 				Nodes:      []Node{{Kind: "organization", ID: "01o"}},
-				Actor:      Actor{MemberID: strPtr("01m"), AuthType: strPtr(AuthJWT)},
+				Actor:      Actor{Type: ActorMember, MemberID: strPtr("01m"), AuthType: strPtr(AuthJWT)},
 				Service:    "identity",
 				Method:     strPtr("POST"),
 				Route:      strPtr("/orgs/{organization}/projects"),
@@ -429,19 +494,22 @@ func TestExportLongPollWakesOnNotify(t *testing.T) {
 
 	go func() {
 		time.Sleep(30 * time.Millisecond)
+		s.mu.Lock()
 		s.exportHead = 1
 		s.exportEvents = []*Event{{
 			ID:           "01ja2z6q3y8d5v2k9n4r7t1w0x",
 			FinalizedSeq: &seq,
 			Intent: Intent{
-				RequestID:  "req-wake",
+				Source:     SourceGateway,
+				RequestID:  strPtr("req-wake"),
 				OccurredAt: testNow,
 				Nodes:      []Node{},
-				Actor:      Actor{UserID: strPtr("01u"), AuthType: strPtr(AuthJWT)},
+				Actor:      Actor{Type: ActorUser, UserID: strPtr("01u"), AuthType: strPtr(AuthJWT)},
 				Service:    "identity",
 			},
 			Outcome: Outcome{Outcome: OutcomeResponded, Status: intPtr(200)},
 		}}
+		s.mu.Unlock()
 		h.Notify(1)
 	}()
 

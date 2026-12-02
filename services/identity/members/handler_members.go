@@ -68,6 +68,24 @@ func (h *Handler) GetMember(c fiber.Ctx) error {
 	return c.JSON(memberResponse(m))
 }
 
+func (h *Handler) LookupMembers(c fiber.Ctx) error {
+	var req struct {
+		MemberIDs []string `json:"member_ids"`
+	}
+	if err := httpx.Body(c, &req); err != nil {
+		return err
+	}
+	list, err := h.store.LookupMembers(c.Context(), httpx.PathParam(c, "node_id"), req.MemberIDs)
+	if err != nil {
+		return mapErr(c, err, "failed to look up members", "member", "")
+	}
+	out := make([]MemberResponse, 0, len(list))
+	for _, m := range list {
+		out = append(out, memberResponse(m))
+	}
+	return c.JSON(fiber.Map{"members": out})
+}
+
 func (h *Handler) SetMemberStatus(c fiber.Ctx) error {
 	var req struct {
 		Status string `json:"status"`
@@ -112,6 +130,7 @@ func (h *Handler) MemberUser(c fiber.Ctx) error {
 // --- invites ---
 
 type CreateInviteRequest struct {
+	Email     *string          `json:"email"`
 	Role      string           `json:"role"`
 	Grants    []Grant          `json:"grants"`
 	MaxUses   httpx.PatchField `json:"max_uses"`
@@ -121,7 +140,7 @@ type CreateInviteRequest struct {
 // read is the request with its defaults: max_uses omitted is 1, a number is
 // that many and null is unlimited; expires_in omitted is 7d.
 func (r CreateInviteRequest) read() (InviteInput, error) {
-	in := InviteInput{Role: r.Role, Grants: r.Grants, ExpiresIn: DefaultInviteExpiry}
+	in := InviteInput{Email: r.Email, Role: r.Role, Grants: r.Grants, ExpiresIn: DefaultInviteExpiry}
 	switch {
 	case !r.MaxUses.Set:
 		one := 1

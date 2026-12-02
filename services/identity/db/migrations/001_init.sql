@@ -37,6 +37,7 @@ CREATE TABLE principals (
     user_id       TEXT UNIQUE,
     status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
     name          TEXT,
+    email         TEXT,
     node_id       TEXT REFERENCES nodes (id),
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -46,12 +47,14 @@ CREATE TABLE principals (
 CREATE INDEX principals_node_idx ON principals (node_id) WHERE node_id IS NOT NULL;
 
 CREATE TABLE idp_links (
+    id           TEXT PRIMARY KEY,
     issuer       TEXT NOT NULL,
     subject      TEXT NOT NULL,
     principal_id TEXT NOT NULL REFERENCES principals (id) ON DELETE CASCADE,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (issuer, subject)
+    UNIQUE (issuer, subject)
 );
+CREATE INDEX idp_links_principal_idx ON idp_links (principal_id);
 
 CREATE TABLE members (
     id            TEXT PRIMARY KEY,
@@ -116,46 +119,62 @@ CREATE UNIQUE INDEX bindings_group_role_uidx ON bindings (group_id, node_id, rol
 CREATE INDEX bindings_node_idx ON bindings (node_id);
 
 CREATE TABLE user_api_keys (
-    id            TEXT PRIMARY KEY,
-    user_id       TEXT NOT NULL REFERENCES principals (user_id) ON DELETE CASCADE,
-    name          TEXT NOT NULL,
-    key_prefix    TEXT NOT NULL,
-    key_hash      TEXT NOT NULL UNIQUE,
-    allowed_cidrs TEXT[] NOT NULL DEFAULT '{}',
-    scopes        TEXT[] NOT NULL DEFAULT '{}',
-    allowed_roots TEXT[] NOT NULL DEFAULT '{}',
-    expires_at    TIMESTAMPTZ,
-    revoked_at    TIMESTAMPTZ,
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+    id                  TEXT PRIMARY KEY,
+    user_id             TEXT NOT NULL REFERENCES principals (user_id) ON DELETE CASCADE,
+    name                TEXT NOT NULL,
+    key_prefix          TEXT NOT NULL,
+    key_hash            TEXT NOT NULL UNIQUE,
+    allowed_cidrs       TEXT[] NOT NULL DEFAULT '{}',
+    allowed_permissions TEXT[] NOT NULL DEFAULT '{}',
+    allowed_roots       TEXT[] NOT NULL DEFAULT '{}',
+    expires_at          TIMESTAMPTZ,
+    revoked_at          TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX user_api_keys_user_idx ON user_api_keys (user_id);
 
 CREATE TABLE member_api_keys (
-    id            TEXT PRIMARY KEY,
-    member_id     TEXT NOT NULL REFERENCES members (id) ON DELETE CASCADE,
-    name          TEXT NOT NULL,
-    key_prefix    TEXT NOT NULL,
-    key_hash      TEXT NOT NULL UNIQUE,
-    allowed_cidrs TEXT[] NOT NULL DEFAULT '{}',
-    scopes        TEXT[] NOT NULL DEFAULT '{}',
-    expires_at    TIMESTAMPTZ,
-    revoked_at    TIMESTAMPTZ,
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+    id                  TEXT PRIMARY KEY,
+    member_id           TEXT NOT NULL REFERENCES members (id) ON DELETE CASCADE,
+    name                TEXT NOT NULL,
+    key_prefix          TEXT NOT NULL,
+    key_hash            TEXT NOT NULL UNIQUE,
+    allowed_cidrs       TEXT[] NOT NULL DEFAULT '{}',
+    allowed_permissions TEXT[] NOT NULL DEFAULT '{}',
+    expires_at          TIMESTAMPTZ,
+    revoked_at          TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX member_api_keys_member_idx ON member_api_keys (member_id);
 
+CREATE TABLE service_account_api_keys (
+    id                  TEXT PRIMARY KEY,
+    member_id           TEXT NOT NULL REFERENCES members (id) ON DELETE CASCADE,
+    name                TEXT NOT NULL,
+    key_prefix          TEXT NOT NULL,
+    key_hash            TEXT NOT NULL UNIQUE,
+    allowed_cidrs       TEXT[] NOT NULL DEFAULT '{}',
+    allowed_permissions TEXT[] NOT NULL DEFAULT '{}',
+    expires_at          TIMESTAMPTZ,
+    revoked_at          TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX service_account_api_keys_member_idx ON service_account_api_keys (member_id);
+
 CREATE TABLE root_security_policies (
-    root_id             TEXT PRIMARY KEY REFERENCES nodes (id),
-    allow_personal_keys BOOLEAN NOT NULL DEFAULT true,
-    allow_member_keys   BOOLEAN NOT NULL DEFAULT true,
-    allowed_cidrs       TEXT[]  NOT NULL DEFAULT '{}',
-    required_idp_claims JSONB   NOT NULL DEFAULT '{}'::jsonb,
-    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+    root_id                    TEXT PRIMARY KEY REFERENCES nodes (id),
+    allow_personal_keys        BOOLEAN NOT NULL DEFAULT true,
+    allow_member_keys          BOOLEAN NOT NULL DEFAULT true,
+    allow_service_account_keys BOOLEAN NOT NULL DEFAULT true,
+    allowed_cidrs              TEXT[]  NOT NULL DEFAULT '{}',
+    required_idp_claims        JSONB   NOT NULL DEFAULT '{}'::jsonb,
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE invites (
     id           TEXT PRIMARY KEY,
     root_id      TEXT NOT NULL REFERENCES nodes (id),
+    email        TEXT,
     role         TEXT,
     grants       JSONB NOT NULL DEFAULT '[]',
     token_hash   TEXT NOT NULL UNIQUE,
@@ -172,22 +191,27 @@ CREATE INDEX invites_expiry_idx ON invites (expires_at) WHERE status = 'active';
 -- The lifecycle log: one sequence, append-only; outlives what it names.
 CREATE TABLE events (
     id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    type        TEXT NOT NULL CHECK (type IN ('node.created', 'node.deleted', 'node.restored', 'node.purged',
-                                              'member.created', 'member.removed',
-                                              'user.created', 'user.deleted')),
+    type        TEXT NOT NULL CHECK (type IN (
+                    'node.created', 'node.deleted', 'node.restored', 'node.purged',
+                    'member.created', 'member.suspended', 'member.reactivated', 'member.removed',
+                    'user.created', 'user.suspended', 'user.reactivated', 'user.deleted'
+                )),
     kind        TEXT,
     node_id     TEXT,
+    parent_id   TEXT,
     member_id   TEXT,
+    member_type TEXT,
     root_id     TEXT,
     user_id     TEXT,
     occurred_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     -- Each type carries its own fields and no others.
     CHECK ((type LIKE 'node.%') = (kind IS NOT NULL AND node_id IS NOT NULL)),
-    CHECK ((type LIKE 'member.%') = (member_id IS NOT NULL)),
+    CHECK ((type LIKE 'member.%') = (member_id IS NOT NULL AND member_type IS NOT NULL)),
     CHECK ((type LIKE 'user.%') = (user_id IS NOT NULL)),
     CHECK ((type LIKE 'user.%') = (root_id IS NULL)),
-    CHECK (type LIKE 'node.%' OR (kind IS NULL AND node_id IS NULL)),
-    CHECK (type LIKE 'member.%' OR member_id IS NULL)
+    CHECK (type LIKE 'node.%' OR (kind IS NULL AND node_id IS NULL AND parent_id IS NULL)),
+    CHECK (type LIKE 'member.%' OR (member_id IS NULL AND member_type IS NULL)),
+    CHECK (member_type IS NULL OR member_type IN ('user', 'service_account'))
 );
 
 -- Commit-ordered admit cache invalidations for gateway replicas

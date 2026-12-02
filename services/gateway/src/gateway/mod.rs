@@ -23,8 +23,7 @@ use uuid::Uuid;
 use crate::audit::{self, Audit, AuditState};
 use crate::auth::admit::{AdmitCache, HttpAdmit};
 use crate::auth::invalidations::InvalidationTracker;
-use crate::auth::jwt::JwtValidatorState;
-use crate::auth::{AuthError, Authenticator, NameClaims};
+use crate::auth::{AuthError, Authenticator, MultiIssuerValidator};
 use crate::authorizer::{AuthorizerCache, HttpAuthorizer};
 use crate::client_ip::TrustedProxies;
 use crate::config::GatewayConfig;
@@ -45,7 +44,6 @@ const ROUTE_CHECKS_PATH: &str = "/access/routes";
 
 pub struct Gateway {
     authenticator: Authenticator,
-    name_claims: NameClaims,
     pipeline: GatewayPipeline,
     /// Routes and rate limits from the control plane, swapped whole on each change.
     /// `None` until the first snapshot arrives after boot.
@@ -60,7 +58,7 @@ pub struct Gateway {
 impl Gateway {
     pub fn new(
         cfg: &GatewayConfig,
-        jwt_validator: JwtValidatorState,
+        jwt_validators: MultiIssuerValidator,
         snapshot: Arc<ArcSwapOption<Snapshot>>,
         limiter: RateLimiter,
         audit: Audit,
@@ -75,12 +73,7 @@ impl Gateway {
             &cfg.cors_allowed_headers,
         ));
         Self {
-            authenticator: Authenticator::new(
-                jwt_validator,
-                cfg.auth_subject_claim.clone(),
-                cfg.auth_scope_claim.clone(),
-            ),
-            name_claims: cfg.auth_name_claims.clone(),
+            authenticator: Authenticator::new(jwt_validators),
             pipeline: Pipeline::with_authorizer(
                 AdmitCache::with_tracker(
                     admit,
@@ -185,11 +178,7 @@ impl Gateway {
             Scope::Public => Err(AuthError::MissingAuthorization),
             _ => {
                 self.authenticator
-                    .present(
-                        session.req_header(),
-                        &self.name_claims,
-                        &snapshot.policy_claims,
-                    )
+                    .present(session.req_header(), &snapshot.policy_claims)
                     .await
             }
         };
@@ -377,10 +366,16 @@ fn audit_intent(
         occurred_at: audit::rfc3339_millis(ctx.received_at),
         nodes: caller.nodes().to_vec(),
         actor: audit::Actor {
+            r#type: if caller.member_id().is_some() {
+                "member"
+            } else {
+                "user"
+            },
             member_id: caller.member_id().map(str::to_string),
             user_id: caller.user_id().map(str::to_string),
             auth_type: caller.auth_type.as_str(),
             key_id: caller.key_id.clone(),
+            actor_ref: None,
         },
         service: matched.route.service.clone(),
         method: matched.route.method.clone(),
@@ -634,6 +629,9 @@ impl ProxyHttp for Gateway {
                 }
             }
         }
+        // The gateway owns CORS: strip any upstream Access-Control-* headers
+        // before applying the gateway's own CORS policy (Level 3.6).
+        CorsPolicy::strip_upstream_headers(upstream_response);
         self.cors()
             .apply(upstream_response, ctx.request_origin.as_deref())?;
 

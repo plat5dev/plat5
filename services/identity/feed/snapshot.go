@@ -22,12 +22,13 @@ const (
 
 // Authorizer is the deployment-wide external OpenID AuthZEN 1.0 PDP wiring
 // loaded from process environment (`AUTHORIZER_*`) plus snapshot policy
-// settings (`roles_property` when `roles` is also configured).
+// settings (`roles_property`, `require_roles` when `roles` is also configured).
 type Authorizer struct {
 	URL           string
 	Timeout       time.Duration
 	Token         string
 	RolesProperty string
+	RequireRoles  bool
 }
 
 // Snapshot is one revision of the config. Read it once per request or sweep,
@@ -237,6 +238,7 @@ var (
 type wireAuthorizer struct {
 	Mode          string `json:"mode"`
 	RolesProperty string `json:"roles_property"`
+	RequireRoles  bool   `json:"require_roles"`
 }
 
 type wireKind struct {
@@ -334,6 +336,7 @@ func ParseWithAuthorizer(body []byte, envAuthz *Authorizer) (*Snapshot, error) {
 		}
 		a := *envAuthz
 		a.RolesProperty = strings.TrimSpace(w.Authorizer.RolesProperty)
+		a.RequireRoles = w.Authorizer.RequireRoles
 		s.Authorizer = &a
 	}
 	for perm, wm := range catalogWire {
@@ -383,6 +386,9 @@ func ParseWithAuthorizer(body []byte, envAuthz *Authorizer) (*Snapshot, error) {
 			}
 			if s.Authorizer.RolesProperty != "" {
 				return nil, fmt.Errorf("authorizer.roles_property: requires roles")
+			}
+			if s.Authorizer.RequireRoles {
+				return nil, fmt.Errorf("authorizer.require_roles: requires roles")
 			}
 		} else {
 			if w.CreatorRole == "" {

@@ -17,16 +17,17 @@ import (
 type User struct {
 	ID     string
 	Name   *string
+	Email  *string
 	Status string
 	// principalID is the person's principal.
 	principalID string
 }
 
-const userSelect = `SELECT user_id, name, status, id FROM principals WHERE kind = 'user' AND `
+const userSelect = `SELECT user_id, name, email, status, id FROM principals WHERE kind = 'user' AND `
 
 func scanUser(row dbx.Scannable) (*User, error) {
 	var u User
-	if err := row.Scan(&u.ID, &u.Name, &u.Status, &u.principalID); err != nil {
+	if err := row.Scan(&u.ID, &u.Name, &u.Email, &u.Status, &u.principalID); err != nil {
 		return nil, err
 	}
 	return &u, nil
@@ -63,7 +64,7 @@ func (s *Store) LookupUser(ctx context.Context, issuer, subject string) (*User, 
 	defer cancel()
 	defer op.End()
 	u, err := scanUser(s.pool.QueryRow(ctx, `
-		SELECT p.user_id, p.name, p.status, p.id
+		SELECT p.user_id, p.name, p.email, p.status, p.id
 		FROM idp_links l JOIN principals p ON p.id = l.principal_id
 		WHERE l.issuer = $1 AND l.subject = $2
 	`, issuer, subject))
@@ -88,7 +89,7 @@ func (s *Store) MemberUser(ctx context.Context, memberID string) (*User, error) 
 		return nil, op.Expected("not found", ErrNotFound)
 	}
 	u, err := scanUser(s.pool.QueryRow(ctx, `
-		SELECT p.user_id, p.name, p.status, p.id
+		SELECT p.user_id, p.name, p.email, p.status, p.id
 		FROM members m JOIN principals p ON p.id = m.principal_id
 		WHERE m.id = $1 AND p.kind = 'user'
 	`, memberID))
@@ -124,8 +125,8 @@ func (s *Store) SetStatus(ctx context.Context, userID, status string) (string, *
 		UPDATE principals p SET status = $2, updated_at = CASE WHEN old.status = $2 THEN p.updated_at ELSE $3 END
 		FROM (SELECT id, status FROM principals WHERE user_id = $1 AND kind = 'user' FOR UPDATE) old
 		WHERE p.id = old.id
-		RETURNING p.user_id, p.name, p.status, p.id, old.status
-	`, userID, status, s.now().UTC()).Scan(&u.ID, &u.Name, &u.Status, &u.principalID, &before)
+		RETURNING p.user_id, p.name, p.email, p.status, p.id, old.status
+	`, userID, status, s.now().UTC()).Scan(&u.ID, &u.Name, &u.Email, &u.Status, &u.principalID, &before)
 	if dbx.IsNoRows(err) {
 		return "", nil, op.Expected("not found", ErrNotFound)
 	}
@@ -133,6 +134,11 @@ func (s *Store) SetStatus(ctx context.Context, userID, status string) (string, *
 		return "", nil, op.Fail(err)
 	}
 	if before != status {
+		if status == StatusSuspended {
+			w.event(lifecycle.UserSuspended(u.ID))
+		} else {
+			w.event(lifecycle.UserReactivated(u.ID))
+		}
 		w.invalidate(lifecycle.InvalidateUser(u.ID))
 		mRows, err := w.tx.Query(ctx, `SELECT id FROM members WHERE principal_id = $1 AND removed_at IS NULL`, u.principalID)
 		if err != nil {

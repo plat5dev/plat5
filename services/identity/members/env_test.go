@@ -509,7 +509,7 @@ func permissionsOf(r response) []string {
 
 func scopesOf(r response) []string {
 	out := []string{}
-	items, _ := r.body["credential_scopes"].([]any)
+	items, _ := r.body["credential_permissions"].([]any)
 	for _, it := range items {
 		out = append(out, it.(string))
 	}

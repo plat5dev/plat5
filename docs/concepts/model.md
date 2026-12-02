@@ -2,7 +2,7 @@
 
 > The concepts and principles everything else builds on. When another doc disagrees with this page, the other doc is wrong.
 
-Plat5 is the front door for multi-tenant APIs. It sits in front of your services and owns credentials (JWTs and scoped API keys), isolation boundaries, per-root security policies, membership, access checks, rate limits, lifecycle events, and audit logs. Services own everything inside a node and do no auth themselves.
+Plat5 is the front door for multi-tenant APIs. It sits in front of your services and owns credentials (multi-issuer OIDC/JWTs and scoped API keys), isolation boundaries, per-root security policies, membership, perimeter and hierarchy access checks, rate limits, lifecycle events, and audit logs. Perimeter and hierarchy authorization live at the front door; domain-deep record-level list filtering and external PDP tuple writes compose cleanly in service code when needed, and SQL tenant scoping remains an explicit service responsibility (with optional database-level defense in depth such as PostgreSQL RLS).
 
 Every deployment declares one or more **kinds** forming a tree: a single root kind (such as `workspace` or `organization`) when your product's inner structure is flat or user-defined (such as arbitrarily nested folders or per-item share graphs owned by your services and an external AuthZEN PDP), or multiple nested kinds (`organization → project → …`) when you want Plat5 to own path routing and inherited access down those levels.
 
@@ -12,36 +12,36 @@ On every request the gateway answers three questions: who is calling (the creden
 
 | Concept | What it is |
 |---|---|
-| **Kind** | A level of the tree, declared in the `kinds` document: `organization`, `project`, … Each has one parent kind, or none for a root. No kind is special to Plat5 code ([`reference/config/kinds.md`](../reference/config/kinds.md)) |
+| **Root kind** | A top-level kind with no parent (`organization`, `workspace`, …). Each root node is a **tenant / isolation boundary** owning members, groups, invites, custom roles, security policy, rate-limit tier, and a deployment-wide slug namespace (with tombstones on purge). Deployments may declare `1..N` root kinds ([`reference/config/kinds.md`](../reference/config/kinds.md)) |
+| **Child kind** | A nested kind with one parent kind (`project`, `environment`, …). Child nodes form **nested scopes** inside their root's tree, inherit access downward, and release their slug per `(parent_id, kind)` on purge |
 | **Node** | One instance of a kind: `id`, `kind`, `parent_id`, `root_id`, `slug`, `display_name`, `status`. Everything else about a node is service data keyed by its id (roots also have optional `security-policy` and `rate-limit-tier` sub-resources) |
-| **Root** | A node with no parent. Each root and the nodes under it are one **tree**: the isolation boundary. Organizations are roots |
 | **Chain** | A node and its ancestors, root first. Each kind has one chain of kinds, so each node has one canonical chain |
-| **User** | An end user (created at first sign-in, or when an admin adds them). A user's `user_id` is sent only on user routes (`X-Plat5-User-Id`) and in user events, never with a tree |
+| **User** | An end user (`id`, `name`, IdP-attested read-only `email`, `status`, `idp_links`). Created at first sign-in or when an admin adds them. `user_id` is sent only on user routes (`X-Plat5-User-Id`) and in user events, never on tree routes |
 | **Service account** | A machine identity belonging to a node of a tree, deleted with it. Gets a member in its tree (`type: "service_account"`) and can hold bindings anywhere in that tree, never outside it |
-| **Member** | A user's or service account's presence in one tree (`type: "user" \| "service_account"`): one active per user per tree, kept after removal. Can be reversibly suspended within a tree. The id services see as the caller on tree routes (`X-Plat5-Member-Id`) |
-| **Group** | A flat collection of active members in one tree, owned by its root (built-in RBAC mode). A group holds bindings like a member, and every member in the group inherits them |
-| **Binding** | A role for a member or a group on one node of its tree, optionally expiring (`expires_at`), in built-in RBAC mode. A subject can hold multiple distinct roles on the same node |
-| **Role** | A named set of permissions, bindable at some kinds: predefined in the deployment's roles document, or (when `custom_roles` is enabled) defined per root via identity's API ([`concepts/access.md`](access.md)). Plat5 names no roles |
+| **Member** | A user's or service account's presence in one tree (`id`, `type: "user" \| "service_account"`, `name`, `email` projected read-only from User or `null` for service accounts/deleted users, `status`). Never exposes `user_id`. One active per principal per tree, kept after removal. Can be reversibly suspended within a tree. The id services see as the caller on tree routes (`X-Plat5-Member-Id`) |
+| **Group** | A flat collection of active members in one tree, owned by its root (Layer B, when `roles` is configured). A group holds bindings like a member, and every member in the group inherits them |
+| **Binding** | A role for a member or a group on one node of its tree, optionally expiring (`expires_at`), when `roles` is configured. A subject can hold multiple distinct roles on the same node |
+| **Role** | A named role bindable at some kinds: predefined in `roles` (mapping to permissions in built-in RBAC, or forwarded as role slugs when paired with an external `authorizer`), or (when `custom_roles` is enabled in built-in RBAC) defined per root via identity's API ([`concepts/access.md`](access.md)). Plat5 names no roles |
 | **Permission** | What a route can require, and what a service asks identity about outside a request |
-| **Authorizer** | An optional external OpenID AuthZEN 1.0 PDP configured at the top level in place of built-in RBAC, optionally paired with record-level `resource` templates on routes ([`reference/config/authorizer.md`](../reference/config/authorizer.md)) |
-| **Security policy** | Optional per-root guardrails enforced at admit: `allow_personal_keys`, `allow_member_keys`, root-wide `allowed_cidrs`, and `required_idp_claims` ([`concepts/access.md`](access.md#roles-and-bindings)) |
+| **Authorizer** | An optional external OpenID AuthZEN 1.0 PDP configured at the top level in place of built-in RBAC, optionally paired with Plat5-managed `roles` (`authorizer.roles_property`, optional `authorizer.require_roles`) and record-level `resource` templates on routes ([`reference/config/authorizer.md`](../reference/config/authorizer.md)) |
+| **Security policy** | Optional per-root guardrails enforced at admit: `allow_personal_keys`, `allow_member_keys`, `allow_service_account_keys`, root-wide `allowed_cidrs`, and `required_idp_claims` ([`concepts/access.md`](access.md#roles-and-bindings)) |
 | **Route scope** | `scope: <kind>` addresses a node of that kind; `scope: user` is the caller as a user, with no node; `scope: public` has no caller ([`reference/config/services.md`](../reference/config/services.md)) |
-| **Credential** | An IdP token or personal user API key (`{brand}-uk-1-…`), or a single-tree member API key (`{brand}-mk-1-…`, for a user member or service account). Credentials may be narrowed with `scopes`, `allowed_roots` (personal user keys), `allowed_cidrs`, and `expires_at` |
+| **Credential** | A verified IdP JWT (from `1..N` trusted issuers) or one of three non-overlapping API key classes: personal `user_key` (`{brand}-uk-1-…`), single-tree human `member_key` (`{brand}-mk-1-…`), or node-owned `service_account_key` (`{brand}-sa-1-…`). Keys may be narrowed with `allowed_permissions`, `allowed_roots` (`user_key`), `allowed_cidrs`, and `expires_at` |
 | **Front door** | Anything on the private network that calls services. Plat5's gateway is one; an operator plane is another |
-| **Audit log** | Per root, and per user for their user routes. Who did what, for reporting and compliance ([`concepts/audit.md`](audit.md)) |
-| **Lifecycle event** | What's created and what ends, in one log: a node created, deleted, restored or purged; a member joining or leaving a tree; a user coming to exist or their account deleted ([`concepts/lifecycle.md`](lifecycle.md#lifecycle-events)) |
+| **Audit log** | Per root, and per user for their user routes. Automatic perimeter capture (`source: "gateway"`) plus opt-in transactional service outbox writes (`source: "service"`) ([`concepts/audit.md`](audit.md)) |
+| **Lifecycle event** | What's created, suspended, reactivated, and ended, in one log: node created/deleted/restored/purged (`parent_id`), member created/suspended/reactivated/removed (`member_type`), user created/suspended/reactivated/deleted ([`concepts/lifecycle.md`](lifecycle.md#lifecycle-events)) |
 
 ## Ids and slugs
 
-Every id of a resource Plat5 stores in its database is a ULID, lowercase, with no type prefix: `01jbx9q3t5vk8m2n4p6r7s8t9w`. Those ids are stored, returned and accepted only in that form; an uppercase id isn't canonical and matches nothing. Config-defined entities (kinds, predefined roles, rate-limit policies) are identified by their configured slug rather than a ULID. Other ids take the form that fits them: a lifecycle event's `id` is a number from the log's sequence, a `request_id` is a UUIDv4, and an audit event's `created_id` is whatever the service sent. Secrets keep a prefix so leak scanners can find them: user API keys (`{brand}-uk-1-…`), member API keys (`{brand}-mk-1-…`), and invite tokens (`{brand}-i-1-…`).
+Every id of a resource Plat5 stores in its database is a ULID, lowercase, with no type prefix: `01jbx9q3t5vk8m2n4p6r7s8t9w`. Those ids are stored, returned and accepted only in that form; an uppercase id isn't canonical and matches nothing. Config-defined entities (kinds, predefined roles, rate-limit policies) are identified by their configured slug rather than a ULID. Other ids take the form that fits them: a lifecycle event's `id` is a number from the log's sequence, a `request_id` is a UUIDv4, and an audit event's `created_id` is whatever the service sent. Secrets keep a prefix so leak scanners can find them: personal user API keys (`{brand}-uk-1-…`), member API keys (`{brand}-mk-1-…`), service account API keys (`{brand}-sa-1-…`), and invite tokens (`{brand}-i-1-…`).
 
 Every node has a slug, fixed at creation. Fixed rules, not config:
 
 | Rule | |
 |------|--|
 | Shape | Lowercase letters, digits and hyphens; starts with a letter, doesn't end with a hyphen; 3 to 63 characters. Never an id: ids start with a digit |
-| Uniqueness | Per parent and kind. Roots share one namespace, so org slugs are deployment-wide |
-| Reuse | A node's slug is free again once the node is purged. A root's slug never is: a purged root keeps its row as a tombstone (slug, id, kind) so an external config holding an old org slug can't silently route to a stranger's org. An operator can release a purged root's slug ([slug release](../reference/api/identity.md#slug-release)) |
+| Uniqueness | Per `(parent_id, kind)`. Roots have `parent_id = NULL` and share one global root namespace per kind |
+| Reuse | A child node's slug is free again once the node is purged. A root's slug never is: a purged root keeps its row as a tombstone (slug, id, kind) so an external config holding an old org slug can't silently route to a stranger's org. An operator can release a purged root's slug ([slug release](../reference/api/identity.md#slug-release)) |
 | Generation | Omitted on create: generated from the display name, lowercased, with each run of other characters as `-`, trimmed. Prefixed with the kind name when it would start with a digit or be too short (`project-42`). `-2`, `-3` on collision; reserved slugs and root tombstones count as taken |
 | Reserved | `reserved_slugs` in config. **422** |
 
@@ -49,12 +49,12 @@ A path segment that starts with a digit is read as a node id, anything else as a
 
 ## Principles
 
-1. **The tree is config; nodes are data; no scope is special.**
+1. **The tree is config; nodes are data; roots are isolation boundaries and child kinds are nested scopes.**
 2. **Plat5 owns the tree and who can reach each node; services own what's inside a node.**
-3. **Access is enforced at the front door,** from built-in ancestor bindings or an external AuthZEN authorizer — and outside requests by asking identity. Services never re-implement auth.
+3. **Perimeter and hierarchy access are enforced at the front door** (and outside requests by asking identity). Services never validate JWTs or re-implement hierarchy RBAC; when a domain requires fine-grained record-level list filtering or ReBAC tuple writes, services compose directly with the external AuthZEN PDP.
 4. **The path names the node; the credential names the caller.**
 5. **Services see node ids and the caller's member id on tree routes, and a user id only on user routes and in user events.**
-6. **Services do no auth, so any front door can call them.** A service's API is its paths and documented headers, reachable only on the private network (or verified with `X-Plat5-Signature`). Plat5's gateway is one front door; others (an operator plane, an internal job, a custom gateway) bring their own rules and docs.
+6. **Clean Layer A / B / C separation.** Layer A (tenancy: roots, nodes, users, members, service accounts, invites, API keys) is invariant across authz modes; Layer B (roles, groups, bindings) never fakes permissions when Layer C is external; Layer C (external AuthZEN) stays pure protocol.
 7. **The deployment's data, not Plat5's names.** Kinds, roles, permissions, authorizer, and routes are all config (plus optional per-root custom roles).
 8. **Config changes are planned before they apply; deletes are soft only for nodes.** A deleted node can be restored until it's purged. Deleting a service account, a binding, a group, a custom role or an account is final.
 9. **Defaults, not limits.** Where reasonable teams would choose differently, Plat5 picks a default and the deployment can change it. Plat5 fixes only what isolation, security, or the shared contract needs.

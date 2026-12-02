@@ -1,0 +1,890 @@
+package config
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+)
+
+const (
+	maxPathLen      = 1024
+	maxPathParams   = 32
+	maxParamNameLen = 64
+)
+
+// Checked is the validated, pre-expanded result of Check, reused by ServedOf
+// so route expansion and permission extraction happen once.
+type Checked struct {
+	Config           *Config
+	Services         map[string]ExpandedService
+	RoutePermissions map[string]bool
+}
+
+type scopeKind struct {
+	isKind   bool
+	isUser   bool
+	isPublic bool
+	chain    []string
+}
+
+// ParseAndCheck validates a raw JSON-shaped flat config (schema + semantic rules)
+// and returns the decoded Config and Checked expansion.
+func ParseAndCheck(instance any) (*Checked, []FieldError, error) {
+	norm, raw, err := NormalizeJSON(instance)
+	if err != nil {
+		return nil, []FieldError{{Message: err.Error()}}, nil
+	}
+	if _, ok := norm.(map[string]any); !ok {
+		return nil, []FieldError{{Message: "the config must be an object"}}, nil
+	}
+	schemaErrs, err := ValidateConfigSchema(norm)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(schemaErrs) > 0 {
+		return nil, schemaErrs, nil
+	}
+	var cfg Config
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		return nil, []FieldError{{Message: err.Error()}}, nil
+	}
+	checked, ruleErrs := Check(&cfg)
+	if len(ruleErrs) > 0 {
+		return nil, ruleErrs, nil
+	}
+	return checked, nil, nil
+}
+
+// Check runs all semantic validation rules over a schema-valid Config and
+// returns its pre-expanded Checked form.
+func Check(c *Config) (*Checked, []FieldError) {
+	var errs []FieldError
+	checkKindsTree(c, &errs)
+	treeOK := len(errs) == 0
+	checkDurations(c, &errs)
+
+	routesByService := map[string][]ExpandedRoute{}
+	routePermissions := map[string]bool{}
+	builtins := map[string]bool{}
+
+	if treeOK {
+		checkKindsExtras(c, &errs)
+		checkPolicies(c, &errs)
+		checkBuiltinConflicts(c, &errs)
+
+		var valid []ExpandedRoute
+		claimedByUser := map[routeShapeKey]bool{}
+		for _, spec := range extractSpecs(c) {
+			if checkSpec(c, spec, &errs) {
+				if _, isKind := c.Kinds[spec.scope]; isKind {
+					for _, v := range spec.verbs {
+						if v.permissions != nil && !v.permissions.value.AnyMember {
+							for _, p := range v.permissions.value.Permissions {
+								routePermissions[p] = true
+							}
+						}
+					}
+				}
+				expanded := expandSpec(c, spec)
+				for _, er := range expanded {
+					claimedByUser[makeRouteShapeKey(er.Method, er.Path)] = true
+				}
+				valid = append(valid, expanded...)
+				routesByService[spec.service] = append(routesByService[spec.service], expanded...)
+			}
+		}
+
+		// Expand enabled built-in identity and audit services (automatic wrap precedence).
+		if c.Identity != nil && c.Identity.Enabled {
+			if _, conflict := c.Services[IdentityService]; !conflict {
+				builtins[IdentityService] = true
+				routes, perms := expandBuiltin(c, IdentityService, c.Identity, claimedByUser, &errs)
+				for _, p := range perms {
+					routePermissions[p] = true
+				}
+				valid = append(valid, routes...)
+				routesByService[IdentityService] = routes
+			}
+		}
+		if c.Audit != nil && c.Audit.Enabled {
+			if _, conflict := c.Services[AuditService]; !conflict {
+				builtins[AuditService] = true
+				routes, perms := expandBuiltin(c, AuditService, c.Audit, claimedByUser, &errs)
+				for _, p := range perms {
+					routePermissions[p] = true
+				}
+				valid = append(valid, routes...)
+				routesByService[AuditService] = routes
+			}
+		}
+
+		checkShapes(valid, &errs)
+		checkRouteChecks(valid, &errs)
+		checkAuthzMode(c, &errs)
+	}
+
+	if len(errs) == 0 {
+		return &Checked{
+			Config:           c,
+			Services:         assembleServices(c, routesByService, builtins),
+			RoutePermissions: routePermissions,
+		}, nil
+	}
+
+	// Deduplicate preserving first-seen order and cap at maxErrors.
+	seen := make(map[string]bool, len(errs))
+	dedup := make([]FieldError, 0, len(errs))
+	for _, e := range errs {
+		key := e.Path + "\x00" + e.Message
+		if !seen[key] {
+			seen[key] = true
+			dedup = append(dedup, e)
+			if len(dedup) >= maxErrors {
+				break
+			}
+		}
+	}
+	return nil, dedup
+}
+
+func checkDurationField(raw, at string, errs *[]FieldError) {
+	if raw == "" {
+		return
+	}
+	if _, ok := ParseDurationSecs(raw); !ok {
+		*errs = append(*errs, FieldError{
+			Path:    at,
+			Message: fmt.Sprintf("%q exceeds the maximum duration (36500d)", raw),
+		})
+	}
+}
+
+func checkDurations(c *Config, errs *[]FieldError) {
+	checkDurationField(c.EffectiveDeletionGrace(), "deletion_grace", errs)
+	checkDurationField(c.Defaults.Timeouts.Connect, "defaults.timeouts.connect", errs)
+	checkDurationField(c.Defaults.Timeouts.Read, "defaults.timeouts.read", errs)
+
+	rlNames := sortedMapKeys(c.RateLimits)
+	for _, name := range rlNames {
+		p := c.RateLimits[name]
+		checkDurationField(p.Window, fmt.Sprintf("rate_limits.%s.window", name), errs)
+		for _, tier := range sortedMapKeys(p.Tiers) {
+			checkDurationField(p.Tiers[tier].Window, fmt.Sprintf("rate_limits.%s.tiers.%s.window", name, tier), errs)
+		}
+	}
+	for _, name := range sortedMapKeys(c.Services) {
+		svc := c.Services[name]
+		checkDurationField(svc.Timeouts.Connect, fmt.Sprintf("services.%s.timeouts.connect", name), errs)
+		checkDurationField(svc.Timeouts.Read, fmt.Sprintf("services.%s.timeouts.read", name), errs)
+	}
+	if c.Identity != nil && c.Identity.Enabled {
+		checkDurationField(c.Identity.Timeouts.Connect, "identity.timeouts.connect", errs)
+		checkDurationField(c.Identity.Timeouts.Read, "identity.timeouts.read", errs)
+	}
+	if c.Audit != nil && c.Audit.Enabled {
+		checkDurationField(c.Audit.Timeouts.Connect, "audit.timeouts.connect", errs)
+		checkDurationField(c.Audit.Timeouts.Read, "audit.timeouts.read", errs)
+	}
+}
+
+func checkKindsTree(c *Config, errs *[]FieldError) {
+	names := sortedMapKeys(c.Kinds)
+	for _, name := range names {
+		k := c.Kinds[name]
+		if k.Parent != "" {
+			if _, ok := c.Kinds[k.Parent]; !ok {
+				*errs = append(*errs, FieldError{
+					Path:    fmt.Sprintf("kinds.%s.parent", name),
+					Message: fmt.Sprintf("%q is not a kind", k.Parent),
+				})
+			}
+		}
+		if k.Param() != name {
+			*errs = append(*errs, FieldError{
+				Path:    fmt.Sprintf("kinds.%s.path", name),
+				Message: fmt.Sprintf("the param is the kind's name: %s/{%s}", k.Collection(), name),
+			})
+		}
+	}
+
+	reported := map[string]bool{}
+	for _, name := range names {
+		cycle := []string{name}
+		at := name
+		for {
+			parent := c.Kinds[at].Parent
+			if parent == "" {
+				break
+			}
+			if parent == name {
+				cycle = append(cycle, parent)
+				first := cycle[0]
+				for _, node := range cycle[:len(cycle)-1] {
+					if node < first {
+						first = node
+					}
+				}
+				if !reported[first] {
+					reported[first] = true
+					*errs = append(*errs, FieldError{
+						Path:    fmt.Sprintf("kinds.%s.parent", first),
+						Message: fmt.Sprintf("parents form a cycle: %s", strings.Join(cycle, " → ")),
+					})
+				}
+				break
+			}
+			if sliceContains(cycle, parent) || len(cycle) > len(c.Kinds) {
+				break
+			}
+			cycle = append(cycle, parent)
+			at = parent
+		}
+	}
+}
+
+func checkKindsExtras(c *Config, errs *[]FieldError) {
+	type sibKey struct {
+		parent     string
+		collection string
+	}
+	seen := map[sibKey]string{}
+	for _, name := range sortedMapKeys(c.Kinds) {
+		k := c.Kinds[name]
+		key := sibKey{parent: k.Parent, collection: k.Collection()}
+		if other, ok := seen[key]; ok {
+			*errs = append(*errs, FieldError{
+				Path:    fmt.Sprintf("kinds.%s.path", name),
+				Message: fmt.Sprintf("collection %q is already used by sibling kind %q", k.Collection(), other),
+			})
+		} else {
+			seen[key] = name
+		}
+	}
+}
+
+func checkPolicies(c *Config, errs *[]FieldError) {
+	for _, name := range sortedMapKeys(c.RateLimits) {
+		p := c.RateLimits[name]
+		if p.CountAt != "" {
+			if _, ok := c.Kinds[p.CountAt]; !ok {
+				*errs = append(*errs, FieldError{
+					Path:    fmt.Sprintf("rate_limits.%s.count_at", name),
+					Message: fmt.Sprintf("%q is not a kind", p.CountAt),
+				})
+			}
+		}
+	}
+	for i, name := range c.Defaults.RateLimit {
+		at := fmt.Sprintf("defaults.rate_limit[%d]", i)
+		p, ok := c.RateLimits[name]
+		if !ok {
+			*errs = append(*errs, FieldError{
+				Path:    at,
+				Message: fmt.Sprintf("%q is not a policy in rate_limits", name),
+			})
+		} else if p.CountAt != "" {
+			*errs = append(*errs, FieldError{
+				Path:    at,
+				Message: fmt.Sprintf("%q counts at a kind: a default applies to user and public routes too, which have no node to count at", name),
+			})
+		}
+	}
+}
+
+func checkBuiltinConflicts(c *Config, errs *[]FieldError) {
+	if c.Identity != nil && c.Identity.Enabled {
+		if _, ok := c.Services[IdentityService]; ok {
+			*errs = append(*errs, FieldError{
+				Path:    IdentityService,
+				Message: "cannot configure both top-level identity and services.identity",
+			})
+		}
+	}
+	if c.Audit != nil && c.Audit.Enabled {
+		if _, ok := c.Services[AuditService]; ok {
+			*errs = append(*errs, FieldError{
+				Path:    AuditService,
+				Message: "cannot configure both top-level audit and services.audit",
+			})
+		}
+	}
+}
+
+func checkAuthzMode(c *Config, errs *[]FieldError) {
+	if c.Authorizer != nil {
+		if c.CustomRoles.Enabled {
+			*errs = append(*errs, FieldError{
+				Path:    "custom_roles",
+				Message: "cannot be set when authorizer is configured",
+			})
+		}
+		if len(c.Roles) == 0 {
+			if c.CreatorRole != "" {
+				*errs = append(*errs, FieldError{
+					Path:    "creator_role",
+					Message: "cannot be set when authorizer is configured without roles",
+				})
+			}
+			if c.Authorizer.RolesProperty != "" {
+				*errs = append(*errs, FieldError{
+					Path:    "authorizer.roles_property",
+					Message: "requires top-level roles",
+				})
+			}
+			if c.Authorizer.RequireRoles != nil {
+				*errs = append(*errs, FieldError{
+					Path:    "authorizer.require_roles",
+					Message: "requires top-level roles",
+				})
+			}
+			for _, name := range sortedMapKeys(c.Kinds) {
+				if c.Kinds[name].BindCreator != nil {
+					*errs = append(*errs, FieldError{
+						Path:    fmt.Sprintf("kinds.%s.bind_creator", name),
+						Message: "cannot be set when authorizer is configured without roles",
+					})
+				}
+			}
+			return
+		}
+
+		// authorizer + roles.
+		if c.Authorizer.RolesProperty != "" {
+			first := strings.SplitN(c.Authorizer.RolesProperty, ".", 2)[0]
+			if first == "root_id" || first == "member_type" {
+				*errs = append(*errs, FieldError{
+					Path:    "authorizer.roles_property",
+					Message: fmt.Sprintf("cannot start with reserved subject property %q", first),
+				})
+			}
+		}
+		for _, slug := range sortedMapKeys(c.Roles) {
+			if len(c.Roles[slug].Permissions) > 0 {
+				*errs = append(*errs, FieldError{
+					Path:    fmt.Sprintf("roles.%s.permissions", slug),
+					Message: "cannot be set when authorizer is configured (external authorizer evaluates role permissions)",
+				})
+			}
+		}
+	} else if len(c.Roles) == 0 {
+		*errs = append(*errs, FieldError{
+			Path:    "roles",
+			Message: "required unless authorizer is configured",
+		})
+	}
+
+	if c.CreatorRole == "" {
+		msg := "required unless authorizer is configured"
+		if c.Authorizer != nil {
+			msg = "required when roles is configured"
+		}
+		*errs = append(*errs, FieldError{Path: "creator_role", Message: msg})
+	} else if len(c.Roles) > 0 {
+		role, ok := c.Roles[c.CreatorRole]
+		if !ok {
+			*errs = append(*errs, FieldError{
+				Path:    "creator_role",
+				Message: fmt.Sprintf("%q is not a role", c.CreatorRole),
+			})
+		} else {
+			var missing []string
+			for _, k := range sortedMapKeys(c.Kinds) {
+				if !sliceContains(role.BindableAt, k) {
+					missing = append(missing, k)
+				}
+			}
+			if len(missing) > 0 {
+				*errs = append(*errs, FieldError{
+					Path:    "creator_role",
+					Message: fmt.Sprintf("%q must be bindable at every kind; it isn't at %s", c.CreatorRole, strings.Join(missing, ", ")),
+				})
+			}
+		}
+	}
+
+	for _, slug := range sortedMapKeys(c.Roles) {
+		role := c.Roles[slug]
+		for i, k := range role.BindableAt {
+			if _, ok := c.Kinds[k]; !ok {
+				*errs = append(*errs, FieldError{
+					Path:    fmt.Sprintf("roles.%s.bindable_at[%d]", slug, i),
+					Message: fmt.Sprintf("%q is not a kind", k),
+				})
+			}
+		}
+		for i, inc := range role.Includes {
+			if _, ok := c.Roles[inc]; !ok {
+				*errs = append(*errs, FieldError{
+					Path:    fmt.Sprintf("roles.%s.includes[%d]", slug, i),
+					Message: fmt.Sprintf("%q is not a role", inc),
+				})
+			}
+		}
+	}
+
+	if cycle := findRoleIncludeCycle(c); len(cycle) > 0 {
+		*errs = append(*errs, FieldError{
+			Path:    fmt.Sprintf("roles.%s.includes", cycle[0]),
+			Message: fmt.Sprintf("includes form a cycle: %s", strings.Join(cycle, " → ")),
+		})
+	}
+
+	if c.Authorizer == nil {
+		for _, perm := range sortedMapKeys(c.CustomRoles.Permissions) {
+			meta := c.CustomRoles.Permissions[perm]
+			for i, k := range meta.BindableAt {
+				if _, ok := c.Kinds[k]; !ok {
+					*errs = append(*errs, FieldError{
+						Path:    fmt.Sprintf("custom_roles.permissions.%s.bindable_at[%d]", perm, i),
+						Message: fmt.Sprintf("%q is not a kind", k),
+					})
+				}
+			}
+		}
+	}
+}
+
+func findRoleIncludeCycle(c *Config) []string {
+	done := map[string]bool{}
+	var visit func(role string, stack []string) []string
+	visit = func(role string, stack []string) []string {
+		for i, s := range stack {
+			if s == role {
+				cycle := append([]string(nil), stack[i:]...)
+				return append(cycle, role)
+			}
+		}
+		if done[role] {
+			return nil
+		}
+		done[role] = true
+		stack = append(stack, role)
+		for _, inc := range c.Roles[role].Includes {
+			if cyc := visit(inc, stack); len(cyc) > 0 {
+				return cyc
+			}
+		}
+		return nil
+	}
+	for _, r := range sortedMapKeys(c.Roles) {
+		if cyc := visit(r, nil); len(cyc) > 0 {
+			return cyc
+		}
+	}
+	return nil
+}
+
+func checkSpec(c *Config, spec routeSpec, errs *[]FieldError) bool {
+	var scope scopeKind
+	if _, ok := c.Kinds[spec.scope]; ok {
+		scope = scopeKind{isKind: true, chain: c.Chain(spec.scope)}
+	} else if spec.scope == UserScope {
+		scope = scopeKind{isUser: true}
+	} else if spec.scope == PublicScope {
+		scope = scopeKind{isPublic: true}
+	} else {
+		*errs = append(*errs, FieldError{
+			Path:    fmt.Sprintf("services.%s.scopes.%s", spec.service, spec.scope),
+			Message: fmt.Sprintf("%q is not a kind, user or public", spec.scope),
+		})
+		return false
+	}
+
+	ok := true
+	params, errMsg := CheckPath(spec.path)
+	if errMsg != "" {
+		*errs = append(*errs, FieldError{Path: spec.pathAt, Message: errMsg})
+		return false
+	}
+	for _, p := range params {
+		if _, isKind := c.Kinds[p]; isKind {
+			*errs = append(*errs, FieldError{
+				Path:    spec.pathAt,
+				Message: fmt.Sprintf("{%s} names a kind: a route's own params can't", p),
+			})
+			ok = false
+			break
+		}
+	}
+
+	full := computePublicPath(c, spec.scope, spec.path)
+	if len(full) > maxPathLen {
+		*errs = append(*errs, FieldError{
+			Path:    spec.pathAt,
+			Message: fmt.Sprintf("the public path %s is longer than %d bytes", full, maxPathLen),
+		})
+		ok = false
+	}
+	if len(ParamsOf(full)) > maxPathParams {
+		*errs = append(*errs, FieldError{
+			Path:    spec.pathAt,
+			Message: fmt.Sprintf("the public path %s has more than %d params", full, maxPathParams),
+		})
+		ok = false
+	}
+
+	if scope.isKind {
+		for _, childName := range c.Children(spec.scope) {
+			collection := c.Kinds[childName].Collection()
+			if strings.HasPrefix(spec.path, collection+"/") {
+				*errs = append(*errs, FieldError{
+					Path: spec.pathAt,
+					Message: fmt.Sprintf(
+						"under the %s collection %s: the %s with that slug would be shadowed. Only %s itself can be a route here",
+						childName, collection, childName, collection,
+					),
+				})
+				ok = false
+			}
+		}
+	}
+
+	if spec.prefix != nil {
+		checkTemplate(c, spec.scope, scope, spec.prefix.value, nil, spec.prefix.at, errs)
+	}
+	if spec.upstream != nil {
+		checkTemplate(c, spec.scope, scope, spec.upstream.value, params, spec.upstream.at, errs)
+	}
+
+	// Contract 1: Every node-scoped route's resolved upstream must include a `{<scope>.id}` path segment
+	// so operator auto-discovery can unambiguously extract the target node ID.
+	if scope.isKind {
+		up := resolvedUpstream(spec)
+		wantSeg := "{" + spec.scope + ".id}"
+		if !hasPathSegment(up, wantSeg) {
+			at := spec.pathAt
+			if spec.upstream != nil {
+				at = spec.upstream.at
+			} else if spec.prefix != nil {
+				at = spec.prefix.at
+			}
+			*errs = append(*errs, FieldError{
+				Path:    at,
+				Message: fmt.Sprintf("upstream %q in a %s scope must include a %s path segment", up, spec.scope, wantSeg),
+			})
+		}
+	}
+
+	if spec.routeRateLimit != nil {
+		checkRateLimit(c, spec.scope, scope, spec.routeRateLimit.value, spec.routeRateLimit.at, errs)
+	}
+	if spec.routeResource != nil {
+		checkResource(c, spec.scope, scope, params, spec.routeResource.value, spec.routeResource.at, false, errs)
+	}
+	if scope.isPublic && spec.routeReqJWT != nil {
+		*errs = append(*errs, FieldError{
+			Path:    spec.routeReqJWT.at,
+			Message: "require_jwt is not valid in public scope",
+		})
+	}
+
+	for _, v := range spec.verbs {
+		if scope.isKind && v.permissions == nil {
+			*errs = append(*errs, FieldError{
+				Path:    v.missingAt,
+				Message: fmt.Sprintf("required for %s in a %s scope: a permission, list of permissions, or any_member", v.method, spec.scope),
+			})
+		} else if !scope.isKind && v.permissions != nil {
+			*errs = append(*errs, FieldError{
+				Path:    v.permissions.at,
+				Message: fmt.Sprintf("a %s route takes no permissions", spec.scope),
+			})
+		}
+		if scope.isPublic && v.audit != nil {
+			*errs = append(*errs, FieldError{
+				Path:    v.audit.at,
+				Message: "a public route has no audit log",
+			})
+		}
+		if scope.isPublic && v.requireJWT != nil {
+			*errs = append(*errs, FieldError{
+				Path:    v.requireJWT.at,
+				Message: "require_jwt is not valid in public scope",
+			})
+		}
+		isAnyMember := v.permissions != nil && v.permissions.value.AnyMember
+		if v.resource != nil {
+			checkResource(c, spec.scope, scope, params, v.resource.value, v.resource.at, isAnyMember, errs)
+		}
+		if v.rateLimit != nil {
+			checkRateLimit(c, spec.scope, scope, v.rateLimit.value, v.rateLimit.at, errs)
+		}
+	}
+
+	if !scope.isKind && spec.allowDeleted != nil {
+		*errs = append(*errs, FieldError{
+			Path:    spec.allowDeleted.at,
+			Message: fmt.Sprintf("only in a kind scope; this is %s", spec.scope),
+		})
+	}
+	return ok
+}
+
+func hasPathSegment(path, segment string) bool {
+	for _, s := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
+		if s == segment {
+			return true
+		}
+	}
+	return false
+}
+
+func checkTemplate(c *Config, scopeName string, scope scopeKind, tpl string, own []string, at string, errs *[]FieldError) {
+	rest := tpl
+	for {
+		start := strings.IndexByte(rest, '{')
+		if start < 0 {
+			if strings.ContainsRune(rest, '}') {
+				*errs = append(*errs, FieldError{Path: at, Message: "unopened }"})
+			}
+			return
+		}
+		if strings.ContainsRune(rest[:start], '}') {
+			*errs = append(*errs, FieldError{Path: at, Message: "unopened }"})
+			return
+		}
+		after := rest[start+1:]
+		end := strings.IndexByte(after, '}')
+		if end < 0 {
+			*errs = append(*errs, FieldError{Path: at, Message: "unclosed {"})
+			return
+		}
+		body := after[:end]
+		rest = after[end+1:]
+
+		var problem string
+		if prefix, field, hasDot := strings.Cut(body, "."); hasDot {
+			switch {
+			case field != "id":
+				problem = fmt.Sprintf("{%s}: only .id exists, so slugs never reach a service", body)
+			case prefix == "member":
+				if !scope.isKind {
+					problem = fmt.Sprintf("{member.id} is only in a kind scope; this is %s", scopeName)
+				}
+			case prefix == "user":
+				if !scope.isUser {
+					problem = fmt.Sprintf("{user.id} is only in the user scope; this is %s", scopeName)
+				}
+			default:
+				if !scope.isKind {
+					problem = fmt.Sprintf("{%s}: a %s route has no node", body, scopeName)
+				} else if !sliceContains(scope.chain, prefix) {
+					if _, exists := c.Kinds[prefix]; exists {
+						problem = fmt.Sprintf("{%s}: %s isn't in the %s chain", body, prefix, scopeName)
+					} else {
+						problem = fmt.Sprintf("{%s}: %q is not a kind", body, prefix)
+					}
+				}
+			}
+		} else {
+			if own == nil {
+				problem = fmt.Sprintf("{%s}: upstream_prefix takes only placeholders with a dot", body)
+			} else if !sliceContains(own, body) {
+				problem = fmt.Sprintf("{%s} isn't one of the route's params", body)
+			}
+		}
+		if problem != "" {
+			*errs = append(*errs, FieldError{Path: at, Message: problem})
+		}
+	}
+}
+
+func checkResource(c *Config, scopeName string, scope scopeKind, params []string, res Resource, at string, isAnyMember bool, errs *[]FieldError) {
+	if !scope.isKind {
+		*errs = append(*errs, FieldError{
+			Path:    at,
+			Message: fmt.Sprintf("only in a kind scope; this is %s", scopeName),
+		})
+		return
+	}
+	if c.Authorizer == nil {
+		*errs = append(*errs, FieldError{
+			Path:    at,
+			Message: "resource requires top-level authorizer to be configured",
+		})
+	}
+	if isAnyMember {
+		*errs = append(*errs, FieldError{
+			Path:    at,
+			Message: "resource cannot be set when permissions is any_member",
+		})
+	}
+	checkTemplate(c, scopeName, scope, res.ID, params, at+".id", errs)
+}
+
+func checkRateLimit(c *Config, scopeName string, scope scopeKind, rl RateLimit, at string, errs *[]FieldError) {
+	if rl.Off {
+		return
+	}
+	for _, name := range rl.Policies {
+		p, ok := c.RateLimits[name]
+		if !ok {
+			*errs = append(*errs, FieldError{
+				Path:    at,
+				Message: fmt.Sprintf("%q is not a policy in rate_limits", name),
+			})
+			continue
+		}
+		if p.CountAt == "" {
+			continue
+		}
+		if !scope.isKind {
+			*errs = append(*errs, FieldError{
+				Path:    at,
+				Message: fmt.Sprintf("%q counts at %s: count_at is only for routes in a kind scope", name, p.CountAt),
+			})
+		} else if !sliceContains(scope.chain, p.CountAt) {
+			*errs = append(*errs, FieldError{
+				Path:    at,
+				Message: fmt.Sprintf("%q counts at %s, which isn't %s or an ancestor", name, p.CountAt, scopeName),
+			})
+		}
+	}
+}
+
+// CheckPath checks a canonical route path and returns its `{param}` names.
+func CheckPath(path string) ([]string, string) {
+	if !strings.HasPrefix(path, "/") {
+		return nil, "must start with /"
+	}
+	if path == "/" {
+		return nil, ""
+	}
+	for i := 0; i < len(path); i++ {
+		if path[i] < 0x21 || path[i] > 0x7e {
+			return nil, "must be visible ASCII: no spaces; percent-encode anything else"
+		}
+	}
+	if strings.HasSuffix(path, "/") {
+		return nil, fmt.Sprintf("must not end with / (use %s)", strings.TrimRight(path, "/"))
+	}
+	var params []string
+	for _, seg := range strings.Split(path[1:], "/") {
+		if seg == "" {
+			return nil, "has an empty segment"
+		}
+		if !strings.ContainsAny(seg, "{}") {
+			for i := 0; i < len(seg); i++ {
+				if seg[i] >= 'A' && seg[i] <= 'Z' {
+					return nil, "must be lowercase outside {params}"
+				}
+			}
+			continue
+		}
+		if !strings.HasPrefix(seg, "{") || !strings.HasSuffix(seg, "}") {
+			return nil, fmt.Sprintf("%s: a param is a whole segment, such as /files/{name}", seg)
+		}
+		name := seg[1 : len(seg)-1]
+		if strings.ContainsAny(name, "{}") {
+			return nil, fmt.Sprintf("%s: a param is a whole segment, such as /files/{name}", seg)
+		}
+		if !validParamName(name) {
+			return nil, fmt.Sprintf("param {%s} must be 1-%d of letters, digits or _, not starting with a digit", name, maxParamNameLen)
+		}
+		if sliceContains(params, name) {
+			return nil, fmt.Sprintf("param {%s} appears twice", name)
+		}
+		params = append(params, name)
+	}
+	return params, ""
+}
+
+func validParamName(name string) bool {
+	if len(name) == 0 || len(name) > maxParamNameLen {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		b := name[i]
+		isLetter := (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+		isDigit := b >= '0' && b <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+// PathShape normalizes every `{param}` segment to `{}`.
+func PathShape(path string) string {
+	if path == "" || path == "/" {
+		return "/"
+	}
+	parts := strings.Split(path, "/")
+	for i := 1; i < len(parts); i++ {
+		if strings.HasPrefix(parts[i], "{") {
+			parts[i] = "{}"
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
+func checkShapes(routes []ExpandedRoute, errs *[]FieldError) {
+	first := make(map[routeShapeKey]ExpandedRoute, len(routes))
+	for _, r := range routes {
+		key := makeRouteShapeKey(r.Method, r.Path)
+		if other, ok := first[key]; ok {
+			*errs = append(*errs, FieldError{
+				Path: r.At,
+				Message: fmt.Sprintf(
+					"%s %s has the same method and shape as %s %s at %s",
+					r.Method, r.Path, other.Method, other.Path, other.At,
+				),
+			})
+		} else {
+			first[key] = r
+		}
+	}
+}
+
+func matchesReserved(candidate, reserved string) bool {
+	want := strings.Split(reserved, "/")
+	have := strings.Split(candidate, "/")
+	if len(have) != len(want) {
+		return false
+	}
+	for i := range want {
+		if !strings.HasPrefix(have[i], "{") && have[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func checkRouteChecks(routes []ExpandedRoute, errs *[]FieldError) {
+	for _, r := range routes {
+		if matchesReserved(r.Path, RouteChecksPath) {
+			*errs = append(*errs, FieldError{
+				Path: r.At,
+				Message: fmt.Sprintf(
+					"%s %s matches %s, which is reserved for gateway route checks",
+					r.Method, r.Path, RouteChecksPath,
+				),
+			})
+		}
+	}
+}
+
+func sortedMapKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func sliceContains(s []string, target string) bool {
+	for _, item := range s {
+		if item == target {
+			return true
+		}
+	}
+	return false
+}

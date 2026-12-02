@@ -87,7 +87,7 @@ func (s *Store) Evaluate(ctx context.Context, snap *feed.Snapshot, evals []Evalu
 			}
 			for i, e := range evals {
 				p := targetIdx[i]
-				if p < 0 || len(resolved[p]) == 0 {
+				if p < 0 || (len(resolved[p]) == 0 && snap.Authorizer.RequireRoles) {
 					continue
 				}
 				chain := chains[e.NodeID]

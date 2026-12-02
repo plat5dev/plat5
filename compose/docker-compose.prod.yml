@@ -20,10 +20,14 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-plat5}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB:-plat5}
+      CONTROL_PLANE_OWNER_PASSWORD: ${CONTROL_PLANE_OWNER_PASSWORD:?set CONTROL_PLANE_OWNER_PASSWORD}
+      CONTROL_PLANE_APP_PASSWORD: ${CONTROL_PLANE_APP_PASSWORD:?set CONTROL_PLANE_APP_PASSWORD}
+      IDENTITY_OWNER_PASSWORD: ${IDENTITY_OWNER_PASSWORD:?set IDENTITY_OWNER_PASSWORD}
+      IDENTITY_APP_PASSWORD: ${IDENTITY_APP_PASSWORD:?set IDENTITY_APP_PASSWORD}
       AUDIT_OWNER_PASSWORD: ${AUDIT_OWNER_PASSWORD:?set AUDIT_OWNER_PASSWORD}
       AUDIT_WRITER_PASSWORD: ${AUDIT_WRITER_PASSWORD:?set AUDIT_WRITER_PASSWORD}
     volumes:
-      - ./postgres-init.sh:/docker-entrypoint-initdb.d/10-audit-roles.sh:ro
+      - ./postgres-init.sh:/docker-entrypoint-initdb.d/10-plat5-roles.sh:ro
       - pg_data:/var/lib/postgresql/data
     networks:
       - plat5
@@ -50,8 +54,22 @@ services:
       retries: 5
     restart: unless-stopped
 
+  control-plane-migrate:
+    image: ghcr.io/plat5dev/control-plane:${PLAT5_VERSION:?set PLAT5_VERSION}
+    command: ["migrate"]
+    environment:
+      DATABASE_URL: postgres://control_plane_owner:${CONTROL_PLANE_OWNER_PASSWORD:?set CONTROL_PLANE_OWNER_PASSWORD}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable
+      APP_ROLE: control_plane_app
+    networks:
+      - plat5
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   control-plane:
     image: ghcr.io/plat5dev/control-plane:${PLAT5_VERSION:?set PLAT5_VERSION}
+    command: ["serve"]
     labels:
       service.name: control-plane
       service.namespace: edge
@@ -62,9 +80,8 @@ services:
       INTERNAL_PORT: 5003
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
       AUTH_CONFIG_FILE: ${AUTH_CONFIG_FILE:-}
-      DATABASE_URL: postgres://${POSTGRES_USER:-plat5}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable
+      DATABASE_URL: postgres://control_plane_app:${CONTROL_PLANE_APP_PASSWORD:?set CONTROL_PLANE_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable
       IDENTITY_INTERNAL_URL: http://identity:3001
-      RUST_LOG: info
       OTEL_SERVICE_NAME: control-plane
       OTEL_RESOURCE_ATTRIBUTES: service.namespace=edge,deployment.environment=prod
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
@@ -72,8 +89,8 @@ services:
     networks:
       - plat5
     depends_on:
-      postgres:
-        condition: service_healthy
+      control-plane-migrate:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:5003/health/ready"]
       interval: 10s
@@ -93,11 +110,15 @@ services:
     environment:
       PORT: 5001
       INTERNAL_PORT: 8000
-      AUTH_ISSUER: ${AUTH_ISSUER}
+      IDP_CONFIG_FILE: ${IDP_CONFIG_FILE:-}
+      AUTH_ISSUER: ${AUTH_ISSUER:-}
       AUTH_JWKS_URI: ${AUTH_JWKS_URI:-}
-      AUTH_ALLOWED_AUDIENCES: ${AUTH_ALLOWED_AUDIENCES:?set AUTH_ALLOWED_AUDIENCES}
-      AUTH_SUBJECT_CLAIM: ${AUTH_SUBJECT_CLAIM:-sub}
-      AUTH_NAME_CLAIMS: ${AUTH_NAME_CLAIMS:-name,preferred_username}
+      AUTH_ALLOWED_AUDIENCES: ${AUTH_ALLOWED_AUDIENCES:-}
+      AUTH_SUBJECT_CLAIM: ${AUTH_SUBJECT_CLAIM:-}
+      AUTH_NAME_CLAIMS: ${AUTH_NAME_CLAIMS:-}
+      AUTH_EMAIL_CLAIM: ${AUTH_EMAIL_CLAIM:-}
+      AUTH_EMAIL_VERIFIED_CLAIM: ${AUTH_EMAIL_VERIFIED_CLAIM:-}
+      AUTH_TRUST_EMAIL_CLAIM: ${AUTH_TRUST_EMAIL_CLAIM:-}
       AUTH_SCOPE_CLAIM: ${AUTH_SCOPE_CLAIM:-}
       IDENTITY_INTERNAL_URL: http://identity:3001
       ADMIT_CACHE_TTL: ${ADMIT_CACHE_TTL:-5m}
@@ -147,8 +168,22 @@ services:
       start_period: 10s
     restart: unless-stopped
 
+  identity-migrate:
+    image: ghcr.io/plat5dev/identity:${PLAT5_VERSION:?set PLAT5_VERSION}
+    command: ["migrate"]
+    environment:
+      DATABASE_URL: postgres://identity_owner:${IDENTITY_OWNER_PASSWORD:?set IDENTITY_OWNER_PASSWORD}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable
+      APP_ROLE: identity_app
+    networks:
+      - plat5
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   identity:
     image: ghcr.io/plat5dev/identity:${PLAT5_VERSION:?set PLAT5_VERSION}
+    command: ["serve"]
     labels:
       service.name: identity
       service.namespace: identity
@@ -157,7 +192,7 @@ services:
       PORT: 3000
       INTERNAL_PORT: 3001
       SECRET_BRAND: ${SECRET_BRAND:-plat5}
-      DATABASE_URL: postgres://${POSTGRES_USER:-plat5}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable
+      DATABASE_URL: postgres://identity_app:${IDENTITY_APP_PASSWORD:?set IDENTITY_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable
       CONTROL_PLANE_URL: http://control-plane:5003
       AUTHORIZER_URL: ${AUTHORIZER_URL:-}
       AUTHORIZER_TOKEN: ${AUTHORIZER_TOKEN:-}
@@ -169,8 +204,8 @@ services:
     networks:
       - plat5
     depends_on:
-      postgres:
-        condition: service_healthy
+      identity-migrate:
+        condition: service_completed_successfully
       control-plane:
         condition: service_healthy
     healthcheck:

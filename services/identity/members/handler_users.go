@@ -118,6 +118,52 @@ func (h *Handler) UserNodes(c fiber.Ctx) error {
 	return h.store.nodes.RespondList(c, list, hasMore)
 }
 
+// --- IdP links (/users/{user_id}/idp-links) ---
+
+func (h *Handler) ListIdPLinks(c fiber.Ctx) error {
+	userID := httpx.PathParam(c, "user_id")
+	list, err := h.store.ListIdPLinks(c.Context(), userID)
+	if err != nil {
+		return mapErr(c, err, "failed to list IdP links", "user", userID)
+	}
+	out := make([]IdPLinkResponse, 0, len(list))
+	for _, l := range list {
+		out = append(out, idpLinkResponse(l))
+	}
+	return c.JSON(fiber.Map{"idp_links": out})
+}
+
+func (h *Handler) AddIdPLink(c fiber.Ctx) error {
+	var req struct {
+		Issuer  string `json:"issuer"`
+		Subject string `json:"subject"`
+	}
+	if err := httpx.Body(c, &req); err != nil {
+		return err
+	}
+	userID := httpx.PathParam(c, "user_id")
+	link, err := h.store.AddIdPLink(c.Context(), userID, req.Issuer, req.Subject)
+	if err != nil {
+		return mapErr(c, err, "failed to add IdP link", "user", userID)
+	}
+	auditx.Set(c, auditx.Details{"idp_link_id": link.ID, "issuer": link.Issuer, "subject": link.Subject})
+	auditx.SetCreated(c, link.ID)
+	return c.Status(fiber.StatusCreated).JSON(idpLinkResponse(link))
+}
+
+func (h *Handler) DeleteIdPLink(c fiber.Ctx) error {
+	userID := httpx.PathParam(c, "user_id")
+	linkID := httpx.PathParam(c, "link_id")
+	removed, err := h.store.DeleteIdPLink(c.Context(), userID, linkID)
+	if err != nil {
+		return mapErr(c, err, "failed to delete IdP link", "user", userID)
+	}
+	if removed != nil {
+		auditx.Set(c, auditx.Details{"idp_link_id": removed.ID, "issuer": removed.Issuer, "subject": removed.Subject})
+	}
+	return c.SendStatus(fiber.StatusNoContent)
+}
+
 // --- service accounts ---
 
 type CreateServiceAccountRequest struct {
@@ -223,12 +269,12 @@ func (h *Handler) ListUserKeys(c fiber.Ctx) error {
 
 func (h *Handler) CreateUserKey(c fiber.Ctx) error {
 	var req struct {
-		Name         string           `json:"name"`
-		AllowedCIDRs []string         `json:"allowed_cidrs"`
-		Scopes       []string         `json:"scopes"`
-		AllowedRoots []string         `json:"allowed_roots"`
-		ExpiresAt    httpx.PatchField `json:"expires_at"`
-		ExpiresIn    httpx.PatchField `json:"expires_in"`
+		Name               string           `json:"name"`
+		AllowedCIDRs       []string         `json:"allowed_cidrs"`
+		AllowedPermissions []string         `json:"allowed_permissions"`
+		AllowedRoots       []string         `json:"allowed_roots"`
+		ExpiresAt          httpx.PatchField `json:"expires_at"`
+		ExpiresIn          httpx.PatchField `json:"expires_in"`
 	}
 	if err := httpx.OptionalBody(c, &req); err != nil {
 		return err
@@ -238,11 +284,11 @@ func (h *Handler) CreateUserKey(c fiber.Ctx) error {
 		return err
 	}
 	k, err := h.store.CreateUserKey(c.Context(), httpx.PathParam(c, "user_id"), UserKeyCreate{
-		Name:         req.Name,
-		AllowedCIDRs: req.AllowedCIDRs,
-		Scopes:       req.Scopes,
-		AllowedRoots: req.AllowedRoots,
-		ExpiresAt:    expiresAt,
+		Name:               req.Name,
+		AllowedCIDRs:       req.AllowedCIDRs,
+		AllowedPermissions: req.AllowedPermissions,
+		AllowedRoots:       req.AllowedRoots,
+		ExpiresAt:          expiresAt,
 	})
 	if err != nil {
 		return mapErr(c, err, "failed to create key", "key", "")
@@ -266,17 +312,17 @@ func decodeSlicePatch(f httpx.PatchField, field string) (*[]string, error) {
 
 func (h *Handler) PatchUserKey(c fiber.Ctx) error {
 	var req struct {
-		Name         httpx.PatchField `json:"name"`
-		AllowedCIDRs httpx.PatchField `json:"allowed_cidrs"`
-		Scopes       httpx.PatchField `json:"scopes"`
-		AllowedRoots httpx.PatchField `json:"allowed_roots"`
-		ExpiresAt    httpx.PatchField `json:"expires_at"`
-		ExpiresIn    httpx.PatchField `json:"expires_in"`
+		Name               httpx.PatchField `json:"name"`
+		AllowedCIDRs       httpx.PatchField `json:"allowed_cidrs"`
+		AllowedPermissions httpx.PatchField `json:"allowed_permissions"`
+		AllowedRoots       httpx.PatchField `json:"allowed_roots"`
+		ExpiresAt          httpx.PatchField `json:"expires_at"`
+		ExpiresIn          httpx.PatchField `json:"expires_in"`
 	}
 	if err := httpx.Body(c, &req); err != nil {
 		return err
 	}
-	if !req.Name.Set && !req.AllowedCIDRs.Set && !req.Scopes.Set && !req.AllowedRoots.Set && !req.ExpiresAt.Set && !req.ExpiresIn.Set {
+	if !req.Name.Set && !req.AllowedCIDRs.Set && !req.AllowedPermissions.Set && !req.AllowedRoots.Set && !req.ExpiresAt.Set && !req.ExpiresIn.Set {
 		return errors.FieldError("", "Nothing to update.")
 	}
 	var patch UserKeyPatch
@@ -294,12 +340,12 @@ func (h *Handler) PatchUserKey(c fiber.Ctx) error {
 		}
 		patch.AllowedCIDRs = cidrs
 	}
-	if req.Scopes.Set {
-		scopes, err := decodeSlicePatch(req.Scopes, "scopes")
+	if req.AllowedPermissions.Set {
+		perms, err := decodeSlicePatch(req.AllowedPermissions, "allowed_permissions")
 		if err != nil {
 			return err
 		}
-		patch.Scopes = scopes
+		patch.AllowedPermissions = perms
 	}
 	if req.AllowedRoots.Set {
 		roots, err := decodeSlicePatch(req.AllowedRoots, "allowed_roots")
@@ -325,8 +371,8 @@ func (h *Handler) PatchUserKey(c fiber.Ctx) error {
 	if !slices.Equal(before.AllowedCIDRs, after.AllowedCIDRs) {
 		d["allowed_cidrs"] = auditx.Change{From: before.AllowedCIDRs, To: after.AllowedCIDRs}
 	}
-	if !slices.Equal(before.Scopes, after.Scopes) {
-		d["scopes"] = auditx.Change{From: before.Scopes, To: after.Scopes}
+	if !slices.Equal(before.AllowedPermissions, after.AllowedPermissions) {
+		d["allowed_permissions"] = auditx.Change{From: before.AllowedPermissions, To: after.AllowedPermissions}
 	}
 	if !slices.Equal(before.AllowedRoots, after.AllowedRoots) {
 		d["allowed_roots"] = auditx.Change{From: before.AllowedRoots, To: after.AllowedRoots}
@@ -350,16 +396,16 @@ func (h *Handler) RevokeUserKey(c fiber.Ctx) error {
 	return c.SendStatus(fiber.StatusNoContent)
 }
 
-// --- member & service account keys (member_api_keys) ---
+// --- member & service account keys (member_api_keys / service_account_api_keys) ---
 
 func (h *Handler) parseMemberKeyCreate(c fiber.Ctx) (MemberKeyCreate, error) {
 	var req struct {
-		Name         string           `json:"name"`
-		AllowedCIDRs []string         `json:"allowed_cidrs"`
-		Scopes       []string         `json:"scopes"`
-		AllowedRoots httpx.PatchField `json:"allowed_roots"`
-		ExpiresAt    httpx.PatchField `json:"expires_at"`
-		ExpiresIn    httpx.PatchField `json:"expires_in"`
+		Name               string           `json:"name"`
+		AllowedCIDRs       []string         `json:"allowed_cidrs"`
+		AllowedPermissions []string         `json:"allowed_permissions"`
+		AllowedRoots       httpx.PatchField `json:"allowed_roots"`
+		ExpiresAt          httpx.PatchField `json:"expires_at"`
+		ExpiresIn          httpx.PatchField `json:"expires_in"`
 	}
 	if err := httpx.OptionalBody(c, &req); err != nil {
 		return MemberKeyCreate{}, err
@@ -372,21 +418,21 @@ func (h *Handler) parseMemberKeyCreate(c fiber.Ctx) (MemberKeyCreate, error) {
 		return MemberKeyCreate{}, err
 	}
 	return MemberKeyCreate{
-		Name:         req.Name,
-		AllowedCIDRs: req.AllowedCIDRs,
-		Scopes:       req.Scopes,
-		ExpiresAt:    expiresAt,
+		Name:               req.Name,
+		AllowedCIDRs:       req.AllowedCIDRs,
+		AllowedPermissions: req.AllowedPermissions,
+		ExpiresAt:          expiresAt,
 	}, nil
 }
 
 func (h *Handler) parseMemberKeyPatch(c fiber.Ctx) (MemberKeyPatch, error) {
 	var req struct {
-		Name         httpx.PatchField `json:"name"`
-		AllowedCIDRs httpx.PatchField `json:"allowed_cidrs"`
-		Scopes       httpx.PatchField `json:"scopes"`
-		AllowedRoots httpx.PatchField `json:"allowed_roots"`
-		ExpiresAt    httpx.PatchField `json:"expires_at"`
-		ExpiresIn    httpx.PatchField `json:"expires_in"`
+		Name               httpx.PatchField `json:"name"`
+		AllowedCIDRs       httpx.PatchField `json:"allowed_cidrs"`
+		AllowedPermissions httpx.PatchField `json:"allowed_permissions"`
+		AllowedRoots       httpx.PatchField `json:"allowed_roots"`
+		ExpiresAt          httpx.PatchField `json:"expires_at"`
+		ExpiresIn          httpx.PatchField `json:"expires_in"`
 	}
 	if err := httpx.Body(c, &req); err != nil {
 		return MemberKeyPatch{}, err
@@ -394,7 +440,7 @@ func (h *Handler) parseMemberKeyPatch(c fiber.Ctx) (MemberKeyPatch, error) {
 	if req.AllowedRoots.Set {
 		return MemberKeyPatch{}, errors.FieldError("allowed_roots", "Member keys are scoped to a single root and cannot set allowed_roots.")
 	}
-	if !req.Name.Set && !req.AllowedCIDRs.Set && !req.Scopes.Set && !req.ExpiresAt.Set && !req.ExpiresIn.Set {
+	if !req.Name.Set && !req.AllowedCIDRs.Set && !req.AllowedPermissions.Set && !req.ExpiresAt.Set && !req.ExpiresIn.Set {
 		return MemberKeyPatch{}, errors.FieldError("", "Nothing to update.")
 	}
 	var patch MemberKeyPatch
@@ -412,12 +458,12 @@ func (h *Handler) parseMemberKeyPatch(c fiber.Ctx) (MemberKeyPatch, error) {
 		}
 		patch.AllowedCIDRs = cidrs
 	}
-	if req.Scopes.Set {
-		scopes, err := decodeSlicePatch(req.Scopes, "scopes")
+	if req.AllowedPermissions.Set {
+		perms, err := decodeSlicePatch(req.AllowedPermissions, "allowed_permissions")
 		if err != nil {
 			return MemberKeyPatch{}, err
 		}
-		patch.Scopes = scopes
+		patch.AllowedPermissions = perms
 	}
 	expSet, expVal, err := httpx.ParseExpiry(req.ExpiresAt, req.ExpiresIn, h.store.now().UTC(), feed.ParseDuration)
 	if err != nil {
@@ -442,8 +488,8 @@ func setMemberKeyPatchAudit(c fiber.Ctx, before, after *MemberKey) {
 	if !slices.Equal(before.AllowedCIDRs, after.AllowedCIDRs) {
 		d["allowed_cidrs"] = auditx.Change{From: before.AllowedCIDRs, To: after.AllowedCIDRs}
 	}
-	if !slices.Equal(before.Scopes, after.Scopes) {
-		d["scopes"] = auditx.Change{From: before.Scopes, To: after.Scopes}
+	if !slices.Equal(before.AllowedPermissions, after.AllowedPermissions) {
+		d["allowed_permissions"] = auditx.Change{From: before.AllowedPermissions, To: after.AllowedPermissions}
 	}
 	d.ChangedPtr("expires_at", httpx.FormatTimePtr(before.ExpiresAt), httpx.FormatTimePtr(after.ExpiresAt))
 	auditx.Set(c, d)

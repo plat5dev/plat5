@@ -20,12 +20,13 @@ const (
 // at or below ScopeNodeID (or the member's root when empty) MemberID holds
 // Permission on.
 type ResourceSearch struct {
-	MemberID    string
-	Kind        string
-	Permission  string
-	ScopeNodeID string
-	Limit       int
-	After       string
+	MemberID      string
+	Kind          string
+	Permission    string
+	ScopeNodeID   string
+	Limit         int
+	After         string
+	AllowWildcard bool
 }
 
 // ResourceSearchResult is SearchResources' answer. When All is true, the
@@ -114,8 +115,40 @@ func (s *Store) SearchResources(ctx context.Context, snap *feed.Snapshot, in Res
 		return nil, op.Fail(err)
 	}
 	if ResolveWithCustom(snap, held[0], heldCustom[0]).Has(in.Permission) {
-		op.OK("all")
-		return &ResourceSearchResult{All: true}, nil
+		if in.AllowWildcard {
+			op.OK("all")
+			return &ResourceSearchResult{All: true}, nil
+		}
+		// Strict AuthZEN 1.0 default: return paginated concrete matching nodes.
+		rows, err := tx.Query(ctx, `
+			SELECT n.id
+			FROM node_ancestors a
+			JOIN nodes n ON n.id = a.node_id
+			WHERE a.ancestor_id = $1
+			  AND n.kind = $2
+			  AND n.status = 'active'
+			  AND n.id > $3
+			  AND NOT EXISTS (
+			      SELECT 1 FROM node_ancestors da JOIN nodes dn ON dn.id = da.ancestor_id
+			      WHERE da.node_id = n.id AND dn.status <> 'active'
+			  )
+			ORDER BY n.id ASC
+			LIMIT $4
+		`, scopeID, in.Kind, in.After, limit+1)
+		if err != nil {
+			return nil, op.Fail(err)
+		}
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return nil, op.Fail(err)
+		}
+		ids, hasMore := dbx.Page(ids, limit)
+		res := &ResourceSearchResult{NodeIDs: ids}
+		if hasMore && len(ids) > 0 {
+			res.NextToken = ids[len(ids)-1]
+		}
+		op.OK("ok")
+		return res, nil
 	}
 
 	kinds, roles := snap.GrantingPairs(in.Permission)
@@ -192,7 +225,7 @@ func authorizerCandidateQuery(
 	now time.Time,
 	batchLimit int,
 ) (string, []any) {
-	if snap.ExternalAuthz() && snap.ManagesRoles() {
+	if snap.ExternalAuthz() && snap.ManagesRoles() && snap.Authorizer.RequireRoles {
 		kinds, roles := snap.BindablePairs()
 		return `
 			WITH bound_nodes AS (
@@ -309,7 +342,7 @@ func (s *Store) searchWithAuthorizer(
 			rolesProp := ""
 			if managesRoles {
 				roles = ResolveRoles(snap, held[i])
-				if len(roles) == 0 {
+				if len(roles) == 0 && snap.Authorizer.RequireRoles {
 					continue
 				}
 				rolesProp = snap.Authorizer.RolesProperty

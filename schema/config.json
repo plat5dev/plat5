@@ -31,7 +31,8 @@
             "creator_role": false,
             "authorizer": {
               "properties": {
-                "roles_property": false
+                "roles_property": false,
+                "require_roles": false
               }
             },
             "kinds": {
@@ -51,6 +52,7 @@
   ],
   "properties": {
     "deletion_grace": { "$ref": "settings.json#/properties/deletion_grace" },
+    "permission_separator": { "$ref": "settings.json#/properties/permission_separator" },
     "reserved_slugs": { "$ref": "settings.json#/properties/reserved_slugs" },
     "policy_claims": { "$ref": "settings.json#/properties/policy_claims" },
     "defaults": { "$ref": "settings.json#/properties/defaults" },
@@ -60,6 +62,8 @@
     "custom_roles": { "$ref": "roles.json#/properties/custom_roles" },
     "authorizer": { "$ref": "authorizer.json#/properties/authorizer" },
     "rate_limits": { "$ref": "rate_limits.json#/properties/rate_limits" },
+    "identity": { "$ref": "services.json#/$defs/builtin_service" },
+    "audit": { "$ref": "services.json#/$defs/builtin_service" },
     "services": {
       "title": "services",
       "description": "Map of service name → service.",

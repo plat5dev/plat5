@@ -193,12 +193,12 @@ func (s *Store) insertMember(ctx context.Context, w *write, principalID, memberT
 		}
 		return "", err
 	}
-	w.event(lifecycle.MemberEvent(lifecycle.TypeMemberCreated, memberID, rootID))
+	w.event(lifecycle.MemberEvent(lifecycle.TypeMemberCreated, memberID, memberType, rootID))
 	return memberID, nil
 }
 
 // removeMember removes an active member: its direct bindings, group
-// memberships, and member API keys go, removed_at is set, and member.removed
+// memberships, and API keys go, removed_at is set, and member.removed
 // is written. For a service account member, its principal is also deleted.
 // Final.
 func (s *Store) removeMember(ctx context.Context, w *write, m *memberRow) error {
@@ -208,7 +208,11 @@ func (s *Store) removeMember(ctx context.Context, w *write, m *memberRow) error 
 	if _, err := w.tx.Exec(ctx, `DELETE FROM group_members WHERE member_id = $1`, m.id); err != nil {
 		return err
 	}
-	keyRows, err := w.tx.Query(ctx, `SELECT id FROM member_api_keys WHERE member_id = $1 AND revoked_at IS NULL`, m.id)
+	keyTable := "member_api_keys"
+	if m.memberType == MemberTypeServiceAccount {
+		keyTable = "service_account_api_keys"
+	}
+	keyRows, err := w.tx.Query(ctx, `SELECT id FROM `+keyTable+` WHERE member_id = $1 AND revoked_at IS NULL`, m.id)
 	if err != nil {
 		return err
 	}
@@ -219,7 +223,7 @@ func (s *Store) removeMember(ctx context.Context, w *write, m *memberRow) error 
 	for _, kid := range keyIDs {
 		w.invalidate(lifecycle.InvalidateKey(kid))
 	}
-	if _, err := w.tx.Exec(ctx, `DELETE FROM member_api_keys WHERE member_id = $1`, m.id); err != nil {
+	if _, err := w.tx.Exec(ctx, `DELETE FROM `+keyTable+` WHERE member_id = $1`, m.id); err != nil {
 		return err
 	}
 	if _, err := w.tx.Exec(ctx, `UPDATE members SET removed_at = $2, suspended_at = NULL WHERE id = $1`, m.id, s.now().UTC()); err != nil {
@@ -230,7 +234,7 @@ func (s *Store) removeMember(ctx context.Context, w *write, m *memberRow) error 
 			return err
 		}
 	}
-	w.event(lifecycle.MemberEvent(lifecycle.TypeMemberRemoved, m.id, m.rootID))
+	w.event(lifecycle.MemberEvent(lifecycle.TypeMemberRemoved, m.id, m.memberType, m.rootID))
 	w.invalidate(lifecycle.InvalidateMember(m.id))
 	return nil
 }

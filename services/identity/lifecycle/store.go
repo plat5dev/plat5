@@ -17,21 +17,25 @@ import (
 
 // The event types: a fixed set, whatever kinds the deployment declares.
 const (
-	TypeNodeCreated   = "node.created"
-	TypeNodeDeleted   = "node.deleted"
-	TypeNodeRestored  = "node.restored"
-	TypeNodePurged    = "node.purged"
-	TypeMemberCreated = "member.created"
-	TypeMemberRemoved = "member.removed"
-	TypeUserCreated   = "user.created"
-	TypeUserDeleted   = "user.deleted"
+	TypeNodeCreated       = "node.created"
+	TypeNodeDeleted       = "node.deleted"
+	TypeNodeRestored      = "node.restored"
+	TypeNodePurged        = "node.purged"
+	TypeMemberCreated     = "member.created"
+	TypeMemberSuspended   = "member.suspended"
+	TypeMemberReactivated = "member.reactivated"
+	TypeMemberRemoved     = "member.removed"
+	TypeUserCreated       = "user.created"
+	TypeUserSuspended     = "user.suspended"
+	TypeUserReactivated   = "user.reactivated"
+	TypeUserDeleted       = "user.deleted"
 )
 
 // Types is every event type, in the docs' order.
 var Types = []string{
 	TypeNodeCreated, TypeNodeDeleted, TypeNodeRestored, TypeNodePurged,
-	TypeMemberCreated, TypeMemberRemoved,
-	TypeUserCreated, TypeUserDeleted,
+	TypeMemberCreated, TypeMemberSuspended, TypeMemberReactivated, TypeMemberRemoved,
+	TypeUserCreated, TypeUserSuspended, TypeUserReactivated, TypeUserDeleted,
 }
 
 // lockKey serializes the log's writes. A sequence hands out ids at insert, not
@@ -40,32 +44,49 @@ var Types = []string{
 const lockKey int64 = 0x706c617435_6c63 // "plat5" "lc"
 
 // Event is one event in the log. A field the event's type doesn't carry is
-// nil: node events carry Kind, NodeID and RootID; member events MemberID and
-// RootID; user events only UserID.
+// nil: node events carry Kind, NodeID, optional ParentID and RootID; member
+// events carry MemberID, MemberType and RootID; user events carry only UserID.
 type Event struct {
 	ID         int64
 	Type       string
 	Kind       *string
 	NodeID     *string
+	ParentID   *string
 	MemberID   *string
+	MemberType *string
 	RootID     *string
 	UserID     *string
 	OccurredAt time.Time
 }
 
 // NodeEvent is a node.<op> event for one node.
-func NodeEvent(typ, kind, nodeID, rootID string) Event {
-	return Event{Type: typ, Kind: &kind, NodeID: &nodeID, RootID: &rootID}
+func NodeEvent(typ, kind, nodeID, rootID string, parentID *string) Event {
+	var p *string
+	if parentID != nil {
+		v := *parentID
+		p = &v
+	}
+	return Event{Type: typ, Kind: &kind, NodeID: &nodeID, ParentID: p, RootID: &rootID}
 }
 
 // MemberEvent is a member.<op> event.
-func MemberEvent(typ, memberID, rootID string) Event {
-	return Event{Type: typ, MemberID: &memberID, RootID: &rootID}
+func MemberEvent(typ, memberID, memberType, rootID string) Event {
+	return Event{Type: typ, MemberID: &memberID, MemberType: &memberType, RootID: &rootID}
 }
 
 // UserCreated is user.created: a user came to exist.
 func UserCreated(userID string) Event {
 	return Event{Type: TypeUserCreated, UserID: &userID}
+}
+
+// UserSuspended is user.suspended: the user was suspended.
+func UserSuspended(userID string) Event {
+	return Event{Type: TypeUserSuspended, UserID: &userID}
+}
+
+// UserReactivated is user.reactivated: the user was reactivated.
+func UserReactivated(userID string) Event {
+	return Event{Type: TypeUserReactivated, UserID: &userID}
 }
 
 // UserDeleted is user.deleted: the user's account was deleted.
@@ -104,33 +125,37 @@ func RecordCommit(ctx context.Context, tx pgx.Tx, events []Event, invalidations 
 		execs++
 		e := events[0]
 		batch.Queue(`
-			INSERT INTO events (type, kind, node_id, member_id, root_id, user_id)
-			VALUES ($1, $2, $3, $4, $5, $6)
-		`, e.Type, e.Kind, e.NodeID, e.MemberID, e.RootID, e.UserID)
+			INSERT INTO events (type, kind, node_id, parent_id, member_id, member_type, root_id, user_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		`, e.Type, e.Kind, e.NodeID, e.ParentID, e.MemberID, e.MemberType, e.RootID, e.UserID)
 	} else if len(events) > 1 {
 		execs++
 		n := len(events)
 		types := make([]string, n)
 		kinds := make([]*string, n)
 		nodeIDs := make([]*string, n)
+		parentIDs := make([]*string, n)
 		memberIDs := make([]*string, n)
+		memberTypes := make([]*string, n)
 		rootIDs := make([]*string, n)
 		userIDs := make([]*string, n)
 		for i, e := range events {
 			types[i] = e.Type
 			kinds[i] = e.Kind
 			nodeIDs[i] = e.NodeID
+			parentIDs[i] = e.ParentID
 			memberIDs[i] = e.MemberID
+			memberTypes[i] = e.MemberType
 			rootIDs[i] = e.RootID
 			userIDs[i] = e.UserID
 		}
 		batch.Queue(`
-			INSERT INTO events (type, kind, node_id, member_id, root_id, user_id)
-			SELECT u.type, u.kind, u.node_id, u.member_id, u.root_id, u.user_id
-			FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
-				WITH ORDINALITY AS u (type, kind, node_id, member_id, root_id, user_id, ord)
+			INSERT INTO events (type, kind, node_id, parent_id, member_id, member_type, root_id, user_id)
+			SELECT u.type, u.kind, u.node_id, u.parent_id, u.member_id, u.member_type, u.root_id, u.user_id
+			FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[])
+				WITH ORDINALITY AS u (type, kind, node_id, parent_id, member_id, member_type, root_id, user_id, ord)
 			ORDER BY u.ord
-		`, types, kinds, nodeIDs, memberIDs, rootIDs, userIDs)
+		`, types, kinds, nodeIDs, parentIDs, memberIDs, memberTypes, rootIDs, userIDs)
 	}
 	hasInvs := queueInvalidations(batch, invalidations)
 	br := tx.SendBatch(ctx, batch)
@@ -176,7 +201,7 @@ func (s *Store) List(ctx context.Context, after int64, limit int, types []string
 	ctx, cancel := context.WithTimeout(ctx, dbx.DefaultTimeout)
 	defer cancel()
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, type, kind, node_id, member_id, root_id, user_id, occurred_at
+		SELECT id, type, kind, node_id, parent_id, member_id, member_type, root_id, user_id, occurred_at
 		FROM events
 		WHERE id > $1 AND ($2::text[] IS NULL OR type = ANY($2))
 		ORDER BY id ASC
@@ -187,7 +212,7 @@ func (s *Store) List(ctx context.Context, after int64, limit int, types []string
 	}
 	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (*Event, error) {
 		var e Event
-		err := r.Scan(&e.ID, &e.Type, &e.Kind, &e.NodeID, &e.MemberID, &e.RootID, &e.UserID, &e.OccurredAt)
+		err := r.Scan(&e.ID, &e.Type, &e.Kind, &e.NodeID, &e.ParentID, &e.MemberID, &e.MemberType, &e.RootID, &e.UserID, &e.OccurredAt)
 		return &e, err
 	})
 	if err != nil {

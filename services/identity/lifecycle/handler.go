@@ -48,7 +48,9 @@ type EventResponse struct {
 	Type       string  `json:"type"`
 	Kind       *string `json:"kind,omitempty"`
 	NodeID     *string `json:"node_id,omitempty"`
+	ParentID   *string `json:"parent_id,omitempty"`
 	MemberID   *string `json:"member_id,omitempty"`
+	MemberType *string `json:"member_type,omitempty"`
 	RootID     *string `json:"root_id,omitempty"`
 	UserID     *string `json:"user_id,omitempty"`
 	OccurredAt string  `json:"occurred_at"`
@@ -108,7 +110,9 @@ func response(events []*Event, more bool) ListResponse {
 			Type:       e.Type,
 			Kind:       e.Kind,
 			NodeID:     e.NodeID,
+			ParentID:   e.ParentID,
 			MemberID:   e.MemberID,
+			MemberType: e.MemberType,
 			RootID:     e.RootID,
 			UserID:     e.UserID,
 			OccurredAt: httpx.FormatTime(e.OccurredAt),

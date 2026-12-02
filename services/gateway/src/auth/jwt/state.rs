@@ -8,8 +8,6 @@ use serde::Deserialize;
 use tokio::sync::{broadcast, watch, Mutex, RwLock};
 use tracing::{info, warn};
 
-use super::Audiences;
-
 const FETCH_TIMEOUT_SECS: u64 = 10;
 const RETRY_INTERVAL_SECS: u64 = 2;
 const REFRESH_INTERVAL_SECS: u64 = 15 * 60;
@@ -39,7 +37,7 @@ pub struct JwtValidatorState {
     issuer: Arc<str>,
     jwks_uri: Option<Arc<str>>,
     discovered_jwks_uri: Arc<RwLock<Option<String>>>,
-    allowed_audiences: Audiences,
+    allowed_audiences: Vec<String>,
     jwks: Arc<ArcSwapOption<JwkSet>>,
     client: reqwest::Client,
     /// In-flight fetch & unknown-kid refresh cooldown. Waiters subscribe; the
@@ -50,7 +48,7 @@ pub struct JwtValidatorState {
 }
 
 impl JwtValidatorState {
-    pub fn new(issuer: String, jwks_uri: Option<String>, allowed_audiences: Audiences) -> Self {
+    pub fn new(issuer: String, jwks_uri: Option<String>, allowed_audiences: Vec<String>) -> Self {
         Self::with_refresh_cooldown(
             issuer,
             jwks_uri,
@@ -62,7 +60,7 @@ impl JwtValidatorState {
     pub fn with_refresh_cooldown(
         issuer: String,
         jwks_uri: Option<String>,
-        allowed_audiences: Audiences,
+        allowed_audiences: Vec<String>,
         refresh_cooldown: Duration,
     ) -> Self {
         let client = reqwest::Client::builder()
@@ -257,7 +255,7 @@ impl JwtValidatorState {
         self.issuer.to_string()
     }
 
-    pub fn get_allowed_audiences(&self) -> &Audiences {
+    pub fn get_allowed_audiences(&self) -> &[String] {
         &self.allowed_audiences
     }
 
@@ -473,7 +471,7 @@ mod tests {
         let state = JwtValidatorState::new(
             "https://auth".into(),
             Some(format!("http://{addr}/jwks")),
-            Audiences::Any,
+            vec!["api".into()],
         );
         let mut tasks = Vec::new();
         for _ in 0..8 {
@@ -548,7 +546,7 @@ mod tests {
         let state = JwtValidatorState::with_refresh_cooldown(
             "https://auth".into(),
             Some(format!("http://{addr}/jwks")),
-            Audiences::Any,
+            vec!["api".into()],
             Duration::from_millis(150),
         );
 

@@ -76,14 +76,14 @@ func TestNormalizeAllowedCIDRs(t *testing.T) {
 	}
 }
 
-func TestNormalizeScopesAndAllowedRootsAndExpiry(t *testing.T) {
-	got, err := normalizeScopes([]string{"project:write", " project:read ", "project:read"})
+func TestNormalizeAllowedPermissionsAndAllowedRootsAndExpiry(t *testing.T) {
+	got, err := normalizeAllowedPermissions([]string{"project:write", " project:read ", "project:read"})
 	if err != nil || !slices.Equal(got, []string{"project:read", "project:write"}) {
-		t.Fatalf("scopes: got %v, err %v", got, err)
+		t.Fatalf("allowed_permissions: got %v, err %v", got, err)
 	}
 	for _, bad := range [][]string{{"*"}, {""}, {"Bad:Perm"}, {"a b"}} {
-		if _, err := normalizeScopes(bad); err == nil {
-			t.Errorf("scopes %v: expected error", bad)
+		if _, err := normalizeAllowedPermissions(bad); err == nil {
+			t.Errorf("allowed_permissions %v: expected error", bad)
 		}
 	}
 

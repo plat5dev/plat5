@@ -75,6 +75,7 @@ type MemberResponse struct {
 	ID     string  `json:"id"`
 	Type   string  `json:"type"`
 	Name   *string `json:"name"`
+	Email  *string `json:"email"`
 	Status string  `json:"status"`
 }
 
@@ -82,18 +83,18 @@ type MembershipResponse struct {
 	MemberID    string            `json:"member_id"`
 	Status      string            `json:"status"`
 	Bindings    []BindingResponse `json:"bindings"`
-	Permissions []string          `json:"permissions"`
+	Permissions *[]string         `json:"permissions,omitempty"`
 }
 
 type RoleResponse struct {
-	ID          string   `json:"id"`
-	DisplayName string   `json:"display_name"`
-	Description string   `json:"description,omitempty"`
-	Source      string   `json:"source"`
-	Permissions []string `json:"permissions"`
-	BindableAt  []string `json:"bindable_at"`
-	CreatedAt   *string  `json:"created_at,omitempty"`
-	UpdatedAt   *string  `json:"updated_at,omitempty"`
+	ID          string    `json:"id"`
+	DisplayName string    `json:"display_name"`
+	Description string    `json:"description,omitempty"`
+	Source      string    `json:"source"`
+	Permissions *[]string `json:"permissions,omitempty"`
+	BindableAt  []string  `json:"bindable_at"`
+	CreatedAt   *string   `json:"created_at,omitempty"`
+	UpdatedAt   *string   `json:"updated_at,omitempty"`
 }
 
 type RolesResponse struct {
@@ -138,17 +139,26 @@ func memberResponse(m *MemberView) MemberResponse {
 		ID:     m.ID,
 		Type:   m.Type,
 		Name:   m.Name,
+		Email:  m.Email,
 		Status: m.Status(),
 	}
 }
 
-func roleResponse(r RoleView) RoleResponse {
+func roleResponse(r RoleView, externalAuthz bool) RoleResponse {
+	var permsPtr *[]string
+	if !externalAuthz {
+		p := r.Permissions
+		if p == nil {
+			p = []string{}
+		}
+		permsPtr = &p
+	}
 	return RoleResponse{
 		ID:          r.ID,
 		DisplayName: r.DisplayName,
 		Description: r.Description,
 		Source:      r.Source,
-		Permissions: r.Permissions,
+		Permissions: permsPtr,
 		BindableAt:  r.BindableAt,
 		CreatedAt:   httpx.FormatTimePtr(r.CreatedAt),
 		UpdatedAt:   httpx.FormatTimePtr(r.UpdatedAt),
@@ -198,7 +208,12 @@ func (h *Handler) ListBindings(c fiber.Ctx) error {
 	default:
 		return errors.FieldError("inherited", errors.FallbackValidation)
 	}
-	list, hasMore, err := h.store.ListBindings(c.Context(), snap, httpx.PathParam(c, "node_id"), inherited, limit, after)
+	filter := BindingsFilter{
+		Inherited: inherited,
+		MemberID:  strings.TrimSpace(c.Query("member_id")),
+		GroupID:   strings.TrimSpace(c.Query("group_id")),
+	}
+	list, hasMore, err := h.store.ListBindings(c.Context(), snap, httpx.PathParam(c, "node_id"), filter, limit, after)
 	if err != nil {
 		return mapErr(c, err, "failed to list bindings", "binding", "")
 	}
@@ -303,15 +318,11 @@ func (h *Handler) Membership(c fiber.Ctx) error {
 	if err != nil {
 		return mapErr(c, err, "failed to read membership", "member", memberID)
 	}
-	perms := m.Permissions
-	if perms == nil {
-		perms = []string{}
-	}
 	return c.JSON(MembershipResponse{
 		MemberID:    m.MemberID,
 		Status:      m.Status,
 		Bindings:    bindingResponses(m.Bindings),
-		Permissions: perms,
+		Permissions: m.Permissions,
 	})
 }
 
@@ -490,7 +501,7 @@ func (h *Handler) Roles(c fiber.Ctx) error {
 	}
 	out := RolesResponse{Roles: make([]RoleResponse, 0, len(roles)), CreatorRole: snap.CreatorRole}
 	for _, r := range roles {
-		out.Roles = append(out.Roles, roleResponse(r))
+		out.Roles = append(out.Roles, roleResponse(r, snap.ExternalAuthz()))
 	}
 	return c.JSON(out)
 }
@@ -529,7 +540,7 @@ func (h *Handler) CreateRole(c fiber.Ctx) error {
 	}
 	auditx.Set(c, auditx.Details{"role_id": r.ID})
 	auditx.SetCreated(c, r.ID)
-	return c.Status(fiber.StatusCreated).JSON(roleResponse(*r))
+	return c.Status(fiber.StatusCreated).JSON(roleResponse(*r, false))
 }
 
 func (h *Handler) GetRole(c fiber.Ctx) error {
@@ -542,7 +553,7 @@ func (h *Handler) GetRole(c fiber.Ctx) error {
 	if err != nil {
 		return mapErr(c, err, "failed to get role", "role", roleID)
 	}
-	return c.JSON(roleResponse(*r))
+	return c.JSON(roleResponse(*r, snap.ExternalAuthz()))
 }
 
 func (h *Handler) PatchRole(c fiber.Ctx) error {
@@ -574,7 +585,7 @@ func (h *Handler) PatchRole(c fiber.Ctx) error {
 		d["bindable_at"] = auditx.Change{From: before.BindableAt, To: after.BindableAt}
 	}
 	auditx.Set(c, d)
-	return c.JSON(roleResponse(*after))
+	return c.JSON(roleResponse(*after, false))
 }
 
 func (h *Handler) DeleteRole(c fiber.Ctx) error {

@@ -1,0 +1,901 @@
+{
+  "revision": 1,
+  "services": {
+    "audit": {
+      "builtin": true,
+      "routes": [
+        {
+          "method": "GET",
+          "node_param": "environment.id",
+          "permissions": [
+            "audit:read"
+          ],
+          "scope": "environment",
+          "upstream": "/nodes/{environment.id}/audit-events"
+        },
+        {
+          "method": "GET",
+          "node_param": "organization.id",
+          "permissions": [
+            "audit:read"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/audit-events"
+        },
+        {
+          "method": "GET",
+          "node_param": "project.id",
+          "permissions": [
+            "audit:read"
+          ],
+          "scope": "project",
+          "upstream": "/nodes/{project.id}/audit-events"
+        },
+        {
+          "method": "GET",
+          "scope": "user",
+          "upstream": "/users/{user.id}/audit-events"
+        }
+      ],
+      "timeouts": {
+        "connect": "10s",
+        "read": "30s"
+      },
+      "url": "http://audit:3002"
+    },
+    "identity": {
+      "builtin": true,
+      "routes": [
+        {
+          "method": "GET",
+          "node_param": "environment.id",
+          "permissions": [
+            "environment:read"
+          ],
+          "scope": "environment",
+          "upstream": "/nodes/{environment.id}"
+        },
+        {
+          "method": "PATCH",
+          "node_param": "environment.id",
+          "permissions": [
+            "environment:write"
+          ],
+          "scope": "environment",
+          "upstream": "/nodes/{environment.id}"
+        },
+        {
+          "method": "DELETE",
+          "node_param": "environment.id",
+          "permissions": [
+            "environment:delete"
+          ],
+          "scope": "environment",
+          "upstream": "/nodes/{environment.id}"
+        },
+        {
+          "method": "GET",
+          "node_param": "environment.id",
+          "permissions": [
+            "environment:bindings:read"
+          ],
+          "scope": "environment",
+          "upstream": "/nodes/{environment.id}/bindings"
+        },
+        {
+          "method": "POST",
+          "node_param": "environment.id",
+          "permissions": [
+            "environment:bindings:write"
+          ],
+          "scope": "environment",
+          "upstream": "/nodes/{environment.id}/bindings"
+        },
+        {
+          "method": "PATCH",
+          "node_param": "environment.id",
+          "permissions": [
+            "environment:bindings:write"
+          ],
+          "scope": "environment",
+          "upstream": "/nodes/{environment.id}/bindings/{binding_id}"
+        },
+        {
+          "method": "DELETE",
+          "node_param": "environment.id",
+          "permissions": [
+            "environment:bindings:write"
+          ],
+          "scope": "environment",
+          "upstream": "/nodes/{environment.id}/bindings/{binding_id}"
+        },
+        {
+          "method": "GET",
+          "node_param": "environment.id",
+          "permissions": "any_member",
+          "scope": "environment",
+          "upstream": "/nodes/{environment.id}/memberships/{member.id}"
+        },
+        {
+          "method": "POST",
+          "node_param": "environment.id",
+          "permissions": [
+            "environment:delete"
+          ],
+          "scope": "environment",
+          "upstream": "/nodes/{environment.id}/restore"
+        },
+        {
+          "method": "GET",
+          "node_param": "environment.id",
+          "permissions": "any_member",
+          "scope": "environment",
+          "upstream": "/nodes/{environment.id}/roles"
+        },
+        {
+          "method": "GET",
+          "node_param": "environment.id",
+          "permissions": [
+            "environment:bindings:read"
+          ],
+          "scope": "environment",
+          "upstream": "/nodes/{environment.id}/service-accounts"
+        },
+        {
+          "method": "POST",
+          "node_param": "environment.id",
+          "permissions": [
+            "environment:bindings:write"
+          ],
+          "scope": "environment",
+          "upstream": "/nodes/{environment.id}/service-accounts"
+        },
+        {
+          "method": "GET",
+          "node_param": "environment.id",
+          "permissions": [
+            "environment:bindings:read"
+          ],
+          "scope": "environment",
+          "upstream": "/nodes/{environment.id}/service-accounts/{service_account_id}"
+        },
+        {
+          "method": "PATCH",
+          "node_param": "environment.id",
+          "permissions": [
+            "environment:bindings:write"
+          ],
+          "scope": "environment",
+          "upstream": "/nodes/{environment.id}/service-accounts/{service_account_id}"
+        },
+        {
+          "method": "DELETE",
+          "node_param": "environment.id",
+          "permissions": [
+            "environment:bindings:write"
+          ],
+          "scope": "environment",
+          "upstream": "/nodes/{environment.id}/service-accounts/{service_account_id}"
+        },
+        {
+          "method": "GET",
+          "node_param": "environment.id",
+          "permissions": [
+            "environment:bindings:write"
+          ],
+          "scope": "environment",
+          "upstream": "/nodes/{environment.id}/service-accounts/{service_account_id}/keys"
+        },
+        {
+          "method": "POST",
+          "node_param": "environment.id",
+          "permissions": [
+            "environment:bindings:write"
+          ],
+          "scope": "environment",
+          "upstream": "/nodes/{environment.id}/service-accounts/{service_account_id}/keys"
+        },
+        {
+          "method": "PATCH",
+          "node_param": "environment.id",
+          "permissions": [
+            "environment:bindings:write"
+          ],
+          "scope": "environment",
+          "upstream": "/nodes/{environment.id}/service-accounts/{service_account_id}/keys/{key_id}"
+        },
+        {
+          "method": "DELETE",
+          "node_param": "environment.id",
+          "permissions": [
+            "environment:bindings:write"
+          ],
+          "scope": "environment",
+          "upstream": "/nodes/{environment.id}/service-accounts/{service_account_id}/keys/{key_id}"
+        },
+        {
+          "method": "GET",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:read"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}"
+        },
+        {
+          "method": "PATCH",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}"
+        },
+        {
+          "method": "DELETE",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:delete"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}"
+        },
+        {
+          "method": "GET",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:read"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/bindings"
+        },
+        {
+          "method": "POST",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/bindings"
+        },
+        {
+          "method": "PATCH",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/bindings/{binding_id}"
+        },
+        {
+          "method": "DELETE",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/bindings/{binding_id}"
+        },
+        {
+          "method": "GET",
+          "node_param": "organization.id",
+          "permissions": "any_member",
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/children/project"
+        },
+        {
+          "method": "POST",
+          "node_param": "organization.id",
+          "permissions": [
+            "project:create"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/children/project"
+        },
+        {
+          "method": "GET",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:read"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/groups"
+        },
+        {
+          "method": "POST",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/groups"
+        },
+        {
+          "method": "GET",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:read"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/groups/{group_id}"
+        },
+        {
+          "method": "PATCH",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/groups/{group_id}"
+        },
+        {
+          "method": "DELETE",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/groups/{group_id}"
+        },
+        {
+          "method": "GET",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:read"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/groups/{group_id}/members"
+        },
+        {
+          "method": "POST",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/groups/{group_id}/members"
+        },
+        {
+          "method": "DELETE",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/groups/{group_id}/members/{member_id}"
+        },
+        {
+          "method": "GET",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/invites"
+        },
+        {
+          "method": "POST",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/invites"
+        },
+        {
+          "method": "DELETE",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/invites/{invite_id}"
+        },
+        {
+          "method": "GET",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:read"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/members"
+        },
+        {
+          "method": "POST",
+          "node_param": "organization.id",
+          "permissions": "any_member",
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/members/lookup"
+        },
+        {
+          "method": "GET",
+          "node_param": "organization.id",
+          "permissions": "any_member",
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/members/{member.id}"
+        },
+        {
+          "method": "DELETE",
+          "node_param": "organization.id",
+          "permissions": "any_member",
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/members/{member.id}"
+        },
+        {
+          "method": "GET",
+          "node_param": "organization.id",
+          "permissions": "any_member",
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/members/{member.id}/keys"
+        },
+        {
+          "method": "POST",
+          "node_param": "organization.id",
+          "permissions": "any_member",
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/members/{member.id}/keys"
+        },
+        {
+          "method": "PATCH",
+          "node_param": "organization.id",
+          "permissions": "any_member",
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/members/{member.id}/keys/{key_id}"
+        },
+        {
+          "method": "DELETE",
+          "node_param": "organization.id",
+          "permissions": "any_member",
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/members/{member.id}/keys/{key_id}"
+        },
+        {
+          "method": "GET",
+          "node_param": "organization.id",
+          "permissions": "any_member",
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/members/{member_id}"
+        },
+        {
+          "method": "DELETE",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/members/{member_id}"
+        },
+        {
+          "method": "GET",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:read"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/members/{member_id}/keys"
+        },
+        {
+          "method": "DELETE",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/members/{member_id}/keys/{key_id}"
+        },
+        {
+          "method": "PATCH",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/members/{member_id}/status"
+        },
+        {
+          "method": "GET",
+          "node_param": "organization.id",
+          "permissions": "any_member",
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/memberships/{member.id}"
+        },
+        {
+          "method": "GET",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:read"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/permissions"
+        },
+        {
+          "method": "POST",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:delete"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/restore"
+        },
+        {
+          "method": "GET",
+          "node_param": "organization.id",
+          "permissions": "any_member",
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/roles"
+        },
+        {
+          "method": "POST",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/roles"
+        },
+        {
+          "method": "GET",
+          "node_param": "organization.id",
+          "permissions": "any_member",
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/roles/{role_id}"
+        },
+        {
+          "method": "PATCH",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/roles/{role_id}"
+        },
+        {
+          "method": "DELETE",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/roles/{role_id}"
+        },
+        {
+          "method": "GET",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:read"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/security-policy"
+        },
+        {
+          "method": "PATCH",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/security-policy"
+        },
+        {
+          "method": "GET",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:read"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/service-accounts"
+        },
+        {
+          "method": "POST",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/service-accounts"
+        },
+        {
+          "method": "GET",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:read"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/service-accounts/{service_account_id}"
+        },
+        {
+          "method": "PATCH",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/service-accounts/{service_account_id}"
+        },
+        {
+          "method": "DELETE",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/service-accounts/{service_account_id}"
+        },
+        {
+          "method": "GET",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/service-accounts/{service_account_id}/keys"
+        },
+        {
+          "method": "POST",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/service-accounts/{service_account_id}/keys"
+        },
+        {
+          "method": "PATCH",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/service-accounts/{service_account_id}/keys/{key_id}"
+        },
+        {
+          "method": "DELETE",
+          "node_param": "organization.id",
+          "permissions": [
+            "organization:bindings:write"
+          ],
+          "scope": "organization",
+          "upstream": "/nodes/{organization.id}/service-accounts/{service_account_id}/keys/{key_id}"
+        },
+        {
+          "method": "GET",
+          "node_param": "project.id",
+          "permissions": [
+            "project:read"
+          ],
+          "scope": "project",
+          "upstream": "/nodes/{project.id}"
+        },
+        {
+          "method": "PATCH",
+          "node_param": "project.id",
+          "permissions": [
+            "project:write"
+          ],
+          "scope": "project",
+          "upstream": "/nodes/{project.id}"
+        },
+        {
+          "method": "DELETE",
+          "node_param": "project.id",
+          "permissions": [
+            "project:delete"
+          ],
+          "scope": "project",
+          "upstream": "/nodes/{project.id}"
+        },
+        {
+          "method": "GET",
+          "node_param": "project.id",
+          "permissions": [
+            "project:bindings:read"
+          ],
+          "scope": "project",
+          "upstream": "/nodes/{project.id}/bindings"
+        },
+        {
+          "method": "POST",
+          "node_param": "project.id",
+          "permissions": [
+            "project:bindings:write"
+          ],
+          "scope": "project",
+          "upstream": "/nodes/{project.id}/bindings"
+        },
+        {
+          "method": "PATCH",
+          "node_param": "project.id",
+          "permissions": [
+            "project:bindings:write"
+          ],
+          "scope": "project",
+          "upstream": "/nodes/{project.id}/bindings/{binding_id}"
+        },
+        {
+          "method": "DELETE",
+          "node_param": "project.id",
+          "permissions": [
+            "project:bindings:write"
+          ],
+          "scope": "project",
+          "upstream": "/nodes/{project.id}/bindings/{binding_id}"
+        },
+        {
+          "method": "GET",
+          "node_param": "project.id",
+          "permissions": "any_member",
+          "scope": "project",
+          "upstream": "/nodes/{project.id}/children/environment"
+        },
+        {
+          "method": "POST",
+          "node_param": "project.id",
+          "permissions": [
+            "environment:create"
+          ],
+          "scope": "project",
+          "upstream": "/nodes/{project.id}/children/environment"
+        },
+        {
+          "method": "GET",
+          "node_param": "project.id",
+          "permissions": "any_member",
+          "scope": "project",
+          "upstream": "/nodes/{project.id}/memberships/{member.id}"
+        },
+        {
+          "method": "POST",
+          "node_param": "project.id",
+          "permissions": [
+            "project:delete"
+          ],
+          "scope": "project",
+          "upstream": "/nodes/{project.id}/restore"
+        },
+        {
+          "method": "GET",
+          "node_param": "project.id",
+          "permissions": "any_member",
+          "scope": "project",
+          "upstream": "/nodes/{project.id}/roles"
+        },
+        {
+          "method": "GET",
+          "node_param": "project.id",
+          "permissions": [
+            "project:bindings:read"
+          ],
+          "scope": "project",
+          "upstream": "/nodes/{project.id}/service-accounts"
+        },
+        {
+          "method": "POST",
+          "node_param": "project.id",
+          "permissions": [
+            "project:bindings:write"
+          ],
+          "scope": "project",
+          "upstream": "/nodes/{project.id}/service-accounts"
+        },
+        {
+          "method": "GET",
+          "node_param": "project.id",
+          "permissions": [
+            "project:bindings:read"
+          ],
+          "scope": "project",
+          "upstream": "/nodes/{project.id}/service-accounts/{service_account_id}"
+        },
+        {
+          "method": "PATCH",
+          "node_param": "project.id",
+          "permissions": [
+            "project:bindings:write"
+          ],
+          "scope": "project",
+          "upstream": "/nodes/{project.id}/service-accounts/{service_account_id}"
+        },
+        {
+          "method": "DELETE",
+          "node_param": "project.id",
+          "permissions": [
+            "project:bindings:write"
+          ],
+          "scope": "project",
+          "upstream": "/nodes/{project.id}/service-accounts/{service_account_id}"
+        },
+        {
+          "method": "GET",
+          "node_param": "project.id",
+          "permissions": [
+            "project:bindings:write"
+          ],
+          "scope": "project",
+          "upstream": "/nodes/{project.id}/service-accounts/{service_account_id}/keys"
+        },
+        {
+          "method": "POST",
+          "node_param": "project.id",
+          "permissions": [
+            "project:bindings:write"
+          ],
+          "scope": "project",
+          "upstream": "/nodes/{project.id}/service-accounts/{service_account_id}/keys"
+        },
+        {
+          "method": "PATCH",
+          "node_param": "project.id",
+          "permissions": [
+            "project:bindings:write"
+          ],
+          "scope": "project",
+          "upstream": "/nodes/{project.id}/service-accounts/{service_account_id}/keys/{key_id}"
+        },
+        {
+          "method": "DELETE",
+          "node_param": "project.id",
+          "permissions": [
+            "project:bindings:write"
+          ],
+          "scope": "project",
+          "upstream": "/nodes/{project.id}/service-accounts/{service_account_id}/keys/{key_id}"
+        },
+        {
+          "method": "POST",
+          "scope": "user",
+          "upstream": "/roots/organization"
+        },
+        {
+          "method": "GET",
+          "scope": "user",
+          "upstream": "/users/{user.id}"
+        },
+        {
+          "method": "PATCH",
+          "scope": "user",
+          "upstream": "/users/{user.id}"
+        },
+        {
+          "method": "DELETE",
+          "scope": "user",
+          "upstream": "/users/{user.id}"
+        },
+        {
+          "method": "POST",
+          "scope": "user",
+          "upstream": "/users/{user.id}/invites/redeem"
+        },
+        {
+          "method": "GET",
+          "scope": "user",
+          "upstream": "/users/{user.id}/keys"
+        },
+        {
+          "method": "POST",
+          "scope": "user",
+          "upstream": "/users/{user.id}/keys"
+        },
+        {
+          "method": "PATCH",
+          "scope": "user",
+          "upstream": "/users/{user.id}/keys/{key_id}"
+        },
+        {
+          "method": "DELETE",
+          "scope": "user",
+          "upstream": "/users/{user.id}/keys/{key_id}"
+        },
+        {
+          "method": "GET",
+          "scope": "user",
+          "upstream": "/users/{user.id}/nodes"
+        }
+      ],
+      "timeouts": {
+        "connect": "10s",
+        "read": "30s"
+      },
+      "url": "http://identity:3000"
+    }
+  }
+}

@@ -54,6 +54,20 @@ impl CorsPolicy {
         Ok(true)
     }
 
+    /// Strips any `Access-Control-*` response headers set by an upstream service
+    /// so the gateway's own CORS policy is authoritative (Level 3.6).
+    pub fn strip_upstream_headers(header: &mut ResponseHeader) {
+        let names: Vec<_> = header
+            .headers
+            .keys()
+            .filter(|name| name.as_str().starts_with("access-control-"))
+            .cloned()
+            .collect();
+        for name in names {
+            header.remove_header(&name);
+        }
+    }
+
     /// On every response but a preflight: the origin, and the headers a browser may read.
     pub fn apply(&self, header: &mut ResponseHeader, request_origin: Option<&str>) -> Result<()> {
         if self.apply_origin(header, request_origin)? {
@@ -152,5 +166,24 @@ mod tests {
             header_of(&h, "Access-Control-Allow-Origin").as_deref(),
             Some("*")
         );
+    }
+
+    #[test]
+    fn upstream_cors_headers_are_stripped_before_applying_gateway_policy() {
+        let p = CorsPolicy::new(vec!["https://app.example.com".into()], &[]);
+        let mut h = ResponseHeader::build(200, None).unwrap();
+        h.insert_header("Access-Control-Allow-Origin", "*").unwrap();
+        h.insert_header("Access-Control-Allow-Credentials", "true")
+            .unwrap();
+        h.insert_header("Access-Control-Expose-Headers", "X-Secret")
+            .unwrap();
+        h.insert_header("X-App-Header", "keep").unwrap();
+
+        CorsPolicy::strip_upstream_headers(&mut h);
+        p.apply(&mut h, Some("https://evil.example")).unwrap();
+        assert_eq!(header_of(&h, "Access-Control-Allow-Origin"), None);
+        assert_eq!(header_of(&h, "Access-Control-Allow-Credentials"), None);
+        assert_eq!(header_of(&h, "Access-Control-Expose-Headers"), None);
+        assert_eq!(header_of(&h, "X-App-Header").as_deref(), Some("keep"));
     }
 }

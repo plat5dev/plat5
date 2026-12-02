@@ -75,10 +75,12 @@ func TestAddMember(t *testing.T) {
 		t.Fatalf("a refused add wrote %v", got)
 	}
 
+	// Layer A allows adding a member without an initial root role (e.g. for child/group bindings).
+	e.expect(e.call("POST", "/nodes/"+org.ID+"/members", "", `{"idp": {"issuer": "i", "subject": "roleless"}}`), 201, "roleless member add")
+
 	for _, c := range []struct{ body, msg string }{
 		{`{"idp": {"issuer": "", "subject": ""}, "role": "member"}`, "Choose someone to add."},
 		{`{"role": "member"}`, "Choose someone to add."},
-		{`{"idp": {"issuer": "i", "subject": "a"}}`, "Choose a role."},
 		{`{"idp": {"issuer": "i", "subject": "a"}, "role": "nope"}`, "That role doesn't exist."},
 		{`{"idp": {"issuer": "i", "subject": "a"}, "role": "viewer"}`, "That role can't be given on this organization."},
 	} {
@@ -300,8 +302,9 @@ func TestMembership(t *testing.T) {
 }
 
 var (
-	userKeyRe   = regexp.MustCompile(`^plat5-uk-1-[A-Za-z0-9_-]{43}$`)
-	memberKeyRe = regexp.MustCompile(`^plat5-mk-1-[A-Za-z0-9_-]{43}$`)
+	userKeyRe           = regexp.MustCompile(`^plat5-uk-1-[A-Za-z0-9_-]{43}$`)
+	memberKeyRe         = regexp.MustCompile(`^plat5-mk-1-[A-Za-z0-9_-]{43}$`)
+	serviceAccountKeyRe = regexp.MustCompile(`^plat5-sa-1-[A-Za-z0-9_-]{43}$`)
 )
 
 func TestServiceAccountsAndKeys(t *testing.T) {
@@ -323,8 +326,11 @@ func TestServiceAccountsAndKeys(t *testing.T) {
 	if e.bindingOf(sa, p.ID) == "" {
 		t.Fatal("not bound where it belongs")
 	}
+	// Layer A: creating a service account without a role succeeds with no binding.
+	roleless := e.call("POST", "/nodes/"+p.ID+"/service-accounts", "", `{"name": "roleless"}`)
+	e.expect(roleless, 201, "roleless service account")
+	e.expect(e.call("DELETE", "/nodes/"+p.ID+"/service-accounts/"+roleless.str("id"), "", ""), 204, "cleanup roleless")
 	for _, c := range []struct{ body, msg string }{
-		{`{"name": "x"}`, "Choose a role."},
 		{`{"role": "viewer"}`, "Name is required."},
 		{`{"name": "` + strings.Repeat("x", 129) + `", "role": "viewer"}`, "Name is too long."},
 		{`{"name": "x", "role": "member"}`, "That role can't be given on this project."},
@@ -352,7 +358,7 @@ func TestServiceAccountsAndKeys(t *testing.T) {
 	r = e.call("POST", "/nodes/"+p.ID+"/service-accounts/"+sa+"/keys", "", ``)
 	e.expect(r, 201, "key")
 	secret, keyID := r.str("key"), r.str("id")
-	if !memberKeyRe.MatchString(secret) || r.str("name") != "Unnamed key" || r.str("key_prefix") != secret[:len("plat5-mk-1-")+4] || !id.Valid(keyID) {
+	if !serviceAccountKeyRe.MatchString(secret) || r.str("name") != "Unnamed key" || r.str("key_prefix") != secret[:len("plat5-sa-1-")+4] || !id.Valid(keyID) {
 		t.Fatalf("key %v", r.body)
 	}
 	if !strings.Contains(r.headers[auditx.Header], keyID) || strings.Contains(r.headers[auditx.Header], secret) {
@@ -362,7 +368,7 @@ func TestServiceAccountsAndKeys(t *testing.T) {
 	if keys := r.list("keys"); len(keys) != 1 || keys[0]["key"] != nil {
 		t.Fatalf("list keys %v", keys)
 	}
-	if n := e.count(`SELECT count(*) FROM member_api_keys WHERE key_hash = encode(sha256($1::bytea), 'hex')`, secret); n != 1 {
+	if n := e.count(`SELECT count(*) FROM service_account_api_keys WHERE key_hash = encode(sha256($1::bytea), 'hex')`, secret); n != 1 {
 		t.Fatal("key not stored as its hash")
 	}
 	e.expect(e.call("DELETE", "/nodes/"+p.ID+"/service-accounts/"+sa+"/keys/"+keyID, "", ""), 204, "revoke")
@@ -385,7 +391,7 @@ func TestServiceAccountsAndKeys(t *testing.T) {
 		t.Fatalf("events %v", got)
 	}
 	if e.count(`SELECT count(*) FROM principals WHERE kind = 'service_account' AND node_id = $1`, p.ID) != 0 ||
-		e.count(`SELECT count(*) FROM member_api_keys WHERE member_id = $1`, sa) != 0 {
+		e.count(`SELECT count(*) FROM service_account_api_keys WHERE member_id = $1`, sa) != 0 {
 		t.Fatal("principal or keys left behind")
 	}
 	r = e.call("GET", "/nodes/"+org.ID+"/members/"+sa, "", "")
@@ -535,7 +541,7 @@ func TestMemberKeysLifecycle(t *testing.T) {
 	e.expect(e.call("GET", "/nodes/"+folder.ID+"/members/"+bobM+"/keys", "", ""), 404, "child node")
 
 	// Create, list, patch, revoke for a user member.
-	r := e.call("POST", "/nodes/"+org.ID+"/members/"+bobM+"/keys", "", `{"name": "org-bot", "scopes": ["project:read"]}`)
+	r := e.call("POST", "/nodes/"+org.ID+"/members/"+bobM+"/keys", "", `{"name": "org-bot", "allowed_permissions": ["project:read"]}`)
 	e.expect(r, 201, "create member key")
 	secret, keyID := r.str("key"), r.str("id")
 	if !memberKeyRe.MatchString(secret) || r.str("name") != "org-bot" || r.str("key_prefix") != secret[:len("plat5-mk-1-")+4] {
@@ -562,16 +568,18 @@ func TestMemberKeysLifecycle(t *testing.T) {
 	e.expect(e.call("DELETE", "/nodes/"+org.ID+"/members/"+bobM+"/keys/"+keyID, "", ""), 204, "revoke on suspended")
 	e.expect(e.call("PATCH", "/nodes/"+org.ID+"/members/"+bobM+"/status", "", `{"status": "active"}`), 200, "reactivate bob")
 
-	// Service account member: GET and DELETE work via /members/{id}/keys; POST and PATCH are 404.
+	// Service account member: strict 3-class separation — /members/{id}/keys returns 404 for all operations.
+	e.expect(e.call("GET", "/nodes/"+org.ID+"/members/"+saM+"/keys", "", ""), 404, "list sa keys via member route")
 	e.expect(e.call("POST", "/nodes/"+org.ID+"/members/"+saM+"/keys", "", `{"name": "nope"}`), 404, "post on sa member")
-	saKeys := e.call("GET", "/nodes/"+org.ID+"/members/"+saM+"/keys", "", "")
-	e.expect(saKeys, 200, "list sa keys via member route")
+	saKeys := e.call("GET", "/nodes/"+folder.ID+"/service-accounts/"+saM+"/keys", "", "")
+	e.expect(saKeys, 200, "list sa keys via service-account route")
 	if len(saKeys.list("keys")) != 1 {
 		t.Fatalf("expected 1 sa key, got %v", saKeys.list("keys"))
 	}
 	saKeyID := saKeys.list("keys")[0]["id"].(string)
 	e.expect(e.call("PATCH", "/nodes/"+org.ID+"/members/"+saM+"/keys/"+saKeyID, "", `{"name": "nope"}`), 404, "patch on sa member")
-	e.expect(e.call("DELETE", "/nodes/"+org.ID+"/members/"+saM+"/keys/"+saKeyID, "", ""), 204, "revoke sa key via member route")
+	e.expect(e.call("DELETE", "/nodes/"+org.ID+"/members/"+saM+"/keys/"+saKeyID, "", ""), 404, "revoke sa key via member route")
+	e.expect(e.call("DELETE", "/nodes/"+folder.ID+"/service-accounts/"+saM+"/keys/"+saKeyID, "", ""), 204, "revoke sa key via service-account route")
 
 	// Removing a user member deletes its member_api_keys rows.
 	e.expect(e.call("POST", "/nodes/"+org.ID+"/members/"+bobM+"/keys", "", `{"name": "live-bot"}`), 201, "live key before remove")

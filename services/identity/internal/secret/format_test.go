@@ -12,13 +12,16 @@ func TestPrefixes(t *testing.T) {
 	if got := MemberKeyPrefix("plat5"); got != "plat5-mk-1-" {
 		t.Fatalf("member key prefix %q", got)
 	}
+	if got := ServiceAccountKeyPrefix("plat5"); got != "plat5-sa-1-" {
+		t.Fatalf("service account key prefix %q", got)
+	}
 	if got := InvitePrefix("acme"); got != "acme-i-1-" {
 		t.Fatalf("invite prefix %q", got)
 	}
 }
 
 func TestParseGenerated(t *testing.T) {
-	for _, prefix := range []string{UserKeyPrefix("plat5"), MemberKeyPrefix("plat5"), InvitePrefix("plat5")} {
+	for _, prefix := range []string{UserKeyPrefix("plat5"), MemberKeyPrefix("plat5"), ServiceAccountKeyPrefix("plat5"), InvitePrefix("plat5")} {
 		s, err := Generate(prefix)
 		if err != nil {
 			t.Fatal(err)

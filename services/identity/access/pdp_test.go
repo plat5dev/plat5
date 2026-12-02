@@ -110,6 +110,10 @@ func TestHTTPPDPWireAndFailClosed(t *testing.T) {
 						rec.WriteHeader(http.StatusBadRequest)
 						return rec.Result(), nil
 					}
+					if len(body.Context) == 0 {
+						rec.WriteHeader(http.StatusBadRequest)
+						return rec.Result(), nil
+					}
 					evals := make([]map[string]bool, len(body.Evaluations))
 					for i, item := range body.Evaluations {
 						evals[i] = map[string]bool{"decision": item.Resource.ID == "01p1"}
@@ -195,7 +199,7 @@ func TestHTTPPDPWireAndFailClosed(t *testing.T) {
 	}
 }
 
-func TestWithSubjectContextAndNestedRolesProperty(t *testing.T) {
+func TestWithSubjectContextAndRolesProperty(t *testing.T) {
 	req := BuildNodeAuthzenRequest("01m1", "01org", "project:read", "project", "01p1", []ChainNode{
 		{Kind: "organization", ID: "01org"},
 		{Kind: "project", ID: "01p1"},
@@ -213,13 +217,9 @@ func TestWithSubjectContextAndNestedRolesProperty(t *testing.T) {
 	if props["root_id"] != "01org" || props["member_type"] != "user" {
 		t.Fatalf("unexpected subject properties: %#v", props)
 	}
-	cerbos, ok := props["cerbos"].(map[string]any)
-	if !ok {
-		t.Fatalf("expected nested cerbos map, got %#v", props)
-	}
-	roles, ok := cerbos["roles"].([]any)
+	roles, ok := props["cerbos.roles"].([]any)
 	if !ok || len(roles) != 2 || roles[0] != "admin" || roles[1] != "viewer" {
-		t.Fatalf("unexpected cerbos.roles: %#v", cerbos["roles"])
+		t.Fatalf("unexpected cerbos.roles: %#v", props["cerbos.roles"])
 	}
 
 	// ResolveRoles expands transitive includes and sorts/deduplicates.
@@ -247,13 +247,15 @@ func TestAuthorizerCandidateQueryWithAndWithoutRoles(t *testing.T) {
 	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
 	envAuthz := &feed.Authorizer{URL: "http://cerbos:3592", Timeout: 2 * time.Second}
 
-	withRolesSnap, err := feed.ParseWithAuthorizer([]byte(`{
+	// Default authorizer + roles (require_roles: false) evaluates all live nodes
+	// so PDPs with role-independent policies are still consulted.
+	defaultRolesSnap, err := feed.ParseWithAuthorizer([]byte(`{
 		"revision": 1, "deletion_grace": "30d",
 		"kinds": {
 			"organization": { "list_permission": "organization:read" },
 			"project": { "parent": "organization", "list_permission": "project:read" }
 		},
-		"authorizer": { "mode": "authzen", "roles_property": "cerbos.roles" },
+		"authorizer": { "mode": "authzen", "roles_property": "roles" },
 		"roles": {
 			"admin": { "bindable_at": ["organization", "project"] },
 			"viewer": { "bindable_at": ["project"] }
@@ -263,12 +265,37 @@ func TestAuthorizerCandidateQueryWithAndWithoutRoles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !withRolesSnap.ExternalAuthz() || !withRolesSnap.ManagesRoles() {
-		t.Fatal("expected authorizer + roles snapshot")
+	if defaultRolesSnap.Authorizer.RequireRoles {
+		t.Fatal("require_roles should default to false")
+	}
+	qDef, argsDef := authorizerCandidateQuery(defaultRolesSnap, "01scope", "project", "01after", "01member", now, 50)
+	if strings.Contains(qDef, "WITH bound_nodes AS") || len(argsDef) != 4 {
+		t.Fatalf("authorizer + roles with require_roles=false should not anchor on bindings, got %d args:\n%s", len(argsDef), qDef)
+	}
+
+	// Opt-in require_roles: true anchors candidates on bindings.
+	withRolesSnap, err := feed.ParseWithAuthorizer([]byte(`{
+		"revision": 1, "deletion_grace": "30d",
+		"kinds": {
+			"organization": { "list_permission": "organization:read" },
+			"project": { "parent": "organization", "list_permission": "project:read" }
+		},
+		"authorizer": { "mode": "authzen", "roles_property": "cerbos.roles", "require_roles": true },
+		"roles": {
+			"admin": { "bindable_at": ["organization", "project"] },
+			"viewer": { "bindable_at": ["project"] }
+		},
+		"creator_role": "admin"
+	}`), envAuthz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !withRolesSnap.ExternalAuthz() || !withRolesSnap.ManagesRoles() || !withRolesSnap.Authorizer.RequireRoles {
+		t.Fatal("expected authorizer + roles + require_roles snapshot")
 	}
 	q, args := authorizerCandidateQuery(withRolesSnap, "01scope", "project", "01after", "01member", now, 50)
 	if !strings.Contains(q, "WITH bound_nodes AS") || !strings.Contains(q, "FROM bindings") || !strings.Contains(q, "FROM group_members") {
-		t.Fatalf("authorizer + roles should use binding-anchored CTE query, got:\n%s", q)
+		t.Fatalf("authorizer + roles + require_roles should use binding-anchored CTE query, got:\n%s", q)
 	}
 	if len(args) != 8 {
 		t.Fatalf("expected 8 args for binding-anchored query, got %d", len(args))

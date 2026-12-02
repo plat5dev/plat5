@@ -120,6 +120,7 @@ type MemberView struct {
 	RootID    string
 	Type      string
 	Name      *string
+	Email     *string
 	Suspended bool
 	Removed   bool
 	CreatedAt time.Time
@@ -136,13 +137,13 @@ func (m *MemberView) Status() string {
 }
 
 const memberViewSelect = `
-	SELECT m.id, m.root_id, m.member_type, p.name, m.suspended_at IS NOT NULL, m.removed_at IS NOT NULL, m.created_at
+	SELECT m.id, m.root_id, m.member_type, p.name, p.email, m.suspended_at IS NOT NULL, m.removed_at IS NOT NULL, m.created_at
 	FROM members m LEFT JOIN principals p ON p.id = m.principal_id
 	WHERE `
 
 func scanMemberView(row dbx.Scannable) (*MemberView, error) {
 	var m MemberView
-	if err := row.Scan(&m.ID, &m.RootID, &m.Type, &m.Name, &m.Suspended, &m.Removed, &m.CreatedAt); err != nil {
+	if err := row.Scan(&m.ID, &m.RootID, &m.Type, &m.Name, &m.Email, &m.Suspended, &m.Removed, &m.CreatedAt); err != nil {
 		return nil, err
 	}
 	return &m, nil

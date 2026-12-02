@@ -47,14 +47,15 @@ func newTestStore(t *testing.T) (*Store, *pgxpool.Pool) {
 	return s, pool
 }
 
-// testIntent is a service account's event on project 01p of org 01o.
+// testIntent is a member key's event on project 01p of org 01o.
 func testIntent(requestID string, at time.Time) *Intent {
 	return &Intent{
-		RequestID:  requestID,
+		Source:     SourceGateway,
+		RequestID:  strPtr(requestID),
 		OccurredAt: at.UTC().Truncate(time.Millisecond),
 		RootID:     strPtr("01o"),
 		Nodes:      []Node{{Kind: "organization", ID: "01o"}, {Kind: "project", ID: "01p"}},
-		Actor: Actor{MemberID: strPtr("01m"), AuthType: strPtr(AuthMemberKey),
+		Actor: Actor{Type: ActorMember, MemberID: strPtr("01m"), AuthType: strPtr(AuthMemberKey),
 			KeyID: strPtr("01k")},
 		Service: "identity",
 		Method:  strPtr("PATCH"),
@@ -67,10 +68,11 @@ func testIntent(requestID string, at time.Time) *Intent {
 // userEvent is a person's event on a user route: no root, no nodes.
 func userEvent(requestID string, at time.Time) *Intent {
 	return &Intent{
-		RequestID:  requestID,
+		Source:     SourceGateway,
+		RequestID:  strPtr(requestID),
 		OccurredAt: at.UTC().Truncate(time.Millisecond),
 		Nodes:      []Node{},
-		Actor:      Actor{UserID: strPtr("01u"), AuthType: strPtr(AuthJWT)},
+		Actor:      Actor{Type: ActorUser, UserID: strPtr("01u"), AuthType: strPtr(AuthJWT)},
 		Service:    "identity",
 		Method:     strPtr("POST"),
 		Route:      strPtr("/orgs"),
@@ -88,7 +90,11 @@ func ptrTime(t time.Time) *time.Time { return &t }
 func requestIDs(list []*Event) []string {
 	var got []string
 	for _, e := range list {
-		got = append(got, e.RequestID)
+		if e.RequestID != nil {
+			got = append(got, *e.RequestID)
+		} else {
+			got = append(got, "")
+		}
 	}
 	return got
 }
@@ -292,11 +298,11 @@ func TestListNewestFirstWithFilters(t *testing.T) {
 	}
 
 	page, hasMore, err := s.List(ctx, Filter{Log: "01o", NodeRead: true, Limit: 2})
-	if err != nil || !hasMore || len(page) != 2 || page[0].RequestID != "req-4" || page[1].RequestID != "req-3" {
+	if err != nil || !hasMore || len(page) != 2 || *page[0].RequestID != "req-4" || *page[1].RequestID != "req-3" {
 		t.Fatalf("first page: %v %v %+v", err, hasMore, page)
 	}
 	page, hasMore, err = s.List(ctx, Filter{Log: "01o", NodeRead: true, Limit: 10, StartingAfter: page[1].ID})
-	if err != nil || hasMore || len(page) != 3 || page[0].RequestID != "req-2" || page[2].RequestID != "req-0" {
+	if err != nil || hasMore || len(page) != 3 || *page[0].RequestID != "req-2" || *page[2].RequestID != "req-0" {
 		t.Fatalf("next page walks to older events: %v %v %+v", err, hasMore, page)
 	}
 
@@ -404,7 +410,7 @@ func TestReadsByNode(t *testing.T) {
 		}
 	}
 	mine, _, err := s.List(ctx, Filter{Log: UserLog("01u"), Limit: 10})
-	if err != nil || len(mine) != 1 || mine[0].RequestID != "user-route" || mine[0].RootID != nil || len(mine[0].Nodes) != 0 ||
+	if err != nil || len(mine) != 1 || *mine[0].RequestID != "user-route" || mine[0].RootID != nil || len(mine[0].Nodes) != 0 ||
 		*mine[0].Actor.UserID != "01u" || mine[0].Actor.MemberID != nil {
 		t.Fatalf("person's log: %v %+v", err, mine)
 	}
@@ -444,7 +450,7 @@ func TestUserRouteEventIsInTheNamedNodeIDsLogs(t *testing.T) {
 	}
 	for _, log := range []string{"01n", "01np"} {
 		theirs, _, err := s.List(ctx, Filter{Log: log, NodeRead: true, Limit: 10})
-		if err != nil || len(theirs) != 1 || theirs[0].RequestID != "redeem" || *theirs[0].Actor.MemberID != "01nm" || theirs[0].Actor.UserID != nil {
+		if err != nil || len(theirs) != 1 || *theirs[0].RequestID != "redeem" || theirs[0].Actor.Type != ActorMember || *theirs[0].Actor.MemberID != "01nm" || theirs[0].Actor.UserID != nil {
 			t.Fatalf("%s's log: %v %+v", log, err, theirs)
 		}
 		for actor, want := range map[string]int{"01nm": 1, "01u": 0} {
@@ -470,10 +476,11 @@ func TestStoresWhatItsSent(t *testing.T) {
 	s, _ := newTestStore(t)
 	ctx := context.Background()
 	in := &Intent{
-		RequestID:  "odd",
+		Source:     SourceGateway,
+		RequestID:  strPtr("odd"),
 		OccurredAt: time.Now().UTC().Truncate(time.Millisecond),
 		Nodes:      []Node{{Kind: "organization", ID: "01o"}},
-		Actor:      Actor{MemberID: strPtr("01m"), UserID: strPtr("01u"), AuthType: strPtr("mtls"), KeyID: strPtr("01k")},
+		Actor:      Actor{Type: ActorMember, MemberID: strPtr("01m"), UserID: strPtr("01u"), AuthType: strPtr("mtls"), KeyID: strPtr("01k")},
 		Service:    "e10s",
 		Params:     map[string]string{},
 	}
@@ -553,5 +560,62 @@ func TestExportCommitOrderAndCursorAhead(t *testing.T) {
 	head, err = s.ExportHead(ctx)
 	if err != nil || head != c2 {
 		t.Fatalf("head = %d, want %d (err=%v)", head, c2, err)
+	}
+}
+
+func TestRecordServiceEventOutboxAndDedupe(t *testing.T) {
+	s, pool := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	// A gateway event and a service outbox event sharing the same request_id
+	// and timestamp must NOT collide.
+	if created, err := s.CreateIntent(ctx, testIntent("req-shared", now), &Outcome{Outcome: OutcomeResponded, Status: intPtr(200)}); err != nil || !created {
+		t.Fatalf("gateway intent: %v %v", created, err)
+	}
+	svcIn := &Intent{
+		Source:         SourceService,
+		RequestID:      strPtr("req-shared"),
+		IdempotencyKey: strPtr("outbox-inv-1"),
+		Action:         strPtr("invoice.finalized"),
+		OccurredAt:     now,
+		RootID:         strPtr("01o"),
+		Nodes:          []Node{{Kind: "organization", ID: "01o"}},
+		Actor:          Actor{Type: ActorSystem, Ref: strPtr("billing-worker")},
+		Service:        "billing",
+		Params:         map[string]string{},
+	}
+	svcOut := &Outcome{
+		Outcome:   OutcomeRecorded,
+		Details:   json.RawMessage(`{"amount_cents":4200}`),
+		CreatedID: strPtr("01inv1"),
+	}
+	id1, created, err := s.RecordServiceEvent(ctx, svcIn, svcOut)
+	if err != nil || !created || id1 == "" {
+		t.Fatalf("first service write: id=%q created=%v err=%v", id1, created, err)
+	}
+	id2, created, err := s.RecordServiceEvent(ctx, svcIn, svcOut)
+	if err != nil || created || id2 != id1 {
+		t.Fatalf("duplicate service write: id=%q want=%q created=%v err=%v", id2, id1, created, err)
+	}
+
+	// Queryable by node, created_id, source=service, action=invoice.finalized.
+	svcList, _, err := s.List(ctx, Filter{Log: "01inv1", NodeRead: true, Source: SourceService, Action: "invoice.finalized", Limit: 10})
+	if err != nil || len(svcList) != 1 {
+		t.Fatalf("service event list: %v %+v", err, svcList)
+	}
+	if e := svcList[0]; e.Source != SourceService || *e.Action != "invoice.finalized" || e.Actor.Type != ActorSystem || *e.Actor.Ref != "billing-worker" || e.Outcome.Outcome != OutcomeRecorded {
+		t.Fatalf("service event shape: %+v", e)
+	}
+
+	// Service events arrive finalized and are immutable under audit_events_guard.
+	if _, err := pool.Exec(ctx, `UPDATE audit_events SET details = '{}' WHERE id = $1`, id1); err == nil {
+		t.Fatal("guard trigger allowed mutating a service event")
+	}
+
+	// Both gateway and service events stream on GET /internal/events in commit order.
+	exported, _, err := s.Export(ctx, 0, 10)
+	if err != nil || len(exported) != 2 || exported[0].Source != SourceGateway || exported[1].Source != SourceService {
+		t.Fatalf("export: %v %+v", err, exported)
 	}
 }

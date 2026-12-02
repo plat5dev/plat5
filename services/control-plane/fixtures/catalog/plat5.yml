@@ -1,8 +1,7 @@
 # The config the shared fixtures are made from: one parent per kind, a chain
-# three kinds deep, the example role set, and identity's and audit's routes in
-# services/, as plat5 routes generate writes them for these kinds. The control
-# plane's tests write what it serves for this config beside it
-# (UPDATE_FIXTURES=1 cargo test catalog); identity's, audit's and the gateway's
+# three kinds deep, the example role set, and declarative identity/audit blocks.
+# The control plane's tests write what it serves for this config beside it
+# (UPDATE_FIXTURES=1 go test ./...); identity's, audit's and the gateway's
 # tests read those files.
 deletion_grace: 30d
 reserved_slugs: [new, settings, api, admin]
@@ -34,6 +33,5 @@ rate_limits:
   standard: { requests: 60, window: 60s }
 defaults:
   rate_limit: [standard]
-services:
-  - services/identity.yml
-  - services/audit.yml
+identity: true
+audit: true

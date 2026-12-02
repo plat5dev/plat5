@@ -100,7 +100,7 @@ func (e *env) snap() *feed.Snapshot { return e.src.Current() }
 
 func (e *env) person(subject string) string {
 	e.t.Helper()
-	_, userID, _, err := e.members.FirstSignIn(e.ctx, "https://idp.test", subject, "")
+	_, userID, _, err := e.members.FirstSignIn(e.ctx, "https://idp.test", subject, "", "")
 	if err != nil {
 		e.t.Fatal(err)
 	}

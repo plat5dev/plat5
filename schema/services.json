@@ -11,9 +11,46 @@
   "$defs": {
     "service_name": {
       "title": "service name",
-      "description": "The file's one top-level key: 1–128 of `[A-Za-z0-9._-]`. No name is reserved. The `service` on every audit event.",
+      "description": "Lowercase identifier, `[a-z][a-z0-9-]{0,63}`, max 64 characters. Matches the `service` recorded on audit events and operator service routing.",
       "type": "string",
-      "pattern": "^[A-Za-z0-9._-]{1,128}$"
+      "pattern": "^[a-z][a-z0-9-]{0,63}$"
+    },
+    "builtin_service": {
+      "title": "built-in platform service",
+      "description": "Exposes Plat5's built-in `identity` or `audit` routes at the gateway (`true` for defaults, `false` or omitted for unexposed, or an object overriding URL, timeouts, body limit, route exclusions, or per-route overrides). Matching routes declared by user services automatically take precedence.",
+      "oneOf": [
+        { "type": "boolean" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "url": { "$ref": "#/$defs/service/properties/url" },
+            "timeouts": { "$ref": "settings.json#/$defs/timeouts" },
+            "max_body_bytes": { "$ref": "settings.json#/$defs/max_body_bytes" },
+            "exclude": {
+              "title": "exclude",
+              "description": "Built-in routes to omit (`\"<METHOD> /public/path\"`, matched by HTTP method and path shape).",
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/route_selector" }
+            },
+            "overrides": {
+              "title": "overrides",
+              "description": "Per-route overrides keyed by `\"<METHOD> /public/path\"` (matched by HTTP method and path shape).",
+              "type": "object",
+              "propertyNames": { "$ref": "#/$defs/route_selector" },
+              "additionalProperties": { "$ref": "#/$defs/method" }
+            }
+          }
+        }
+      ]
+    },
+    "route_selector": {
+      "title": "route selector",
+      "description": "HTTP method and public path separated by a single space (e.g. `POST /orgs` or `GET /orgs/{organization}/members`).",
+      "type": "string",
+      "maxLength": 1040,
+      "pattern": "^(GET|POST|PUT|PATCH|DELETE|HEAD) /[\\x21-\\x7e]*$"
     },
     "service": {
       "title": "service",
@@ -91,7 +128,7 @@
         },
         "methods": {
           "title": "methods",
-          "description": "The verbs: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`. A list is a map with no overrides. In a map, each verb's `permissions`, `rate_limit`, `audit`, and `resource` override the route's.",
+          "description": "The verbs: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`. A list is a map with no overrides. In a map, each verb's `permissions`, `rate_limit`, `audit`, `require_jwt`, and `resource` override the route's.",
           "oneOf": [
             { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "$ref": "#/$defs/verb" } },
             {
@@ -124,9 +161,9 @@
           "description": "Default `false`. `true` lets the route's node be deleted (not purged); its own bindings are kept until purge and still count here, so whoever managed the node can restore it. For identity's restore route ([`reference/api/internal.md`](../api/internal.md#admit)). Kind scopes only.",
           "type": "boolean"
         },
-        "user_credential": {
-          "title": "user_credential",
-          "description": "Default `false`. `true` requires an un-narrowed user credential (the same eligibility as a `user` route: an unscoped IdP JWT or an unscoped, root-unrestricted personal user key; refuses member keys, service accounts, and narrowed credentials). Used on self-service member key routes to prevent scope escalation. Kind scopes only.",
+        "require_jwt": {
+          "title": "require_jwt",
+          "description": "Default `false`. `true` requires an un-narrowed interactive IdP JWT (`jwt_authenticated: true`) and refuses all API keys (`user_key`, `member_key`, `service_account_key`) and narrowed tokens. Valid in `kind` and `user` scopes; forbidden in `public`.",
           "type": "boolean"
         },
         "resource": {
@@ -157,6 +194,7 @@
         "permissions": { "$ref": "#/$defs/permissions" },
         "rate_limit": { "$ref": "#/$defs/rate_limit" },
         "audit": { "type": "boolean" },
+        "require_jwt": { "type": "boolean" },
         "resource": { "$ref": "authorizer.json#/$defs/resource" }
       }
     },

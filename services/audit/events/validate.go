@@ -19,6 +19,7 @@ import (
 
 type intentRequest struct {
 	OccurredAt *string           `json:"occurred_at"`
+	Action     *string           `json:"action"`
 	Nodes      []Node            `json:"nodes"`
 	Actor      Actor             `json:"actor"`
 	Service    *string           `json:"service"`
@@ -34,6 +35,25 @@ type intentRequest struct {
 	CreatedID     *string         `json:"created_id"`
 	NamedNodeIDs  []string        `json:"named_node_ids"`
 	NamedMemberID *string         `json:"named_member_id"`
+}
+
+type serviceEventRequest struct {
+	IdempotencyKey *string           `json:"idempotency_key"`
+	OccurredAt     *string           `json:"occurred_at"`
+	RequestID      *string           `json:"request_id"`
+	Service        *string           `json:"service"`
+	Action         *string           `json:"action"`
+	Nodes          []Node            `json:"nodes"`
+	Actor          Actor             `json:"actor"`
+	Method         *string           `json:"method"`
+	Route          *string           `json:"route"`
+	Params         map[string]string `json:"params"`
+	IP             *string           `json:"ip"`
+	UserAgent      *string           `json:"user_agent"`
+	Details        json.RawMessage   `json:"details"`
+	CreatedID      *string           `json:"created_id"`
+	NamedNodeIDs   []string          `json:"named_node_ids"`
+	NamedMemberID  *string           `json:"named_member_id"`
 }
 
 type outcomeRequest struct {
@@ -58,8 +78,35 @@ func decode(body []byte, dst any) error {
 	return nil
 }
 
-// ParseIntent reads an intent body for requestID. A refusal's intent carries
-// its outcome, returned as final; otherwise the outcome is nil.
+func validActorType(t string) bool {
+	switch t {
+	case ActorMember, ActorUser, ActorSystem, ActorSupport:
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeGatewayActorType(a *Actor) error {
+	if a.Type == "" {
+		switch {
+		case a.MemberID != nil:
+			a.Type = ActorMember
+		case a.UserID != nil:
+			a.Type = ActorUser
+		default:
+			a.Type = ActorSystem
+		}
+		return nil
+	}
+	if !validActorType(a.Type) {
+		return errors.FieldError("actor.type", "")
+	}
+	return nil
+}
+
+// ParseIntent reads a gateway intent body for requestID. A refusal's intent
+// carries its outcome, returned as final; otherwise the outcome is nil.
 func ParseIntent(requestID string, body []byte) (*Intent, *Outcome, error) {
 	if requestID == "" {
 		return nil, nil, errors.FieldError("request_id", "")
@@ -84,9 +131,15 @@ func ParseIntent(requestID string, body []byte) (*Intent, *Outcome, error) {
 	if req.Outcome != nil && *req.Outcome == "" {
 		return nil, nil, errors.FieldError("outcome", "")
 	}
+	if err := normalizeGatewayActorType(&req.Actor); err != nil {
+		return nil, nil, err
+	}
 
+	reqID := requestID
 	in := &Intent{
-		RequestID:  requestID,
+		Source:     SourceGateway,
+		RequestID:  &reqID,
+		Action:     req.Action,
 		OccurredAt: at,
 		Nodes:      req.Nodes,
 		Actor:      req.Actor,
@@ -116,6 +169,69 @@ func ParseIntent(requestID string, body []byte) (*Intent, *Outcome, error) {
 		return nil, nil, err
 	}
 	return in, final, nil
+}
+
+// ParseServiceEvent reads a POST /internal/events body for an opt-in
+// transactional outbox or background-job audit event (Contract 7).
+func ParseServiceEvent(body []byte) (*Intent, *Outcome, error) {
+	var req serviceEventRequest
+	if err := decode(body, &req); err != nil {
+		return nil, nil, err
+	}
+	if req.IdempotencyKey == nil || *req.IdempotencyKey == "" || len(*req.IdempotencyKey) > 256 || !visibleASCII(*req.IdempotencyKey) {
+		return nil, nil, errors.FieldError("idempotency_key", "")
+	}
+	if req.OccurredAt == nil {
+		return nil, nil, errors.FieldError("occurred_at", "")
+	}
+	at, err := parseOccurredAt(*req.OccurredAt)
+	if err != nil {
+		return nil, nil, err
+	}
+	if req.Service == nil || *req.Service == "" {
+		return nil, nil, errors.FieldError("service", "")
+	}
+	if req.Action == nil || *req.Action == "" || len(*req.Action) > 128 || !visibleASCII(*req.Action) {
+		return nil, nil, errors.FieldError("action", "")
+	}
+	if !validActorType(req.Actor.Type) {
+		return nil, nil, errors.FieldError("actor.type", "")
+	}
+	if req.RequestID != nil && *req.RequestID == "" {
+		return nil, nil, errors.FieldError("request_id", "")
+	}
+
+	out, err := parseOutcomeFields(OutcomeRecorded, nil, req.Details, req.CreatedID, req.NamedNodeIDs, req.NamedMemberID, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	in := &Intent{
+		Source:         SourceService,
+		RequestID:      req.RequestID,
+		IdempotencyKey: req.IdempotencyKey,
+		Action:         req.Action,
+		OccurredAt:     at,
+		Nodes:          req.Nodes,
+		Actor:          req.Actor,
+		Service:        *req.Service,
+		Method:         req.Method,
+		Route:          req.Route,
+		Params:         req.Params,
+		IP:             req.IP,
+		UserAgent:      req.UserAgent,
+	}
+	if in.Nodes == nil {
+		in.Nodes = []Node{}
+	}
+	if in.Params == nil {
+		in.Params = map[string]string{}
+	}
+	if len(in.Nodes) > 0 {
+		root := in.Nodes[0].ID
+		in.RootID = &root
+	}
+	return in, out, nil
 }
 
 // ParseOutcome reads an outcome body. Pending is not an outcome.

@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://plat5.com/schema/idp_auth.json",
+  "title": "Identity provider authentication",
+  "description": "Multi-issuer OIDC/JWT verification and per-issuer claim mapping for the Plat5 gateway and operator front door (IDP_CONFIG_FILE).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["issuers"],
+  "properties": {
+    "issuers": {
+      "title": "issuers",
+      "description": "Trusted OIDC/JWT issuers. Each entry must have a unique `name` and unique `issuer` URL.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": { "$ref": "#/$defs/issuer" }
+    }
+  },
+  "$defs": {
+    "issuer": {
+      "title": "issuer",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "issuer", "audiences"],
+      "properties": {
+        "name": {
+          "title": "name",
+          "description": "Short unique label for this issuer (e.g. `plat5-auth`, `auth0`, `okta`).",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+        },
+        "issuer": {
+          "title": "issuer",
+          "description": "Exact JWT `iss` claim value and base URL for OIDC Discovery (`{issuer}/.well-known/openid-configuration`).",
+          "type": "string",
+          "pattern": "^https?://[^\\s]+$"
+        },
+        "jwks_uri": {
+          "title": "jwks_uri",
+          "description": "Optional explicit JWKS URI override. When omitted, discovered from `{issuer}/.well-known/openid-configuration` (falling back to `{issuer}/.well-known/oauth-authorization-server`).",
+          "type": "string",
+          "pattern": "^https?://[^\\s]+$"
+        },
+        "audiences": {
+          "title": "audiences",
+          "description": "Allowed JWT `aud` claim values. Wildcard `*` is forbidden.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "not": { "const": "*" }
+          }
+        },
+        "subject_claim": {
+          "title": "subject_claim",
+          "description": "Claim key or dot-separated path to the stable caller subject. Exact top-level key is checked before dot-traversal. Default `sub`.",
+          "$ref": "settings.json#/$defs/claim_key"
+        },
+        "name_claims": {
+          "title": "name_claims",
+          "description": "Claim keys checked in order to seed a user's display name on first sign-in. Default `[\"name\", \"preferred_username\"]`.",
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": { "$ref": "settings.json#/$defs/claim_key" }
+        },
+        "email_claim": {
+          "title": "email_claim",
+          "description": "Claim key carrying the user's email address. Empty string `\"\"` disables email syncing for this issuer. Default `email`.",
+          "type": "string",
+          "maxLength": 256,
+          "pattern": "^([\\x21-\\x7e]{1,256})?$"
+        },
+        "email_verified_claim": {
+          "title": "email_verified_claim",
+          "description": "Claim key carrying boolean email verification status (must be `true` unless `trust_email_claim: true`). Default `email_verified`.",
+          "$ref": "settings.json#/$defs/claim_key"
+        },
+        "trust_email_claim": {
+          "title": "trust_email_claim",
+          "description": "When `true`, accepts `email_claim` without requiring `email_verified_claim == true` (only for IdPs that guarantee verified emails without emitting an `email_verified` claim). Default `false`.",
+          "type": "boolean",
+          "default": false
+        },
+        "scope_claim": {
+          "title": "scope_claim",
+          "description": "Optional claim key carrying OAuth scopes (space-delimited string or string array) to intersect with member permissions. Omitted or empty disables scope narrowing.",
+          "type": "string",
+          "maxLength": 256,
+          "pattern": "^([\\x21-\\x7e]{1,256})?$"
+        },
+        "policy_claims": {
+          "title": "policy_claims",
+          "description": "Optional map of logical `plat5.yml` `policy_claims` name → IdP-specific JWT claim key (e.g. `{\"roles\": \"https://app.example/roles\"}`). Unmapped logical claims fall back to looking up the logical name directly.",
+          "type": "object",
+          "maxProperties": 32,
+          "propertyNames": { "$ref": "settings.json#/$defs/claim_key" },
+          "additionalProperties": { "$ref": "settings.json#/$defs/claim_key" }
+        }
+      }
+    }
+  }
+}

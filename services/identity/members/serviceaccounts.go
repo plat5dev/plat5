@@ -82,11 +82,12 @@ func (s *Store) CreateServiceAccount(ctx context.Context, snap *feed.Snapshot, n
 	if err != nil {
 		return nil, nil, op.Reject(err, nodes.ErrNotFound)
 	}
+	role = strings.TrimSpace(role)
 	if !snap.ManagesRoles() {
-		if strings.TrimSpace(role) != "" {
+		if role != "" {
 			return nil, nil, op.Expected("invalid", errors.FieldError("role", "Roles are managed by the external authorizer."))
 		}
-	} else {
+	} else if role != "" {
 		if err := rbac.CheckRoleTx(ctx, w.tx, snap, n.RootID, role, n.Kind, "role"); err != nil {
 			return nil, nil, op.Expected("invalid", err)
 		}
@@ -104,7 +105,7 @@ func (s *Store) CreateServiceAccount(ctx context.Context, snap *feed.Snapshot, n
 		return nil, nil, op.Fail(err)
 	}
 	var b *rbac.Binding
-	if snap.ManagesRoles() {
+	if snap.ManagesRoles() && role != "" {
 		b, err = rbac.InsertMemberBindingTx(ctx, w.tx, memberID, n.ID, role, nil, now)
 		if err != nil {
 			return nil, nil, op.Fail(err)

@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -93,6 +92,7 @@ func NewHTTPPDP() *HTTPPDP {
 }
 
 type authzenBatchBody struct {
+	Context     map[string]any      `json:"context"`
 	Options     authzenBatchOptions `json:"options"`
 	Evaluations []AuthzenRequest    `json:"evaluations"`
 }
@@ -148,6 +148,7 @@ func (p *HTTPPDP) evalChunk(ctx context.Context, authz feed.Authorizer, reqs []A
 		endpoint = authz.URL + "/access/v1/evaluations"
 		op = "evaluations"
 		payload, err = json.Marshal(authzenBatchBody{
+			Context:     map[string]any{"source": "plat5"},
 			Options:     authzenBatchOptions{EvaluationsSemantic: ExecuteAll},
 			Evaluations: reqs,
 		})
@@ -246,25 +247,6 @@ func BuildNodeAuthzenRequest(memberID, rootID, action, kind, nodeID string, chai
 	}
 }
 
-// SetNestedProperty sets a dotted path (e.g. "cerbos.roles") inside props,
-// creating nested map[string]any objects for intermediate segments.
-func SetNestedProperty(props map[string]any, dottedPath string, val any) {
-	if props == nil || dottedPath == "" {
-		return
-	}
-	parts := strings.Split(dottedPath, ".")
-	cur := props
-	for _, seg := range parts[:len(parts)-1] {
-		next, ok := cur[seg].(map[string]any)
-		if !ok {
-			next = map[string]any{}
-			cur[seg] = next
-		}
-		cur = next
-	}
-	cur[parts[len(parts)-1]] = val
-}
-
 // WithSubjectContext attaches optional member_type and Plat5-resolved
 // roles (at rolesProperty) to an AuthZEN request's subject.properties.
 func WithSubjectContext(req AuthzenRequest, memberType, rolesProperty string, roles []string) AuthzenRequest {
@@ -278,7 +260,7 @@ func WithSubjectContext(req AuthzenRequest, memberType, rolesProperty string, ro
 		if roles == nil {
 			roles = []string{}
 		}
-		SetNestedProperty(req.Subject.Properties, rolesProperty, roles)
+		req.Subject.Properties[rolesProperty] = roles
 	}
 	return req
 }

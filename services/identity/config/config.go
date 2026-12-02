@@ -28,42 +28,56 @@ type Config struct {
 	InternalPort string
 	// DatabaseURL is DATABASE_URL: Postgres connection string. Required.
 	DatabaseURL string
+	// AppRole is APP_ROLE: the least-privilege runtime role granted by
+	// `identity migrate` (default: identity_app).
+	AppRole string
 	// SecretBrand starts every secret identity mints, API keys and invite
 	// tokens (docs/reference/api/identity.md#secrets).
 	SecretBrand string
 	// ControlPlaneURL is CONTROL_PLANE_URL: the control plane's internal base
-	// URL, where identity reads the config. Required.
+	// URL, where identity reads the config. Required for `serve`.
 	ControlPlaneURL string
 	// Authorizer is optional external AuthZEN 1.0 PDP wiring (AUTHORIZER_*),
 	// activated whenever the loaded control-plane snapshot enables authorizer.
 	Authorizer *feed.Authorizer
 }
 
-func Load() (Config, error) {
-	brand, err := secretBrandFromEnv()
-	if err != nil {
-		return Config{}, err
-	}
+// Load reads configuration for the given subcommand (`serve` or `migrate`).
+func Load(cmd string) (Config, error) {
 	databaseURL, err := parseDatabaseURL(os.Getenv("DATABASE_URL"))
 	if err != nil {
 		return Config{}, err
 	}
-	controlPlane, err := parseControlPlaneURL(os.Getenv("CONTROL_PLANE_URL"))
-	if err != nil {
-		return Config{}, err
+	switch cmd {
+	case "migrate":
+		return Config{
+			DatabaseURL: databaseURL,
+			AppRole:     envOr("APP_ROLE", "identity_app"),
+		}, nil
+	case "serve":
+		brand, err := secretBrandFromEnv()
+		if err != nil {
+			return Config{}, err
+		}
+		controlPlane, err := parseControlPlaneURL(os.Getenv("CONTROL_PLANE_URL"))
+		if err != nil {
+			return Config{}, err
+		}
+		authorizer, err := authorizerFromEnv()
+		if err != nil {
+			return Config{}, err
+		}
+		return Config{
+			Port:            envOr("PORT", defaultPort),
+			InternalPort:    envOr("INTERNAL_PORT", defaultInternalPort),
+			DatabaseURL:     databaseURL,
+			SecretBrand:     brand,
+			ControlPlaneURL: controlPlane,
+			Authorizer:      authorizer,
+		}, nil
+	default:
+		return Config{}, fmt.Errorf("usage: identity migrate|serve")
 	}
-	authorizer, err := authorizerFromEnv()
-	if err != nil {
-		return Config{}, err
-	}
-	return Config{
-		Port:            envOr("PORT", defaultPort),
-		InternalPort:    envOr("INTERNAL_PORT", defaultInternalPort),
-		DatabaseURL:     databaseURL,
-		SecretBrand:     brand,
-		ControlPlaneURL: controlPlane,
-		Authorizer:      authorizer,
-	}, nil
 }
 
 func authorizerFromEnv() (*feed.Authorizer, error) {

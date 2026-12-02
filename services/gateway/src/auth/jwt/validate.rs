@@ -1,24 +1,50 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use jsonwebtoken::errors::{Error as JwtError, ErrorKind};
 use jsonwebtoken::jwk::{AlgorithmParameters, JwkSet, KeyAlgorithm, PublicKeyUse};
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, TokenData, Validation};
 use serde_json::Value;
 use tracing::debug;
 
-use super::{Audiences, JWT_LEEWAY_SECS};
+use super::JWT_LEEWAY_SECS;
 use crate::metrics;
 
 pub fn extract_kid(token: &str) -> Option<String> {
     decode_header(token).ok().and_then(|h| h.kid)
 }
 
+/// Decodes only the unverified JWT payload's `iss` string to select which
+/// configured issuer's JWKS to verify the token against. Signature, `iss`,
+/// `aud`, `exp`, and `nbf` are strictly verified afterwards by `validate_token`.
+pub fn extract_unverified_issuer(token: &str) -> Result<Option<String>, &'static str> {
+    let mut parts = token.split('.');
+    let (_header, Some(payload), Some(_sig), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err("malformed_token");
+    };
+    let raw = URL_SAFE_NO_PAD
+        .decode(payload)
+        .map_err(|_| "malformed_token")?;
+    let val: Value = serde_json::from_slice(&raw).map_err(|_| "malformed_token")?;
+    let Some(obj) = val.as_object() else {
+        return Err("malformed_token");
+    };
+    Ok(obj
+        .get("iss")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string))
+}
+
 pub async fn validate_token(
     token: &str,
     issuer: String,
     jwks: Arc<JwkSet>,
-    allowed_audiences: Audiences,
+    allowed_audiences: Vec<String>,
 ) -> Result<(TokenData<Value>, String), JwtError> {
     let token = token.to_string();
     let span = tracing::Span::current();
@@ -38,8 +64,11 @@ fn validate_token_sync(
     token: &str,
     issuer: &str,
     jwks: &JwkSet,
-    allowed_audiences: &Audiences,
+    allowed_audiences: &[String],
 ) -> Result<(TokenData<Value>, String), JwtError> {
+    if allowed_audiences.is_empty() {
+        return Err(JwtError::from(ErrorKind::InvalidAudience));
+    }
     let header = decode_header(token)?;
 
     let kid = header
@@ -69,16 +98,8 @@ fn validate_token_sync(
     validation.leeway = JWT_LEEWAY_SECS;
     validation.validate_nbf = true;
     validation.set_issuer(&[issuer]);
-    match allowed_audiences {
-        Audiences::OneOf(list) => {
-            validation.set_audience(list);
-            validation.set_required_spec_claims(&["exp", "iss", "aud"]);
-        }
-        Audiences::Any => {
-            validation.validate_aud = false;
-            validation.set_required_spec_claims(&["exp", "iss"]);
-        }
-    }
+    validation.set_audience(allowed_audiences);
+    validation.set_required_spec_claims(&["exp", "iss", "aud"]);
 
     let decoding_key = DecodingKey::from_jwk(jwk)?;
 
@@ -146,6 +167,10 @@ mod tests {
     const ED25519_PUBLIC_X: &str = "bXUj6dVFBJp4oH4PZBzpnTQAuK8oEtKDiftREsbKRFI";
     const ISSUER: &str = "https://auth.example.com";
 
+    fn audiences() -> Vec<String> {
+        vec!["api".into()]
+    }
+
     fn future_exp() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -184,6 +209,10 @@ mod tests {
     #[test]
     fn valid_asymmetric_token_is_accepted_with_matching_or_omitted_use_and_alg() {
         let token = sign_eddsa("k1");
+        assert_eq!(
+            extract_unverified_issuer(&token).unwrap().as_deref(),
+            Some(ISSUER)
+        );
         let with_use_and_alg = jwks(json!({
             "keys": [{
                 "kty": "OKP",
@@ -195,7 +224,7 @@ mod tests {
             }]
         }));
         let (data, kid) =
-            validate_token_sync(&token, ISSUER, &with_use_and_alg, &Audiences::Any).unwrap();
+            validate_token_sync(&token, ISSUER, &with_use_and_alg, &audiences()).unwrap();
         assert_eq!(kid, "k1");
         assert_eq!(data.claims["sub"], "user-1");
 
@@ -208,7 +237,7 @@ mod tests {
             }]
         }));
         assert!(
-            validate_token_sync(&token, ISSUER, &without_optional_fields, &Audiences::Any).is_ok()
+            validate_token_sync(&token, ISSUER, &without_optional_fields, &audiences()).is_ok()
         );
     }
 
@@ -225,13 +254,12 @@ mod tests {
                 "x": ED25519_PUBLIC_X
             }]
         }));
-        let err = validate_token_sync(&token, ISSUER, &set, &Audiences::Any).unwrap_err();
+        let err = validate_token_sync(&token, ISSUER, &set, &audiences()).unwrap_err();
         assert_eq!(*err.kind(), ErrorKind::InvalidAlgorithm);
     }
 
     #[test]
     fn rejects_symmetric_hmac_keys_and_algorithms() {
-        // Symmetric JWK ("kty": "oct") with matching valid HS256 signature must be rejected.
         let token = sign_hs256("k-oct", b"super-secret");
         let oct_set = jwks(json!({
             "keys": [{
@@ -241,10 +269,9 @@ mod tests {
                 "k": "c3VwZXItc2VjcmV0"
             }]
         }));
-        let err = validate_token_sync(&token, ISSUER, &oct_set, &Audiences::Any).unwrap_err();
+        let err = validate_token_sync(&token, ISSUER, &oct_set, &audiences()).unwrap_err();
         assert_eq!(*err.kind(), ErrorKind::InvalidAlgorithm);
 
-        // HS256 header referencing an asymmetric key without JWK alg must also be rejected.
         let confused_token = sign_hs256("k1", b"anything");
         let asym_set = jwks(json!({
             "keys": [{
@@ -255,7 +282,7 @@ mod tests {
             }]
         }));
         let err =
-            validate_token_sync(&confused_token, ISSUER, &asym_set, &Audiences::Any).unwrap_err();
+            validate_token_sync(&confused_token, ISSUER, &asym_set, &audiences()).unwrap_err();
         assert_eq!(*err.kind(), ErrorKind::InvalidAlgorithm);
     }
 
@@ -272,12 +299,12 @@ mod tests {
                 "x": ED25519_PUBLIC_X
             }]
         }));
-        let err = validate_token_sync(&token, ISSUER, &set, &Audiences::Any).unwrap_err();
+        let err = validate_token_sync(&token, ISSUER, &set, &audiences()).unwrap_err();
         assert_eq!(*err.kind(), ErrorKind::InvalidAlgorithm);
     }
 
     #[test]
-    fn requires_iss_nbf_and_aud_when_configured() {
+    fn requires_iss_nbf_and_aud() {
         let set = jwks(json!({
             "keys": [{
                 "kty": "OKP",
@@ -298,17 +325,15 @@ mod tests {
             )
             .unwrap()
         };
-        let one_of = Audiences::OneOf(vec!["api".into()]);
+        let one_of = audiences();
 
         // Missing iss must fail.
         let no_iss = sign(json!({ "sub": "u1", "aud": "api", "exp": future_exp() }));
         assert!(validate_token_sync(&no_iss, ISSUER, &set, &one_of).is_err());
-        assert!(validate_token_sync(&no_iss, ISSUER, &set, &Audiences::Any).is_err());
 
-        // Missing aud fails when explicit audiences are set, passes with *.
+        // Missing aud must always fail (wildcard audiences are forbidden).
         let no_aud = sign(json!({ "iss": ISSUER, "sub": "u1", "exp": future_exp() }));
         assert!(validate_token_sync(&no_aud, ISSUER, &set, &one_of).is_err());
-        assert!(validate_token_sync(&no_aud, ISSUER, &set, &Audiences::Any).is_ok());
 
         // Future nbf must fail.
         let future_nbf = sign(json!({

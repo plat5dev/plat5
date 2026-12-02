@@ -72,12 +72,8 @@ pub enum CallerIdentity {
         permissions: Vec<String>,
         /// The caller's resolved role slugs on the route's node (when Plat5 manages roles).
         roles: Vec<String>,
-        /// Optional explicit credential scopes when a key or JWT is scope-narrowed.
-        credential_scopes: Option<Vec<String>>,
         /// Optional opaque rate-limit tier from the root node.
         rate_limit_tier: Option<String>,
-        /// True when the credential is an un-narrowed user credential (unscoped JWT or unrestricted personal key).
-        user_credential: bool,
     },
 }
 
@@ -89,6 +85,10 @@ pub struct Caller {
     pub key_id: Option<String>,
     /// A JWT's key id, for the request span.
     pub kid: Option<String>,
+    /// True when authenticated via a verified IdP JWT (never an API key).
+    pub jwt_authenticated: bool,
+    /// Optional explicit credential permissions when a key or JWT is permission-narrowed.
+    pub credential_permissions: Option<Vec<String>>,
     pub identity: CallerIdentity,
 }
 
@@ -143,13 +143,8 @@ impl Caller {
         }
     }
 
-    pub fn credential_scopes(&self) -> Option<&[String]> {
-        match &self.identity {
-            CallerIdentity::Member {
-                credential_scopes, ..
-            } => credential_scopes.as_deref(),
-            CallerIdentity::User { .. } => None,
-        }
+    pub fn credential_permissions(&self) -> Option<&[String]> {
+        self.credential_permissions.as_deref()
     }
 
     pub fn rate_limit_tier(&self) -> Option<&str> {
@@ -161,13 +156,10 @@ impl Caller {
         }
     }
 
-    pub fn user_credential(&self) -> bool {
-        match &self.identity {
-            CallerIdentity::Member {
-                user_credential, ..
-            } => *user_credential,
-            CallerIdentity::User { .. } => true,
-        }
+    /// True when the caller authenticated with an unscoped interactive IdP JWT
+    /// (never an API key and never a scope-narrowed OAuth token).
+    pub fn is_unscoped_jwt(&self) -> bool {
+        self.jwt_authenticated && self.credential_permissions.is_none()
     }
 }
 
@@ -625,15 +617,15 @@ fn caller_from_answer(
             nodes: answer.nodes.clone(),
             permissions: answer.permissions.clone(),
             roles: answer.roles.clone(),
-            credential_scopes: answer.credential_scopes.clone(),
             rate_limit_tier: answer.rate_limit_tier.clone(),
-            user_credential: answer.user_credential,
         }
     };
     Caller {
         auth_type,
         key_id: answer.key_id.clone(),
         kid,
+        jwt_authenticated: answer.jwt_authenticated,
+        credential_permissions: answer.credential_permissions.clone(),
         identity,
     }
 }
@@ -648,14 +640,14 @@ pub(super) fn prepare_authorization(
     request_id: &str,
 ) -> Result<AuthzDecision, Rejection> {
     let route = &matched.route;
-    if route.user_credential && !caller.user_credential() {
+    if route.require_jwt && !caller.is_unscoped_jwt() {
         return Ok(AuthzDecision::Deny);
     }
     match &route.required {
         Required::Nothing | Required::AnyMember => return Ok(AuthzDecision::Allow),
         Required::AnyOf(_) => {}
     }
-    let actions = effective_actions(route, caller.credential_scopes());
+    let actions = effective_actions(route, caller.credential_permissions());
     if actions.is_empty() {
         return Ok(AuthzDecision::Deny);
     }
@@ -668,7 +660,7 @@ pub(super) fn prepare_authorization(
             },
         );
     };
-    if spec.roles_property.is_some() && caller.roles().is_empty() {
+    if spec.require_roles && caller.roles().is_empty() {
         return Ok(AuthzDecision::Deny);
     }
     let requests = build_authzen_requests(matched, caller, spec, &actions, ip, request_id)?;
@@ -703,6 +695,7 @@ impl Presented {
                 issuer,
                 subject,
                 name,
+                email,
                 scopes,
                 policy_claims,
                 kid,
@@ -711,6 +704,7 @@ impl Presented {
                     issuer,
                     subject,
                     name,
+                    email,
                     scopes,
                     claims: policy_claims,
                 },
@@ -833,34 +827,6 @@ fn effective_actions(route: &Route, credential_scopes: Option<&[String]>) -> Vec
         .collect()
 }
 
-fn insert_nested_property(props: &mut BTreeMap<String, Value>, dotted_path: &str, val: Value) {
-    let segments: Vec<&str> = dotted_path.split('.').filter(|s| !s.is_empty()).collect();
-    let Some((&last, parents)) = segments.split_last() else {
-        return;
-    };
-    if parents.is_empty() {
-        props.insert(last.to_string(), val);
-        return;
-    }
-    let entry = props
-        .entry(parents[0].to_string())
-        .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    if !entry.is_object() {
-        *entry = Value::Object(serde_json::Map::new());
-    }
-    let mut cur = entry.as_object_mut().expect("object");
-    for &seg in &parents[1..] {
-        let next = cur
-            .entry(seg.to_string())
-            .or_insert_with(|| Value::Object(serde_json::Map::new()));
-        if !next.is_object() {
-            *next = Value::Object(serde_json::Map::new());
-        }
-        cur = next.as_object_mut().expect("object");
-    }
-    cur.insert(last.to_string(), val);
-}
-
 fn build_authzen_requests(
     matched: &Matched,
     caller: &Caller,
@@ -898,7 +864,7 @@ fn build_authzen_requests(
         subj_props.insert("member_type".into(), json!(member_type));
     }
     if let Some(roles_prop) = spec.roles_property.as_deref() {
-        insert_nested_property(&mut subj_props, roles_prop, json!(caller.roles()));
+        subj_props.insert(roles_prop.to_string(), json!(caller.roles()));
     }
     let subject = AuthzenSubject {
         r#type: "member".to_string(),

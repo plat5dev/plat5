@@ -56,6 +56,7 @@ type AdmitRequest struct {
 		Issuer  string              `json:"issuer"`
 		Subject string              `json:"subject"`
 		Name    *string             `json:"name"`
+		Email   *string             `json:"email"`
 		Scopes  *[]string           `json:"scopes"`
 		Claims  map[string][]string `json:"claims"`
 	} `json:"idp"`
@@ -74,23 +75,23 @@ type AdmitNode struct {
 // AdmitResponse has every field in every answer: the gateway reads a missing
 // one as identity failing.
 type AdmitResponse struct {
-	Valid            bool        `json:"valid"`
-	KeyID            *string     `json:"key_id"`
-	KeyType          *string     `json:"key_type"`
-	UserCredential   bool        `json:"user_credential"`
-	AllowedCIDRs     []string    `json:"allowed_cidrs"`
-	RootAllowedCIDRs []string    `json:"root_allowed_cidrs"`
-	Nodes            []AdmitNode `json:"nodes"`
-	MemberID         *string     `json:"member_id"`
-	MemberType       *string     `json:"member_type"`
-	UserID           *string     `json:"user_id"`
-	Permissions      []string    `json:"permissions"`
-	Roles            []string    `json:"roles"`
-	CredentialScopes *[]string   `json:"credential_scopes"`
-	RateLimitTier    *string     `json:"rate_limit_tier"`
-	ExpiresAt        *string     `json:"expires_at"`
-	InvalidationSeq  int64       `json:"invalidation_seq"`
-	ConfigRevision   int64       `json:"config_revision"`
+	Valid                 bool        `json:"valid"`
+	KeyID                 *string     `json:"key_id"`
+	KeyType               *string     `json:"key_type"`
+	JWTAuthenticated      bool        `json:"jwt_authenticated"`
+	AllowedCIDRs          []string    `json:"allowed_cidrs"`
+	RootAllowedCIDRs      []string    `json:"root_allowed_cidrs"`
+	Nodes                 []AdmitNode `json:"nodes"`
+	MemberID              *string     `json:"member_id"`
+	MemberType            *string     `json:"member_type"`
+	UserID                *string     `json:"user_id"`
+	Permissions           []string    `json:"permissions"`
+	Roles                 []string    `json:"roles"`
+	CredentialPermissions *[]string   `json:"credential_permissions"`
+	RateLimitTier         *string     `json:"rate_limit_tier"`
+	ExpiresAt             *string     `json:"expires_at"`
+	InvalidationSeq       int64       `json:"invalidation_seq"`
+	ConfigRevision        int64       `json:"config_revision"`
 }
 
 func (h *Handler) Admit(c fiber.Ctx) error {
@@ -107,6 +108,7 @@ func (h *Handler) Admit(c fiber.Ctx) error {
 			Issuer:       req.IdP.Issuer,
 			Subject:      req.IdP.Subject,
 			Name:         req.IdP.Name,
+			Email:        req.IdP.Email,
 			PolicyClaims: req.IdP.Claims,
 		}
 		if req.IdP.Scopes != nil {
@@ -127,23 +129,23 @@ func (h *Handler) Admit(c fiber.Ctx) error {
 
 func admitResponse(a *Admitted) AdmitResponse {
 	out := AdmitResponse{
-		Valid:            a.Valid,
-		KeyID:            nullable(a.KeyID),
-		KeyType:          nullable(a.KeyType),
-		UserCredential:   a.UserCredential,
-		AllowedCIDRs:     a.AllowedCIDRs,
-		RootAllowedCIDRs: a.RootAllowedCIDRs,
-		Nodes:            make([]AdmitNode, 0, len(a.Nodes)),
-		MemberID:         nullable(a.MemberID),
-		MemberType:       nullable(a.MemberType),
-		UserID:           nullable(a.UserID),
-		Permissions:      a.Permissions,
-		Roles:            a.Roles,
-		CredentialScopes: a.CredentialScopes,
-		RateLimitTier:    a.RateLimitTier,
-		ExpiresAt:        httpx.FormatTimePtr(a.ExpiresAt),
-		InvalidationSeq:  a.InvalidationSeq,
-		ConfigRevision:   a.ConfigRevision,
+		Valid:                 a.Valid,
+		KeyID:                 nullable(a.KeyID),
+		KeyType:               nullable(a.KeyType),
+		JWTAuthenticated:      a.JWTAuthenticated,
+		AllowedCIDRs:          a.AllowedCIDRs,
+		RootAllowedCIDRs:      a.RootAllowedCIDRs,
+		Nodes:                 make([]AdmitNode, 0, len(a.Nodes)),
+		MemberID:              nullable(a.MemberID),
+		MemberType:            nullable(a.MemberType),
+		UserID:                nullable(a.UserID),
+		Permissions:           a.Permissions,
+		Roles:                 a.Roles,
+		CredentialPermissions: a.CredentialPermissions,
+		RateLimitTier:         a.RateLimitTier,
+		ExpiresAt:             httpx.FormatTimePtr(a.ExpiresAt),
+		InvalidationSeq:       a.InvalidationSeq,
+		ConfigRevision:        a.ConfigRevision,
 	}
 	if out.AllowedCIDRs == nil {
 		out.AllowedCIDRs = []string{}
@@ -190,7 +192,7 @@ type searchPageResponse struct {
 }
 
 type searchResourceResponse struct {
-	All     bool                 `json:"all"`
+	All     bool                 `json:"all,omitempty"`
 	Results []searchResourceItem `json:"results"`
 	Page    *searchPageResponse  `json:"page,omitempty"`
 }
@@ -373,6 +375,17 @@ func readResourceSearch(obj map[string]json.RawMessage) (ResourceSearch, error) 
 				}
 				in.After = tok
 			}
+		}
+	}
+	if opts, err := objectAt(obj["options"], "options"); err != nil {
+		return in, err
+	} else if opts != nil {
+		if raw := opts["allow_wildcard"]; !absent(raw) {
+			var b bool
+			if err := json.Unmarshal(raw, &b); err != nil {
+				return in, badRequest("options.allow_wildcard must be a boolean.")
+			}
+			in.AllowWildcard = b
 		}
 	}
 	return in, nil

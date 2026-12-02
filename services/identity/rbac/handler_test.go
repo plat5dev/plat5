@@ -107,7 +107,7 @@ func TestBindingAndRoleResponseShapes(t *testing.T) {
 		Source:      RoleSourcePredefined,
 		Permissions: []string{"*"},
 		BindableAt:  []string{"organization"},
-	}))
+	}, false))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,6 +117,43 @@ func TestBindingAndRoleResponseShapes(t *testing.T) {
 	}
 	if _, hasSlug := rm["slug"]; hasSlug {
 		t.Errorf("RoleResponse must not contain slug: %s", rawR)
+	}
+	if _, hasPerms := rm["permissions"]; !hasPerms {
+		t.Errorf("built-in RBAC RoleResponse must include permissions: %s", rawR)
+	}
+
+	rawExtR, err := json.Marshal(roleResponse(RoleView{
+		ID:          "admin",
+		DisplayName: "admin",
+		Source:      RoleSourcePredefined,
+		BindableAt:  []string{"organization"},
+	}, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var extRM map[string]any
+	if err := json.Unmarshal(rawExtR, &extRM); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasPerms := extRM["permissions"]; hasPerms {
+		t.Errorf("external-authz RoleResponse must omit permissions: %s", rawExtR)
+	}
+
+	// MembershipResponse omits permissions when nil (external authorizer mode).
+	rawExtM, err := json.Marshal(MembershipResponse{
+		MemberID: mid,
+		Status:   StatusActive,
+		Bindings: []BindingResponse{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var extMM map[string]any
+	if err := json.Unmarshal(rawExtM, &extMM); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasPerms := extMM["permissions"]; hasPerms {
+		t.Errorf("external-authz MembershipResponse must omit permissions: %s", rawExtM)
 	}
 }
 

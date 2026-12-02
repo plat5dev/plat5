@@ -23,59 +23,60 @@ import (
 const (
 	// MaxAllowedCIDRs is the most entries an API key's IP allowlist may hold.
 	MaxAllowedCIDRs = 50
-	// MaxKeyScopes is the most permission scopes an API key may hold.
-	MaxKeyScopes = 64
+	// MaxAllowedPermissions is the most permissions an API key may narrow to.
+	MaxAllowedPermissions = 64
 	// MaxAllowedRoots is the most root node IDs a personal user API key may allow.
 	MaxAllowedRoots = 50
 )
 
-var scopePermRe = regexp.MustCompile(`^[a-z0-9:._-]{1,64}$`)
+var keyPermRe = regexp.MustCompile(`^[a-z0-9:._-]{1,64}$`)
 
 // UserKey is a personal API key belonging to a user across trees (user_api_keys).
 type UserKey struct {
-	ID           string
-	Name         string
-	KeyPrefix    string
-	AllowedCIDRs []string
-	Scopes       []string
-	AllowedRoots []string
-	ExpiresAt    *time.Time
-	CreatedAt    time.Time
-	RevokedAt    *time.Time
+	ID                 string
+	Name               string
+	KeyPrefix          string
+	AllowedCIDRs       []string
+	AllowedPermissions []string
+	AllowedRoots       []string
+	ExpiresAt          *time.Time
+	CreatedAt          time.Time
+	RevokedAt          *time.Time
 	// Secret is set once, on create.
 	Secret string
 }
 
 // UserKeyCreate is what POST /users/{user_id}/keys accepts.
 type UserKeyCreate struct {
-	Name         string
-	AllowedCIDRs []string
-	Scopes       []string
-	AllowedRoots []string
-	ExpiresAt    *time.Time
+	Name               string
+	AllowedCIDRs       []string
+	AllowedPermissions []string
+	AllowedRoots       []string
+	ExpiresAt          *time.Time
 }
 
 // UserKeyPatch is what PATCH /users/{user_id}/keys/{key_id} changes. A nil field is left alone.
 type UserKeyPatch struct {
-	Name         *string
-	AllowedCIDRs *[]string
-	Scopes       *[]string
-	AllowedRoots *[]string
-	ExpiresAtSet bool
-	ExpiresAt    *time.Time
+	Name               *string
+	AllowedCIDRs       *[]string
+	AllowedPermissions *[]string
+	AllowedRoots       *[]string
+	ExpiresAtSet       bool
+	ExpiresAt          *time.Time
 }
 
-// MemberKey is an org-scoped API key belonging to one member — a user member
-// or a service account member (member_api_keys).
+// MemberKey is an org-scoped API key belonging to a single member (either a
+// human user member in member_api_keys or a service account in
+// service_account_api_keys).
 type MemberKey struct {
-	ID           string
-	Name         string
-	KeyPrefix    string
-	AllowedCIDRs []string
-	Scopes       []string
-	ExpiresAt    *time.Time
-	CreatedAt    time.Time
-	RevokedAt    *time.Time
+	ID                 string
+	Name               string
+	KeyPrefix          string
+	AllowedCIDRs       []string
+	AllowedPermissions []string
+	ExpiresAt          *time.Time
+	CreatedAt          time.Time
+	RevokedAt          *time.Time
 	// Secret is set once, on create.
 	Secret string
 }
@@ -83,30 +84,30 @@ type MemberKey struct {
 // MemberKeyCreate is what POST .../members/{member_id}/keys and
 // POST .../service-accounts/{id}/keys accept.
 type MemberKeyCreate struct {
-	Name         string
-	AllowedCIDRs []string
-	Scopes       []string
-	ExpiresAt    *time.Time
+	Name               string
+	AllowedCIDRs       []string
+	AllowedPermissions []string
+	ExpiresAt          *time.Time
 }
 
 // MemberKeyPatch is what PATCH .../keys/{key_id} changes on a member or
 // service account key. A nil field is left alone.
 type MemberKeyPatch struct {
-	Name         *string
-	AllowedCIDRs *[]string
-	Scopes       *[]string
-	ExpiresAtSet bool
-	ExpiresAt    *time.Time
+	Name               *string
+	AllowedCIDRs       *[]string
+	AllowedPermissions *[]string
+	ExpiresAtSet       bool
+	ExpiresAt          *time.Time
 }
 
 const (
-	userKeyColumns   = `id, name, key_prefix, allowed_cidrs, scopes, allowed_roots, expires_at, created_at, revoked_at`
-	memberKeyColumns = `id, name, key_prefix, allowed_cidrs, scopes, expires_at, created_at, revoked_at`
+	userKeyColumns   = `id, name, key_prefix, allowed_cidrs, allowed_permissions, allowed_roots, expires_at, created_at, revoked_at`
+	memberKeyColumns = `id, name, key_prefix, allowed_cidrs, allowed_permissions, expires_at, created_at, revoked_at`
 )
 
 func scanUserKey(row dbx.Scannable) (*UserKey, error) {
 	var k UserKey
-	if err := row.Scan(&k.ID, &k.Name, &k.KeyPrefix, &k.AllowedCIDRs, &k.Scopes, &k.AllowedRoots, &k.ExpiresAt, &k.CreatedAt, &k.RevokedAt); err != nil {
+	if err := row.Scan(&k.ID, &k.Name, &k.KeyPrefix, &k.AllowedCIDRs, &k.AllowedPermissions, &k.AllowedRoots, &k.ExpiresAt, &k.CreatedAt, &k.RevokedAt); err != nil {
 		return nil, err
 	}
 	normalizeUserKeySlices(&k)
@@ -117,8 +118,8 @@ func normalizeUserKeySlices(k *UserKey) {
 	if k.AllowedCIDRs == nil {
 		k.AllowedCIDRs = []string{}
 	}
-	if k.Scopes == nil {
-		k.Scopes = []string{}
+	if k.AllowedPermissions == nil {
+		k.AllowedPermissions = []string{}
 	}
 	if k.AllowedRoots == nil {
 		k.AllowedRoots = []string{}
@@ -127,7 +128,7 @@ func normalizeUserKeySlices(k *UserKey) {
 
 func scanMemberKey(row dbx.Scannable) (*MemberKey, error) {
 	var k MemberKey
-	if err := row.Scan(&k.ID, &k.Name, &k.KeyPrefix, &k.AllowedCIDRs, &k.Scopes, &k.ExpiresAt, &k.CreatedAt, &k.RevokedAt); err != nil {
+	if err := row.Scan(&k.ID, &k.Name, &k.KeyPrefix, &k.AllowedCIDRs, &k.AllowedPermissions, &k.ExpiresAt, &k.CreatedAt, &k.RevokedAt); err != nil {
 		return nil, err
 	}
 	normalizeMemberKeySlices(&k)
@@ -138,8 +139,8 @@ func normalizeMemberKeySlices(k *MemberKey) {
 	if k.AllowedCIDRs == nil {
 		k.AllowedCIDRs = []string{}
 	}
-	if k.Scopes == nil {
-		k.Scopes = []string{}
+	if k.AllowedPermissions == nil {
+		k.AllowedPermissions = []string{}
 	}
 }
 
@@ -154,24 +155,25 @@ func normalizeKeyCreateName(raw string) (string, error) {
 	return name, nil
 }
 
-// normalizeScopes validates, deduplicates, and sorts a key's permission scopes.
-// Empty means unrestricted; "*" is rejected so callers omit scopes instead.
-func normalizeScopes(raw []string) ([]string, error) {
+// normalizeAllowedPermissions validates, deduplicates, and sorts a key's
+// allowed permissions. Empty means unrestricted; "*" is rejected so callers
+// omit allowed_permissions instead.
+func normalizeAllowedPermissions(raw []string) ([]string, error) {
 	if len(raw) == 0 {
 		return []string{}, nil
 	}
-	if len(raw) > MaxKeyScopes {
-		return nil, errors.FieldError("scopes", fmt.Sprintf("At most %d scopes are allowed.", MaxKeyScopes))
+	if len(raw) > MaxAllowedPermissions {
+		return nil, errors.FieldError("allowed_permissions", fmt.Sprintf("At most %d permissions are allowed.", MaxAllowedPermissions))
 	}
 	seen := make(map[string]struct{}, len(raw))
 	out := make([]string, 0, len(raw))
 	for i, entry := range raw {
 		s := strings.TrimSpace(entry)
 		if s == "*" {
-			return nil, errors.FieldError(fmt.Sprintf("scopes[%d]", i), "Omit scopes or send [] for unrestricted access.")
+			return nil, errors.FieldError(fmt.Sprintf("allowed_permissions[%d]", i), "Omit allowed_permissions or send [] for unrestricted access.")
 		}
-		if !scopePermRe.MatchString(s) {
-			return nil, errors.FieldError(fmt.Sprintf("scopes[%d]", i), "Must be a valid permission name.")
+		if !keyPermRe.MatchString(s) {
+			return nil, errors.FieldError(fmt.Sprintf("allowed_permissions[%d]", i), "Must be a valid permission name.")
 		}
 		if _, dup := seen[s]; dup {
 			continue
@@ -291,7 +293,7 @@ func (s *Store) CreateUserKey(ctx context.Context, userID string, in UserKeyCrea
 	if err != nil {
 		return nil, op.Expected("invalid", err)
 	}
-	scopes, err := normalizeScopes(in.Scopes)
+	perms, err := normalizeAllowedPermissions(in.AllowedPermissions)
 	if err != nil {
 		return nil, op.Expected("invalid", err)
 	}
@@ -316,11 +318,11 @@ func (s *Store) CreateUserKey(ctx context.Context, userID string, in UserKeyCrea
 		return nil, op.Fail(err)
 	}
 	k, err := scanUserKey(w.tx.QueryRow(ctx, `
-		INSERT INTO user_api_keys (id, user_id, name, key_prefix, key_hash, allowed_cidrs, scopes, allowed_roots, expires_at, created_at)
+		INSERT INTO user_api_keys (id, user_id, name, key_prefix, key_hash, allowed_cidrs, allowed_permissions, allowed_roots, expires_at, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		RETURNING `+userKeyColumns,
 		id.New(), userID, name, secret.DisplayPrefix(key, prefix), secret.Hash(key),
-		cidrs, scopes, allowedRoots, in.ExpiresAt, s.now().UTC()))
+		cidrs, perms, allowedRoots, in.ExpiresAt, s.now().UTC()))
 	if dbx.IsForeignKeyViolation(err) {
 		return nil, op.Expected("not found", ErrNotFound)
 	}
@@ -335,13 +337,13 @@ func (s *Store) CreateUserKey(ctx context.Context, userID string, in UserKeyCrea
 	return k, nil
 }
 
-// UpdateUserKey changes a live personal key's name, IP allowlist, scopes,
-// allowed roots, and/or expiry. Editing a revoked key returns 409 KEY_REVOKED.
+// UpdateUserKey changes a live personal key's name, IP allowlist, allowed
+// permissions, allowed roots, and/or expiry. Editing a revoked key returns 409 KEY_REVOKED.
 func (s *Store) UpdateUserKey(ctx context.Context, userID, keyID string, patch UserKeyPatch) (*UserKey, *UserKey, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "update_user_key", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
-	if patch.Name == nil && patch.AllowedCIDRs == nil && patch.Scopes == nil && patch.AllowedRoots == nil && !patch.ExpiresAtSet {
+	if patch.Name == nil && patch.AllowedCIDRs == nil && patch.AllowedPermissions == nil && patch.AllowedRoots == nil && !patch.ExpiresAtSet {
 		return nil, nil, op.Expected("invalid", errors.FieldError("", "Nothing to update."))
 	}
 	var newName *string
@@ -360,13 +362,13 @@ func (s *Store) UpdateUserKey(ctx context.Context, userID, keyID string, patch U
 		}
 		newCIDRs = cidrs
 	}
-	var newScopes []string
-	if patch.Scopes != nil {
-		scopes, err := normalizeScopes(*patch.Scopes)
+	var newPerms []string
+	if patch.AllowedPermissions != nil {
+		perms, err := normalizeAllowedPermissions(*patch.AllowedPermissions)
 		if err != nil {
 			return nil, nil, op.Expected("invalid", err)
 		}
-		newScopes = scopes
+		newPerms = perms
 	}
 	var newAllowedRoots []string
 	if patch.AllowedRoots != nil {
@@ -410,9 +412,9 @@ func (s *Store) UpdateUserKey(ctx context.Context, userID, keyID string, patch U
 	if patch.AllowedCIDRs != nil {
 		cidrs = newCIDRs
 	}
-	scopes := before.Scopes
-	if patch.Scopes != nil {
-		scopes = newScopes
+	perms := before.AllowedPermissions
+	if patch.AllowedPermissions != nil {
+		perms = newPerms
 	}
 	allowedRoots := before.AllowedRoots
 	if patch.AllowedRoots != nil {
@@ -423,13 +425,13 @@ func (s *Store) UpdateUserKey(ctx context.Context, userID, keyID string, patch U
 		expiresAt = patch.ExpiresAt
 	}
 	after, err := scanUserKey(w.tx.QueryRow(ctx, `
-		UPDATE user_api_keys SET name = $3, allowed_cidrs = $4, scopes = $5, allowed_roots = $6, expires_at = $7
+		UPDATE user_api_keys SET name = $3, allowed_cidrs = $4, allowed_permissions = $5, allowed_roots = $6, expires_at = $7
 		WHERE id = $1 AND user_id = $2
-		RETURNING `+userKeyColumns, keyID, userID, name, cidrs, scopes, allowedRoots, expiresAt))
+		RETURNING `+userKeyColumns, keyID, userID, name, cidrs, perms, allowedRoots, expiresAt))
 	if err != nil {
 		return nil, nil, op.Fail(err)
 	}
-	if patch.AllowedCIDRs != nil || patch.Scopes != nil || patch.AllowedRoots != nil || patch.ExpiresAtSet {
+	if patch.AllowedCIDRs != nil || patch.AllowedPermissions != nil || patch.AllowedRoots != nil || patch.ExpiresAtSet {
 		w.invalidate(lifecycle.InvalidateKey(keyID))
 	}
 	if err := w.commit(ctx); err != nil {
@@ -462,9 +464,9 @@ func (s *Store) RevokeUserKey(ctx context.Context, userID, keyID string) (*UserK
 		UPDATE user_api_keys k SET revoked_at = COALESCE(k.revoked_at, $3)
 		FROM (SELECT id, revoked_at FROM user_api_keys WHERE id = $1 AND user_id = $2 FOR UPDATE) old
 		WHERE k.id = old.id
-		RETURNING k.id, k.name, k.key_prefix, k.allowed_cidrs, k.scopes, k.allowed_roots, k.expires_at, k.created_at, k.revoked_at, old.revoked_at IS NULL
+		RETURNING k.id, k.name, k.key_prefix, k.allowed_cidrs, k.allowed_permissions, k.allowed_roots, k.expires_at, k.created_at, k.revoked_at, old.revoked_at IS NULL
 	`, keyID, userID, s.now().UTC()).Scan(
-		&k.ID, &k.Name, &k.KeyPrefix, &k.AllowedCIDRs, &k.Scopes, &k.AllowedRoots, &k.ExpiresAt, &k.CreatedAt, &k.RevokedAt, &changed,
+		&k.ID, &k.Name, &k.KeyPrefix, &k.AllowedCIDRs, &k.AllowedPermissions, &k.AllowedRoots, &k.ExpiresAt, &k.CreatedAt, &k.RevokedAt, &changed,
 	)
 	if dbx.IsNoRows(err) {
 		return nil, false, op.Expected("not found", ErrNotFound)
@@ -483,11 +485,11 @@ func (s *Store) RevokeUserKey(ctx context.Context, userID, keyID string) (*UserK
 	return &k, changed, nil
 }
 
-// --- Org-scoped member keys (member_api_keys) ---
+// --- Scoped key helpers (member_api_keys and service_account_api_keys) ---
 
-func (s *Store) listMemberKeys(ctx context.Context, memberID string, limit int, startingAfter string) ([]*MemberKey, bool, error) {
+func (s *Store) listScopedKeys(ctx context.Context, table, memberID string, limit int, startingAfter string) ([]*MemberKey, bool, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT `+memberKeyColumns+` FROM member_api_keys WHERE member_id = $1 AND id > $2 ORDER BY id LIMIT $3
+		SELECT `+memberKeyColumns+` FROM `+table+` WHERE member_id = $1 AND id > $2 ORDER BY id LIMIT $3
 	`, memberID, startingAfter, limit+1)
 	if err != nil {
 		return nil, false, err
@@ -509,28 +511,27 @@ func (s *Store) validateMemberKeyCreate(in MemberKeyCreate) (string, []string, [
 	if err != nil {
 		return "", nil, nil, err
 	}
-	scopes, err := normalizeScopes(in.Scopes)
+	perms, err := normalizeAllowedPermissions(in.AllowedPermissions)
 	if err != nil {
 		return "", nil, nil, err
 	}
 	if in.ExpiresAt != nil && !in.ExpiresAt.After(s.now().UTC()) {
 		return "", nil, nil, errors.FieldError("expires_at", "Expiry must be in the future.")
 	}
-	return name, cidrs, scopes, nil
+	return name, cidrs, perms, nil
 }
 
-func (s *Store) insertMemberKey(ctx context.Context, w *write, memberID, name string, cidrs, scopes []string, expiresAt *time.Time) (*MemberKey, error) {
-	prefix := secret.MemberKeyPrefix(s.brand)
+func (s *Store) insertScopedKey(ctx context.Context, w *write, table, prefix, memberID, name string, cidrs, perms []string, expiresAt *time.Time) (*MemberKey, error) {
 	key, err := secret.Generate(prefix)
 	if err != nil {
 		return nil, err
 	}
 	k, err := scanMemberKey(w.tx.QueryRow(ctx, `
-		INSERT INTO member_api_keys (id, member_id, name, key_prefix, key_hash, allowed_cidrs, scopes, expires_at, created_at)
+		INSERT INTO `+table+` (id, member_id, name, key_prefix, key_hash, allowed_cidrs, allowed_permissions, expires_at, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		RETURNING `+memberKeyColumns,
 		id.New(), memberID, name, secret.DisplayPrefix(key, prefix), secret.Hash(key),
-		cidrs, scopes, expiresAt, s.now().UTC()))
+		cidrs, perms, expiresAt, s.now().UTC()))
 	if dbx.IsForeignKeyViolation(err) {
 		return nil, ErrNotFound
 	}
@@ -542,14 +543,14 @@ func (s *Store) insertMemberKey(ctx context.Context, w *write, memberID, name st
 }
 
 type validatedMemberKeyPatch struct {
-	name   *string
-	cidrs  []string
-	scopes []string
-	patch  MemberKeyPatch
+	name  *string
+	cidrs []string
+	perms []string
+	patch MemberKeyPatch
 }
 
 func (s *Store) validateMemberKeyPatch(patch MemberKeyPatch) (*validatedMemberKeyPatch, error) {
-	if patch.Name == nil && patch.AllowedCIDRs == nil && patch.Scopes == nil && !patch.ExpiresAtSet {
+	if patch.Name == nil && patch.AllowedCIDRs == nil && patch.AllowedPermissions == nil && !patch.ExpiresAtSet {
 		return nil, errors.FieldError("", "Nothing to update.")
 	}
 	v := &validatedMemberKeyPatch{patch: patch}
@@ -567,12 +568,12 @@ func (s *Store) validateMemberKeyPatch(patch MemberKeyPatch) (*validatedMemberKe
 		}
 		v.cidrs = cidrs
 	}
-	if patch.Scopes != nil {
-		scopes, err := normalizeScopes(*patch.Scopes)
+	if patch.AllowedPermissions != nil {
+		perms, err := normalizeAllowedPermissions(*patch.AllowedPermissions)
 		if err != nil {
 			return nil, err
 		}
-		v.scopes = scopes
+		v.perms = perms
 	}
 	if patch.ExpiresAtSet && patch.ExpiresAt != nil && !patch.ExpiresAt.After(s.now().UTC()) {
 		return nil, errors.FieldError("expires_at", "Expiry must be in the future.")
@@ -580,12 +581,12 @@ func (s *Store) validateMemberKeyPatch(patch MemberKeyPatch) (*validatedMemberKe
 	return v, nil
 }
 
-func (s *Store) applyMemberKeyPatch(ctx context.Context, w *write, memberID, keyID string, v *validatedMemberKeyPatch) (*MemberKey, *MemberKey, error) {
+func (s *Store) applyScopedKeyPatch(ctx context.Context, w *write, table, memberID, keyID string, v *validatedMemberKeyPatch) (*MemberKey, *MemberKey, error) {
 	if !id.Valid(keyID) {
 		return nil, nil, ErrNotFound
 	}
 	before, err := scanMemberKey(w.tx.QueryRow(ctx, `
-		SELECT `+memberKeyColumns+` FROM member_api_keys WHERE id = $1 AND member_id = $2 FOR UPDATE
+		SELECT `+memberKeyColumns+` FROM `+table+` WHERE id = $1 AND member_id = $2 FOR UPDATE
 	`, keyID, memberID))
 	if dbx.IsNoRows(err) {
 		return nil, nil, ErrNotFound
@@ -604,40 +605,40 @@ func (s *Store) applyMemberKeyPatch(ctx context.Context, w *write, memberID, key
 	if v.patch.AllowedCIDRs != nil {
 		cidrs = v.cidrs
 	}
-	scopes := before.Scopes
-	if v.patch.Scopes != nil {
-		scopes = v.scopes
+	perms := before.AllowedPermissions
+	if v.patch.AllowedPermissions != nil {
+		perms = v.perms
 	}
 	expiresAt := before.ExpiresAt
 	if v.patch.ExpiresAtSet {
 		expiresAt = v.patch.ExpiresAt
 	}
 	after, err := scanMemberKey(w.tx.QueryRow(ctx, `
-		UPDATE member_api_keys SET name = $3, allowed_cidrs = $4, scopes = $5, expires_at = $6
+		UPDATE `+table+` SET name = $3, allowed_cidrs = $4, allowed_permissions = $5, expires_at = $6
 		WHERE id = $1 AND member_id = $2
-		RETURNING `+memberKeyColumns, keyID, memberID, name, cidrs, scopes, expiresAt))
+		RETURNING `+memberKeyColumns, keyID, memberID, name, cidrs, perms, expiresAt))
 	if err != nil {
 		return nil, nil, err
 	}
-	if v.patch.AllowedCIDRs != nil || v.patch.Scopes != nil || v.patch.ExpiresAtSet {
+	if v.patch.AllowedCIDRs != nil || v.patch.AllowedPermissions != nil || v.patch.ExpiresAtSet {
 		w.invalidate(lifecycle.InvalidateKey(keyID))
 	}
 	return before, after, nil
 }
 
-func (s *Store) applyMemberKeyRevoke(ctx context.Context, w *write, memberID, keyID string) (*MemberKey, bool, error) {
+func (s *Store) applyScopedKeyRevoke(ctx context.Context, w *write, table, memberID, keyID string) (*MemberKey, bool, error) {
 	if !id.Valid(keyID) {
 		return nil, false, ErrNotFound
 	}
 	var k MemberKey
 	var changed bool
 	err := w.tx.QueryRow(ctx, `
-		UPDATE member_api_keys k SET revoked_at = COALESCE(k.revoked_at, $3)
-		FROM (SELECT id, revoked_at FROM member_api_keys WHERE id = $1 AND member_id = $2 FOR UPDATE) old
+		UPDATE `+table+` k SET revoked_at = COALESCE(k.revoked_at, $3)
+		FROM (SELECT id, revoked_at FROM `+table+` WHERE id = $1 AND member_id = $2 FOR UPDATE) old
 		WHERE k.id = old.id
-		RETURNING k.id, k.name, k.key_prefix, k.allowed_cidrs, k.scopes, k.expires_at, k.created_at, k.revoked_at, old.revoked_at IS NULL
+		RETURNING k.id, k.name, k.key_prefix, k.allowed_cidrs, k.allowed_permissions, k.expires_at, k.created_at, k.revoked_at, old.revoked_at IS NULL
 	`, keyID, memberID, s.now().UTC()).Scan(
-		&k.ID, &k.Name, &k.KeyPrefix, &k.AllowedCIDRs, &k.Scopes, &k.ExpiresAt, &k.CreatedAt, &k.RevokedAt, &changed,
+		&k.ID, &k.Name, &k.KeyPrefix, &k.AllowedCIDRs, &k.AllowedPermissions, &k.ExpiresAt, &k.CreatedAt, &k.RevokedAt, &changed,
 	)
 	if dbx.IsNoRows(err) {
 		return nil, false, ErrNotFound
@@ -652,8 +653,11 @@ func (s *Store) applyMemberKeyRevoke(ctx context.Context, w *write, memberID, ke
 	return &k, changed, nil
 }
 
-// ListMemberKeys returns the keys of a non-removed member (user or service
-// account, active or suspended) in rootID, revoked ones included, id ascending.
+// --- Human member keys (member_api_keys, strictly user members) ---
+
+// ListMemberKeys returns the keys of a non-removed user member (active or
+// suspended) in rootID, revoked ones included, id ascending. Service accounts
+// manage their keys under /service-accounts/{id}/keys and return ErrNotFound here.
 func (s *Store) ListMemberKeys(ctx context.Context, rootID, memberID string, limit int, startingAfter string) ([]*MemberKey, bool, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "list_member_keys", dbx.DefaultTimeout)
 	defer cancel()
@@ -662,13 +666,13 @@ func (s *Store) ListMemberKeys(ctx context.Context, rootID, memberID string, lim
 		return nil, false, op.Reject(err, nodes.ErrNotFound)
 	}
 	m, err := s.getMember(ctx, s.pool, memberID)
-	if err == nil && (m.RootID != rootID || m.Removed) {
+	if err == nil && (m.RootID != rootID || m.Removed || m.Type != MemberTypeUser) {
 		err = ErrNotFound
 	}
 	if err != nil {
 		return nil, false, op.Reject(err, ErrNotFound)
 	}
-	out, hasMore, err := s.listMemberKeys(ctx, memberID, limit, startingAfter)
+	out, hasMore, err := s.listScopedKeys(ctx, "member_api_keys", memberID, limit, startingAfter)
 	if err != nil {
 		return nil, false, op.Fail(err)
 	}
@@ -676,13 +680,14 @@ func (s *Store) ListMemberKeys(ctx context.Context, rootID, memberID string, lim
 	return out, hasMore, nil
 }
 
-// CreateMemberKey mints an org-scoped key for an active, unsuspended user
-// member in rootID. Service accounts manage keys under their owning node.
+// CreateMemberKey mints an org-scoped key ({brand}-mk-1-) for an active,
+// unsuspended user member in rootID. Service accounts manage keys under their
+// owning node.
 func (s *Store) CreateMemberKey(ctx context.Context, rootID, memberID string, in MemberKeyCreate) (*MemberKey, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "create_member_key", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
-	name, cidrs, scopes, err := s.validateMemberKeyCreate(in)
+	name, cidrs, perms, err := s.validateMemberKeyCreate(in)
 	if err != nil {
 		return nil, op.Expected("invalid", err)
 	}
@@ -708,7 +713,7 @@ func (s *Store) CreateMemberKey(ctx context.Context, rootID, memberID string, in
 	if m.suspended {
 		return nil, op.Expected("suspended", errors.FieldError("member_id", "A suspended member's keys can't be created."))
 	}
-	k, err := s.insertMemberKey(ctx, w, m.id, name, cidrs, scopes, in.ExpiresAt)
+	k, err := s.insertScopedKey(ctx, w, "member_api_keys", secret.MemberKeyPrefix(s.brand), m.id, name, cidrs, perms, in.ExpiresAt)
 	if err != nil {
 		return nil, op.Reject(err, ErrNotFound)
 	}
@@ -719,8 +724,8 @@ func (s *Store) CreateMemberKey(ctx context.Context, rootID, memberID string, in
 	return k, nil
 }
 
-// UpdateMemberKey changes a live member key's name, IP allowlist, scopes,
-// and/or expiry for an active, unsuspended user member in rootID.
+// UpdateMemberKey changes a live member key's name, IP allowlist, allowed
+// permissions, and/or expiry for an active, unsuspended user member in rootID.
 func (s *Store) UpdateMemberKey(ctx context.Context, rootID, memberID, keyID string, patch MemberKeyPatch) (*MemberKey, *MemberKey, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "update_member_key", dbx.DefaultTimeout)
 	defer cancel()
@@ -751,7 +756,7 @@ func (s *Store) UpdateMemberKey(ctx context.Context, rootID, memberID, keyID str
 	if m.suspended {
 		return nil, nil, op.Expected("suspended", errors.FieldError("member_id", "A suspended member's keys can't be updated."))
 	}
-	before, after, err := s.applyMemberKeyPatch(ctx, w, m.id, keyID, v)
+	before, after, err := s.applyScopedKeyPatch(ctx, w, "member_api_keys", m.id, keyID, v)
 	if err != nil {
 		return nil, nil, op.Reject(err, ErrNotFound)
 	}
@@ -762,8 +767,9 @@ func (s *Store) UpdateMemberKey(ctx context.Context, rootID, memberID, keyID str
 	return before, after, nil
 }
 
-// RevokeMemberKey revokes a key belonging to any non-removed member (user or
-// service account, active or suspended) in rootID.
+// RevokeMemberKey revokes a key belonging to a non-removed user member (active
+// or suspended) in rootID. Service account keys must be revoked under
+// /service-accounts/{id}/keys.
 func (s *Store) RevokeMemberKey(ctx context.Context, rootID, memberID, keyID string) (*MemberKey, bool, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "revoke_member_key", dbx.DefaultTimeout)
 	defer cancel()
@@ -781,13 +787,13 @@ func (s *Store) RevokeMemberKey(ctx context.Context, rootID, memberID, keyID str
 		return nil, false, op.Reject(err)
 	}
 	m, err := s.lockedMember(ctx, w, memberID)
-	if err == nil && (m.rootID != root.ID || m.removed) {
+	if err == nil && (m.rootID != root.ID || m.removed || m.memberType != MemberTypeUser) {
 		err = ErrNotFound
 	}
 	if err != nil {
 		return nil, false, op.Reject(err, ErrNotFound)
 	}
-	k, changed, err := s.applyMemberKeyRevoke(ctx, w, m.id, keyID)
+	k, changed, err := s.applyScopedKeyRevoke(ctx, w, "member_api_keys", m.id, keyID)
 	if err != nil {
 		return nil, false, op.Reject(err, ErrNotFound)
 	}
@@ -798,7 +804,7 @@ func (s *Store) RevokeMemberKey(ctx context.Context, rootID, memberID, keyID str
 	return k, changed, nil
 }
 
-// --- Service account keys (backed by member_api_keys, node-scoped) ---
+// --- Service account keys (service_account_api_keys, node-scoped) ---
 
 // ListServiceAccountKeys returns a service account's keys, revoked ones
 // included, id ascending.
@@ -809,7 +815,7 @@ func (s *Store) ListServiceAccountKeys(ctx context.Context, nodeID, memberID str
 	if _, _, err := s.serviceAccount(ctx, s.pool, nodeID, memberID); err != nil {
 		return nil, false, op.Reject(err, ErrNotFound)
 	}
-	out, hasMore, err := s.listMemberKeys(ctx, memberID, limit, startingAfter)
+	out, hasMore, err := s.listScopedKeys(ctx, "service_account_api_keys", memberID, limit, startingAfter)
 	if err != nil {
 		return nil, false, op.Fail(err)
 	}
@@ -817,13 +823,13 @@ func (s *Store) ListServiceAccountKeys(ctx context.Context, nodeID, memberID str
 	return out, hasMore, nil
 }
 
-// CreateServiceAccountKey mints a key for an active, unsuspended service
-// account that belongs to nodeID.
+// CreateServiceAccountKey mints a key ({brand}-sa-1-) for an active,
+// unsuspended service account that belongs to nodeID.
 func (s *Store) CreateServiceAccountKey(ctx context.Context, nodeID, memberID string, in MemberKeyCreate) (*MemberKey, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "create_service_account_key", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
-	name, cidrs, scopes, err := s.validateMemberKeyCreate(in)
+	name, cidrs, perms, err := s.validateMemberKeyCreate(in)
 	if err != nil {
 		return nil, op.Expected("invalid", err)
 	}
@@ -848,7 +854,7 @@ func (s *Store) CreateServiceAccountKey(ctx context.Context, nodeID, memberID st
 	if m.suspended {
 		return nil, op.Expected("suspended", errors.FieldError("member_id", "A suspended member's keys can't be created."))
 	}
-	k, err := s.insertMemberKey(ctx, w, memberID, name, cidrs, scopes, in.ExpiresAt)
+	k, err := s.insertScopedKey(ctx, w, "service_account_api_keys", secret.ServiceAccountKeyPrefix(s.brand), memberID, name, cidrs, perms, in.ExpiresAt)
 	if err != nil {
 		return nil, op.Reject(err, ErrNotFound)
 	}
@@ -860,7 +866,8 @@ func (s *Store) CreateServiceAccountKey(ctx context.Context, nodeID, memberID st
 }
 
 // UpdateServiceAccountKey changes a live service account key's name, IP
-// allowlist, scopes, and/or expiry for an active, unsuspended service account.
+// allowlist, allowed permissions, and/or expiry for an active, unsuspended
+// service account.
 func (s *Store) UpdateServiceAccountKey(ctx context.Context, nodeID, memberID, keyID string, patch MemberKeyPatch) (*MemberKey, *MemberKey, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "update_service_account_key", dbx.DefaultTimeout)
 	defer cancel()
@@ -890,7 +897,7 @@ func (s *Store) UpdateServiceAccountKey(ctx context.Context, nodeID, memberID, k
 	if m.suspended {
 		return nil, nil, op.Expected("suspended", errors.FieldError("member_id", "A suspended member's keys can't be updated."))
 	}
-	before, after, err := s.applyMemberKeyPatch(ctx, w, memberID, keyID, v)
+	before, after, err := s.applyScopedKeyPatch(ctx, w, "service_account_api_keys", memberID, keyID, v)
 	if err != nil {
 		return nil, nil, op.Reject(err, ErrNotFound)
 	}
@@ -917,7 +924,7 @@ func (s *Store) RevokeServiceAccountKey(ctx context.Context, nodeID, memberID, k
 	if _, _, err := s.serviceAccount(ctx, w.tx, nodeID, memberID); err != nil {
 		return nil, false, op.Reject(err, ErrNotFound)
 	}
-	k, changed, err := s.applyMemberKeyRevoke(ctx, w, memberID, keyID)
+	k, changed, err := s.applyScopedKeyRevoke(ctx, w, "service_account_api_keys", memberID, keyID)
 	if err != nil {
 		return nil, false, op.Reject(err, ErrNotFound)
 	}

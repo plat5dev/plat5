@@ -21,9 +21,12 @@ func (e *env) searchResources(body string) (all bool, nodeIDs []string, nextToke
 	if r.status != 200 {
 		e.t.Fatalf("search/resource %s: %d %v", body, r.status, r.body)
 	}
-	all, ok := r.body["all"].(bool)
-	if !ok {
-		e.t.Fatalf("missing all bool: %v", r.body)
+	if rawAll, hasAll := r.body["all"]; hasAll {
+		b, ok := rawAll.(bool)
+		if !ok {
+			e.t.Fatalf("non-bool all: %v", r.body)
+		}
+		all = b
 	}
 	for _, it := range r.list("results") {
 		nodeIDs = append(nodeIDs, it["id"].(string))
@@ -77,7 +80,7 @@ func TestSearchResources(t *testing.T) {
 	// Mark fDel deleted directly while leaving pUnderDeletedFolder active to test ancestor check.
 	e.exec(`UPDATE nodes SET status = 'deleted' WHERE id = $1`, fDel.ID)
 
-	req := func(member, kind, perm string, scope *nodes.Node, extra string) string {
+	reqOpts := func(member, kind, perm string, scope *nodes.Node, extra string, allowWildcard bool) string {
 		m := map[string]any{
 			"subject":  map[string]any{"type": "member", "id": member},
 			"action":   map[string]any{"name": perm},
@@ -91,28 +94,38 @@ func TestSearchResources(t *testing.T) {
 			_ = json.Unmarshal([]byte(extra), &pg)
 			m["page"] = pg
 		}
+		if allowWildcard {
+			m["options"] = map[string]any{"allow_wildcard": true}
+		}
 		b, _ := json.Marshal(m)
 		return string(b)
 	}
+	req := func(member, kind, perm string, scope *nodes.Node, extra string) string {
+		return reqOpts(member, kind, perm, scope, extra, false)
+	}
 
-	// Short-circuit all: true for org-level admin & developer (scope omitted or explicit).
+	// Default strict AuthZEN 1.0: returns concrete paginated nodes (all omitted/false)
+	// even when the member holds a broad grant at or above scope.
 	all, got, next := e.searchResources(req(alice, "project", "anything:custom", nil, ""))
+	if all || !slices.Equal(got, sorted(p1.ID, p2.ID, p3.ID, p4.ID)) || next != "" {
+		t.Fatalf("alice default strict search: all=%v got=%v next=%q", all, got, next)
+	}
+	// Explicit opt-in options.allow_wildcard: true short-circuits to all: true.
+	all, got, next = e.searchResources(reqOpts(alice, "project", "anything:custom", nil, "", true))
 	if !all || len(got) != 0 || next != "" {
-		t.Fatalf("alice all: %v %v %q", all, got, next)
+		t.Fatalf("alice allow_wildcard: %v %v %q", all, got, next)
 	}
-	all, got, _ = e.searchResources(req(bob, "project", "project:write", org, ""))
+	all, got, _ = e.searchResources(reqOpts(bob, "project", "project:write", org, "", true))
 	if !all || len(got) != 0 {
-		t.Fatalf("bob all: %v %v", all, got)
+		t.Fatalf("bob allow_wildcard: %v %v", all, got)
 	}
-	// Short-circuit all: true when scope is f1 and dana holds developer on f1.
-	all, got, _ = e.searchResources(req(dana, "project", "project:write", f1, ""))
+	all, got, _ = e.searchResources(reqOpts(dana, "project", "project:write", f1, "", true))
 	if !all || len(got) != 0 {
-		t.Fatalf("dana on f1 should short-circuit all:true: %v %v", all, got)
+		t.Fatalf("dana on f1 allow_wildcard: %v %v", all, got)
 	}
-	// Short-circuit via group binding on f2 for carol.
-	all, got, _ = e.searchResources(req(carol, "project", "project:write", f2, ""))
+	all, got, _ = e.searchResources(reqOpts(carol, "project", "project:write", f2, "", true))
 	if !all || len(got) != 0 {
-		t.Fatalf("carol on f2 via group should short-circuit all:true: %v %v", all, got)
+		t.Fatalf("carol on f2 via group allow_wildcard: %v %v", all, got)
 	}
 
 	// Sparse results across org for dana: p1, p2 (via f1), p3 (direct), excluding deleted & under-deleted-folder.
@@ -225,7 +238,7 @@ func TestSearchResourcesAuthorizerWithRolesBindingAnchored(t *testing.T) {
 
 	authzSnap, err := feed.ParseWithAuthorizer([]byte(`{
 		"revision": 2, "deletion_grace": "30d", "reserved_slugs": ["new"],
-		"authorizer": { "mode": "authzen", "roles_property": "roles" },
+		"authorizer": { "mode": "authzen", "roles_property": "roles", "require_roles": true },
 		"kinds": {
 			"organization": { "list_permission": "organization:read" },
 			"folder": { "parent": "organization", "list_permission": "folder:read" },

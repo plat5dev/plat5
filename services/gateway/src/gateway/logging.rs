@@ -63,9 +63,9 @@ pub(super) fn log_permission_denied(ctx: &GatewayContext, route: &Route, caller:
         Required::Nothing => "[]".to_string(),
     };
     let cred = &ctx.credential;
-    let credential_scopes = caller.credential_scopes().map(permission_list);
+    let credential_permissions = caller.credential_permissions().map(permission_list);
     let roles = (!caller.roles().is_empty()).then(|| permission_list(caller.roles()));
-    let user_credential = (route.user_credential && !caller.user_credential()).then_some(true);
+    let require_jwt = (route.require_jwt && !caller.is_unscoped_jwt()).then_some(true);
     warn!(
         request_id = ctx.request_id.as_deref(),
         route = %route.path,
@@ -79,8 +79,8 @@ pub(super) fn log_permission_denied(ctx: &GatewayContext, route: &Route, caller:
         required_permissions = %required,
         permissions = %permission_list(caller.permissions()),
         roles = roles.as_deref(),
-        credential_scopes = credential_scopes.as_deref(),
-        user_credential,
+        credential_permissions = credential_permissions.as_deref(),
+        require_jwt,
         "permissions denied"
     );
 }
@@ -216,7 +216,7 @@ mod tests {
     }
 
     #[test]
-    fn permission_denied_logs_user_credential_when_route_requires_it() {
+    fn permission_denied_logs_require_jwt_when_route_requires_it() {
         use crate::auth::AuthType;
         use crate::pipeline::CallerIdentity;
         use serde_json::json;
@@ -241,7 +241,7 @@ mod tests {
                             "rate_limit": [],
                             "audit": true,
                             "allow_deleted": false,
-                            "user_credential": true
+                            "require_jwt": true
                         },
                         {
                             "path": "/orgs/{organization}/settings",
@@ -258,7 +258,7 @@ mod tests {
             }
         });
         let snapshot = crate::control_plane::build_with_authorizer(feed, None).unwrap();
-        let uc_route = snapshot
+        let jwt_route = snapshot
             .routes
             .find_route("/orgs/acme/membership/keys", "POST")
             .unwrap()
@@ -270,7 +270,7 @@ mod tests {
             .route;
 
         let mut ctx = GatewayContext::new();
-        ctx.request_id = Some("req-uc-1".into());
+        ctx.request_id = Some("req-jwt-1".into());
         ctx.method = Some("POST".into());
         ctx.credential.auth_type = Some(AuthType::MemberKey);
         ctx.credential.key_id = Some("01k".into());
@@ -282,29 +282,29 @@ mod tests {
             auth_type: AuthType::MemberKey,
             key_id: Some("01k".into()),
             kid: None,
+            jwt_authenticated: false,
+            credential_permissions: None,
             identity: CallerIdentity::Member {
                 member_id: "01m".into(),
                 member_type: Some("user".into()),
                 nodes: vec![],
                 permissions: vec!["*".into()],
                 roles: vec![],
-                credential_scopes: None,
                 rate_limit_tier: None,
-                user_credential: false,
             },
         };
 
         let mut lines =
-            crate::telemetry::logged(|| log_permission_denied(&ctx, &uc_route, &caller));
+            crate::telemetry::logged(|| log_permission_denied(&ctx, &jwt_route, &caller));
         assert_eq!(lines.len(), 1, "{lines:?}");
         let line = lines.remove(0);
         assert_eq!(line["auth_type"], "member_key");
-        assert_eq!(line["user_credential"], true);
+        assert_eq!(line["require_jwt"], true);
 
         let mut lines =
             crate::telemetry::logged(|| log_permission_denied(&ctx, &normal_route, &caller));
         assert_eq!(lines.len(), 1, "{lines:?}");
         let line = lines.remove(0);
-        assert!(line.get("user_credential").is_none(), "{line}");
+        assert!(line.get("require_jwt").is_none(), "{line}");
     }
 }

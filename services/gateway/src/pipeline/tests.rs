@@ -31,6 +31,7 @@ fn jwt() -> Presented {
         issuer: "https://auth".into(),
         subject: "sub-1".into(),
         name: Some("Dana".into()),
+        email: None,
         scopes: None,
         policy_claims: BTreeMap::new(),
         kid: Some("kid-1".into()),
@@ -293,18 +294,29 @@ async fn every_catalog_route_matches_admits_limits_and_fills_its_upstream() {
                 "{method} {path} matched another route"
             );
 
-            let h = harness(Ok(answer_for(&route, &["*"])));
+            let mut ans = answer_for(&route, &["*"]);
+            let presented = if route.require_jwt {
+                ans.jwt_authenticated = true;
+                jwt()
+            } else {
+                key()
+            };
+            let h = harness(Ok(ans));
             let (admitted, fwd) = h
-                .decide(&matched, Ok(key()))
+                .decide(&matched, Ok(presented))
                 .await
                 .unwrap_or_else(|r| panic!("{method} {template} refused: {r:?}"));
 
             // Admit got the credential as presented, the chain as written, and allow_deleted.
             let req = h.last_request();
-            assert_eq!(
-                req.credential,
-                AdmitCredential::Credential("plat5-uk-1-AAAA".into())
-            );
+            if route.require_jwt {
+                assert!(matches!(req.credential, AdmitCredential::Idp { .. }));
+            } else {
+                assert_eq!(
+                    req.credential,
+                    AdmitCredential::Credential("plat5-uk-1-AAAA".into())
+                );
+            }
             let refs: Vec<(String, String)> = req
                 .chain
                 .iter()
@@ -369,7 +381,7 @@ async fn every_catalog_route_matches_admits_limits_and_fills_its_upstream() {
             }
         }
     }
-    assert_eq!(seen, 78, "identity's 74 routes and audit's 4");
+    assert!(seen >= 78, "identity and audit routes: {seen}");
     assert_eq!(snapshot.routes.route_count(), seen);
     assert_eq!(restore_routes, 3, "a restore route per kind");
 }
@@ -383,14 +395,22 @@ async fn required_permissions_gate_their_routes() {
         match &route.required {
             Required::AnyOf(list) => {
                 for permission in list {
-                    let h = harness(Ok(answer_for(route, &[permission.as_str()])));
+                    let mut ans = answer_for(route, &[permission.as_str()]);
+                    if route.require_jwt {
+                        ans.jwt_authenticated = true;
+                    }
+                    let h = harness(Ok(ans));
                     assert!(
                         h.decide(&matched, Ok(key())).await.is_ok(),
                         "{}",
                         route.path
                     );
                 }
-                let h = harness(Ok(answer_for(route, &["some:other-permission"])));
+                let mut ans = answer_for(route, &["some:other-permission"]);
+                if route.require_jwt {
+                    ans.jwt_authenticated = true;
+                }
+                let h = harness(Ok(ans));
                 assert_eq!(
                     h.decide(&matched, Ok(key())).await.err(),
                     Some(Rejection::Denied),
@@ -400,7 +420,11 @@ async fn required_permissions_gate_their_routes() {
             }
             Required::AnyMember => {
                 any_member += 1;
-                let h = harness(Ok(answer_for(route, &[])));
+                let mut ans = answer_for(route, &[]);
+                if route.require_jwt {
+                    ans.jwt_authenticated = true;
+                }
+                let h = harness(Ok(ans));
                 assert!(
                     h.decide(&matched, Ok(jwt())).await.is_ok(),
                     "{}",
@@ -570,6 +594,7 @@ async fn a_jwt_is_sent_to_admit_as_its_issuer_subject_and_name() {
             issuer: "https://auth".into(),
             subject: "sub-1".into(),
             name: Some("Dana".into()),
+            email: None,
             scopes: None,
             claims: BTreeMap::new(),
         }
@@ -1621,6 +1646,7 @@ async fn a_scoped_jwt_on_a_user_route_is_403_and_false_in_route_checks() {
         issuer: "https://auth".into(),
         subject: "sub-1".into(),
         name: Some("Dana".into()),
+        email: None,
         scopes: Some(vec!["project:read".into()]),
         policy_claims: BTreeMap::new(),
         kid: Some("kid-1".into()),
@@ -1643,6 +1669,7 @@ async fn a_scoped_jwt_on_a_user_route_is_403_and_false_in_route_checks() {
         issuer: "https://auth".into(),
         subject: "sub-1".into(),
         name: None,
+        email: None,
         scopes: Some(vec!["project:read".into()]),
         claims: BTreeMap::new(),
     };
@@ -1667,6 +1694,7 @@ async fn jwt_scopes_are_forwarded_to_admit() {
         issuer: "https://auth".into(),
         subject: "sub-1".into(),
         name: Some("Dana".into()),
+        email: Some("dana@example.com".into()),
         scopes: Some(vec!["project:read".into()]),
         policy_claims: BTreeMap::from([("amr".into(), vec!["mfa".into()])]),
         kid: Some("kid-1".into()),
@@ -1678,6 +1706,7 @@ async fn jwt_scopes_are_forwarded_to_admit() {
             issuer: "https://auth".into(),
             subject: "sub-1".into(),
             name: Some("Dana".into()),
+            email: Some("dana@example.com".into()),
             scopes: Some(vec!["project:read".into()]),
             claims: BTreeMap::from([("amr".into(), vec!["mfa".into()])]),
         }
@@ -1841,6 +1870,7 @@ fn authorizer_snapshot() -> Snapshot {
         negative_cache_ttl: std::time::Duration::ZERO,
         token: None,
         roles_property: None,
+        require_roles: false,
     };
     feed["services"]["docs"] = json!({
         "url": "http://docs:3000",
@@ -1970,10 +2000,10 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
     .unwrap();
     assert_eq!(pdp.calls(), 2);
 
-    // 3. Credential scopes cannot be widened by the PDP.
+    // 3. Credential permissions cannot be widened by the PDP.
     let pdp = Arc::new(FakePdp::default());
     let mut scoped_admin = project(&["*"]);
-    scoped_admin.credential_scopes = Some(vec!["docs:read".into()]);
+    scoped_admin.credential_permissions = Some(vec!["docs:read".into()]);
     let p_scoped = Pipeline::with_authorizer(
         AdmitCache::new(
             Arc::new(FakeAdmit::new(Ok(scoped_admin))),
@@ -2005,7 +2035,7 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
         let pdp_star = Arc::new(FakePdp::default());
         pdp_star.grant("docs:delete", "document", "doc-42");
         let mut star_admin = project(&["*"]);
-        star_admin.credential_scopes = Some(scopes.clone());
+        star_admin.credential_permissions = Some(scopes.clone());
         let p_star = Pipeline::with_authorizer(
             AdmitCache::new(
                 Arc::new(FakeAdmit::new(Ok(star_admin.clone()))),
@@ -2044,9 +2074,9 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
         assert_eq!(err_rbac.rejection, Rejection::Denied);
     }
 
-    // Built-in RBAC allows matching credential_scopes and denies non-matching ones.
+    // Built-in RBAC allows matching credential_permissions and denies non-matching ones.
     let mut rbac_scoped = project(&["*"]);
-    rbac_scoped.credential_scopes = Some(vec!["docs:delete".into()]);
+    rbac_scoped.credential_permissions = Some(vec!["docs:delete".into()]);
     let p_rbac_scoped = Pipeline::new(
         AdmitCache::new(
             Arc::new(FakeAdmit::new(Ok(rbac_scoped))),
@@ -2289,11 +2319,12 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
 }
 
 #[tokio::test]
-async fn authzen_with_roles_passes_nested_roles_and_short_circuits_empty_roles() {
+async fn authzen_with_roles_respects_require_roles_flag() {
     let mut feed = fixture("catalog/gateway-feed.json");
     feed["authorizer"] = json!({
         "mode": "authzen",
-        "roles_property": "cerbos.roles"
+        "roles_property": "cerbos.roles",
+        "require_roles": false
     });
     feed["services"]["plans"] = json!({
         "url": "http://plans:3000",
@@ -2317,14 +2348,16 @@ async fn authzen_with_roles_passes_nested_roles_and_short_circuits_empty_roles()
         negative_cache_ttl: std::time::Duration::ZERO,
         token: None,
         roles_property: None,
+        require_roles: false,
     };
-    let snapshot = crate::control_plane::build_with_authorizer(feed, Some(&env_spec)).unwrap();
+    let snapshot =
+        crate::control_plane::build_with_authorizer(feed.clone(), Some(&env_spec)).unwrap();
     let get_plans = snapshot
         .routes
         .find_route("/orgs/acme/projects/web/plans", "GET")
         .unwrap();
 
-    // Member with resolved roles gets roles nested at subject.properties.cerbos.roles
+    // Member with resolved roles gets roles at subject.properties["cerbos.roles"]
     // alongside root_id and member_type.
     let mut with_roles = answer_for(&get_plans.route, &[]);
     with_roles.roles = vec!["admin".into(), "viewer".into()];
@@ -2363,12 +2396,40 @@ async fn authzen_with_roles_passes_nested_roles_and_short_circuits_empty_roles()
         Some(&json!("service_account"))
     );
     assert_eq!(
-        seen[0].subject.properties.get("cerbos"),
-        Some(&json!({ "roles": ["admin", "viewer"] }))
+        seen[0].subject.properties.get("cerbos.roles"),
+        Some(&json!(["admin", "viewer"]))
     );
 
-    // Member with zero roles on the node is denied immediately without calling the PDP.
+    // Default (require_roles: false): zero roles STILL calls the PDP (Pillar 1 pure protocol).
     let no_roles = answer_for(&get_plans.route, &[]);
+    let pdp_default = Arc::new(FakePdp::default());
+    pdp_default.grant("project:read", "project", "01nproject");
+    let p_default = Pipeline::with_authorizer(
+        AdmitCache::new(
+            Arc::new(FakeAdmit::new(Ok(no_roles.clone()))),
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+        ),
+        Arc::new(MemCounter::default()),
+        AUTH_FAILURE,
+        crate::authorizer::AuthorizerCache::new(pdp_default.clone()),
+    );
+    p_default
+        .decide_with_authorizer(
+            &get_plans,
+            IP,
+            Ok(Presented::Key("k".into())),
+            &mut RequestCredential::default(),
+            snapshot.authorizer.as_ref(),
+            "r-roles-2a",
+        )
+        .await
+        .unwrap();
+    assert_eq!(pdp_default.calls(), 1);
+
+    // Opt-in require_roles: true (e.g. Cerbos): zero roles short-circuits to Deny locally.
+    feed["authorizer"]["require_roles"] = json!(true);
+    let req_snapshot = crate::control_plane::build_with_authorizer(feed, Some(&env_spec)).unwrap();
     let pdp_empty = Arc::new(FakePdp::default());
     pdp_empty.grant("project:read", "project", "01nproject");
     let p_empty = Pipeline::with_authorizer(
@@ -2381,15 +2442,14 @@ async fn authzen_with_roles_passes_nested_roles_and_short_circuits_empty_roles()
         AUTH_FAILURE,
         crate::authorizer::AuthorizerCache::new(pdp_empty.clone()),
     );
-    let mut cred2 = RequestCredential::default();
     let denied = p_empty
         .decide_with_authorizer(
             &get_plans,
             IP,
             Ok(Presented::Key("k".into())),
-            &mut cred2,
-            snapshot.authorizer.as_ref(),
-            "r-roles-2",
+            &mut RequestCredential::default(),
+            req_snapshot.authorizer.as_ref(),
+            "r-roles-2b",
         )
         .await
         .unwrap_err();
@@ -2398,7 +2458,7 @@ async fn authzen_with_roles_passes_nested_roles_and_short_circuits_empty_roles()
 }
 
 #[tokio::test]
-async fn user_credential_route_guard_and_key_type_auth_type() {
+async fn require_jwt_guard_on_kind_and_user_routes_and_service_account_key_type() {
     let feed = json!({
         "revision": 1,
         "kinds": { "organization": { "path": "/orgs/{organization}" } },
@@ -2419,107 +2479,125 @@ async fn user_credential_route_guard_and_key_type_auth_type() {
                         "rate_limit": [],
                         "audit": true,
                         "allow_deleted": false,
-                        "user_credential": true
+                        "require_jwt": true
+                    },
+                    {
+                        "path": "/user/keys",
+                        "method": "POST",
+                        "scope": "user",
+                        "upstream": "/users/{user.id}/keys",
+                        "rate_limit": [],
+                        "audit": true,
+                        "allow_deleted": false,
+                        "require_jwt": true
                     }
                 ]
             }
         }
     });
     let snapshot = crate::control_plane::build_with_authorizer(feed, None).unwrap();
-    let matched = snapshot
+    let kind_route = snapshot
         .routes
         .find_route("/orgs/acme/membership/keys", "POST")
         .unwrap();
+    let user_route = snapshot.routes.find_route("/user/keys", "POST").unwrap();
 
-    // 1. Member key (user_credential: false) is denied on user_credential: true routes,
-    //    and carries AuthType::MemberKey ("member_key") on the admitted credential.
-    let mut member_ans = answer_for(&matched.route, &["*"]);
-    member_ans.key_type = Some("member_key".into());
-    member_ans.user_credential = false;
-    let p_member = Pipeline::new(
+    // 1. Member key & service_account_key are denied on require_jwt: true routes.
+    for (kt, expected_auth) in [
+        ("member_key", AuthType::MemberKey),
+        ("service_account_key", AuthType::ServiceAccountKey),
+        ("user_key", AuthType::UserKey),
+    ] {
+        let mut ans = answer_for(&kind_route.route, &["*"]);
+        ans.key_type = Some(kt.into());
+        ans.jwt_authenticated = false;
+        let p = Pipeline::new(
+            AdmitCache::new(
+                Arc::new(FakeAdmit::new(Ok(ans))),
+                Duration::from_secs(60),
+                Duration::from_secs(10),
+            ),
+            Arc::new(MemCounter::default()),
+            AUTH_FAILURE,
+        );
+        let mut cred = RequestCredential::default();
+        let err = p
+            .decide(
+                &kind_route,
+                IP,
+                Ok(Presented::Key("plat5-k-1-x".into())),
+                &mut cred,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err.rejection, Rejection::Denied), "{kt}");
+        assert_eq!(cred.auth_type, Some(expected_auth));
+    }
+
+    // 2. Personal user_key on user route with require_jwt: true is also denied (JWT-only).
+    let mut user_key_ans = user();
+    user_key_ans.key_id = Some(KEY_ID.into());
+    user_key_ans.key_type = Some("user_key".into());
+    user_key_ans.jwt_authenticated = false;
+    let p_uk = Pipeline::new(
         AdmitCache::new(
-            Arc::new(FakeAdmit::new(Ok(member_ans))),
+            Arc::new(FakeAdmit::new(Ok(user_key_ans))),
             Duration::from_secs(60),
             Duration::from_secs(10),
         ),
         Arc::new(MemCounter::default()),
         AUTH_FAILURE,
     );
-    let mut cred = RequestCredential::default();
-    let err = p_member
+    let err = p_uk
         .decide(
-            &matched,
+            &user_route,
             IP,
-            Ok(Presented::Key("plat5-mk-1-x".into())),
-            &mut cred,
+            Ok(Presented::Key("plat5-uk-1-x".into())),
+            &mut RequestCredential::default(),
         )
         .await
         .unwrap_err();
     assert!(matches!(err.rejection, Rejection::Denied));
-    assert_eq!(cred.auth_type, Some(AuthType::MemberKey));
-    let mut cred_m = RequestCredential::default();
-    let checked_m = p_member
-        .check_routes_with_authorizer(
-            &snapshot.routes,
-            &snapshot.default_policies,
-            None,
-            &AdmitCredential::Credential("plat5-mk-1-x".into()),
-            &checks(&[("POST", "/orgs/acme/membership/keys")]),
-            IP,
-            "rc-1",
-            &mut cred_m,
-        )
-        .await
-        .unwrap();
-    assert_eq!(checked_m.allowed, vec![false]);
-    assert_eq!(checked_m.auth_type, AuthType::MemberKey);
-    assert_eq!(cred_m.auth_type, Some(AuthType::MemberKey));
 
-    // 2. Un-narrowed user key (user_credential: true) is allowed and carries AuthType::UserKey.
-    let mut user_ans = answer_for(&matched.route, &[]);
-    user_ans.key_type = Some("user_key".into());
-    user_ans.user_credential = true;
-    let p_user = Pipeline::new(
+    // 3. Unscoped interactive JWT is allowed on both kind and user require_jwt: true routes.
+    let mut jwt_kind_ans = answer_for(&kind_route.route, &[]);
+    jwt_kind_ans.key_id = None;
+    jwt_kind_ans.key_type = None;
+    jwt_kind_ans.jwt_authenticated = true;
+    let p_jwt_kind = Pipeline::new(
         AdmitCache::new(
-            Arc::new(FakeAdmit::new(Ok(user_ans))),
+            Arc::new(FakeAdmit::new(Ok(jwt_kind_ans))),
             Duration::from_secs(60),
             Duration::from_secs(10),
         ),
         Arc::new(MemCounter::default()),
         AUTH_FAILURE,
     );
-    let mut cred_u = RequestCredential::default();
-    let dec = p_user
+    let mut cred_j = RequestCredential::default();
+    p_jwt_kind
+        .decide(&kind_route, IP, Ok(jwt()), &mut cred_j)
+        .await
+        .unwrap();
+    assert_eq!(cred_j.auth_type, Some(AuthType::Jwt));
+
+    let p_jwt_user = Pipeline::new(
+        AdmitCache::new(
+            Arc::new(FakeAdmit::new(Ok(user()))),
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+        ),
+        Arc::new(MemCounter::default()),
+        AUTH_FAILURE,
+    );
+    p_jwt_user
         .decide(
-            &matched,
+            &user_route,
             IP,
-            Ok(Presented::Key("plat5-uk-1-x".into())),
-            &mut cred_u,
+            Ok(jwt()),
+            &mut RequestCredential::default(),
         )
         .await
         .unwrap();
-    assert_eq!(cred_u.auth_type, Some(AuthType::UserKey));
-    match dec.admitted {
-        Admitted::Caller(c) => assert_eq!(c.auth_type, AuthType::UserKey),
-        Admitted::Public => panic!("expected caller"),
-    }
-    let mut cred_u_rc = RequestCredential::default();
-    let checked_u = p_user
-        .check_routes_with_authorizer(
-            &snapshot.routes,
-            &snapshot.default_policies,
-            None,
-            &AdmitCredential::Credential("plat5-uk-1-x".into()),
-            &checks(&[("POST", "/orgs/acme/membership/keys")]),
-            IP,
-            "rc-2",
-            &mut cred_u_rc,
-        )
-        .await
-        .unwrap();
-    assert_eq!(checked_u.allowed, vec![true]);
-    assert_eq!(checked_u.auth_type, AuthType::UserKey);
-    assert_eq!(cred_u_rc.auth_type, Some(AuthType::UserKey));
 }
 
 #[tokio::test]

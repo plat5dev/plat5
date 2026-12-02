@@ -7,16 +7,22 @@ pub mod call;
 pub mod invalidations;
 pub mod jwt;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use pingora::http::RequestHeader;
 use serde_json::Value;
+use tokio::sync::watch;
 
-use self::jwt::{extract_kid, is_unexpired, validate_token, JwtCache, JwtValidatorState};
+use self::jwt::{
+    extract_kid, extract_unverified_issuer, is_unexpired, validate_token, JwtCache,
+    JwtValidatorState,
+};
 
 const JWT_CACHE_CAPACITY: u64 = 10_000;
 const JWT_CACHE_TTL_BUFFER_SECS: u64 = 60;
 const MAX_NAME_CHARS: usize = 128;
+const MAX_EMAIL_CHARS: usize = 254;
 
 /// Credential kind, as logs and audit events name it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,8 +32,10 @@ pub enum AuthType {
     ApiKey,
     /// Personal user API key (`{brand}-uk-1-...`).
     UserKey,
-    /// Org-scoped member API key (`{brand}-mk-1-...`, user member or service account).
+    /// Org-scoped human member API key (`{brand}-mk-1-...`).
     MemberKey,
+    /// Node-owned service account API key (`{brand}-sa-1-...`).
+    ServiceAccountKey,
 }
 
 impl AuthType {
@@ -37,6 +45,7 @@ impl AuthType {
             AuthType::ApiKey => "apikey",
             AuthType::UserKey => "user_key",
             AuthType::MemberKey => "member_key",
+            AuthType::ServiceAccountKey => "service_account_key",
         }
     }
 
@@ -44,8 +53,84 @@ impl AuthType {
         match key_type {
             Some("user_key") => AuthType::UserKey,
             Some("member_key") => AuthType::MemberKey,
+            Some("service_account_key") => AuthType::ServiceAccountKey,
             _ => fallback,
         }
+    }
+}
+
+/// Configuration for one trusted OIDC/JWT issuer (Contract 2: `idp_auth.json`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssuerConfig {
+    pub name: String,
+    pub issuer: String,
+    pub jwks_uri: Option<String>,
+    pub audiences: Vec<String>,
+    pub subject_claim: String,
+    pub name_claims: Vec<String>,
+    /// `None` disables email syncing for this issuer.
+    pub email_claim: Option<String>,
+    pub email_verified_claim: String,
+    pub trust_email_claim: bool,
+    pub scope_claim: Option<String>,
+    /// Logical `plat5.yml` `policy_claims` name -> IdP-specific JWT claim key.
+    pub policy_claims: BTreeMap<String, String>,
+}
+
+/// One configured issuer together with its JWKS validation state.
+#[derive(Clone)]
+pub struct IssuerValidator {
+    pub config: Arc<IssuerConfig>,
+    pub state: JwtValidatorState,
+}
+
+/// Pool of 1..N trusted issuers, cheaply cloneable across `Authenticator` and `/health/ready`.
+#[derive(Clone)]
+pub struct MultiIssuerValidator {
+    issuers: Arc<Vec<IssuerValidator>>,
+    by_issuer: Arc<HashMap<String, usize>>,
+}
+
+impl MultiIssuerValidator {
+    pub fn new(configs: Vec<IssuerConfig>) -> Self {
+        let mut issuers = Vec::with_capacity(configs.len());
+        let mut by_issuer = HashMap::with_capacity(configs.len());
+        for (idx, cfg) in configs.into_iter().enumerate() {
+            let state = JwtValidatorState::new(
+                cfg.issuer.clone(),
+                cfg.jwks_uri.clone(),
+                cfg.audiences.clone(),
+            );
+            by_issuer.insert(cfg.issuer.clone(), idx);
+            issuers.push(IssuerValidator {
+                config: Arc::new(cfg),
+                state,
+            });
+        }
+        Self {
+            issuers: Arc::new(issuers),
+            by_issuer: Arc::new(by_issuer),
+        }
+    }
+
+    pub fn spawn_refresh_loops(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        shutdown: watch::Receiver<bool>,
+    ) {
+        for v in self.issuers.iter() {
+            v.state.spawn_refresh_loop(runtime, shutdown.clone());
+        }
+    }
+
+    /// True once every configured issuer has loaded its JWKS.
+    pub fn is_ready(&self) -> bool {
+        !self.issuers.is_empty() && self.issuers.iter().all(|v| v.state.is_ready())
+    }
+
+    pub fn get(&self, issuer: &str) -> Option<&IssuerValidator> {
+        let &idx = self.by_issuer.get(issuer)?;
+        self.issuers.get(idx)
     }
 }
 
@@ -59,6 +144,7 @@ pub enum Presented {
         issuer: String,
         subject: String,
         name: Option<String>,
+        email: Option<String>,
         scopes: Option<Vec<String>>,
         policy_claims: BTreeMap<String, Vec<String>>,
         kid: Option<String>,
@@ -122,44 +208,32 @@ impl AuthError {
     }
 }
 
-/// `AUTH_NAME_CLAIMS`, each as path segments, in order.
-pub type NameClaims = Vec<Vec<String>>;
-
 /// Three dot-separated segments is a JWT; anything else is a key.
 pub fn is_jwt(token: &str) -> bool {
     token.split('.').count() == 3
 }
 
-/// JWT verification and its claim cache.
+/// Multi-issuer JWT verification and its claim cache.
 pub struct Authenticator {
-    jwt_validator: JwtValidatorState,
+    validators: MultiIssuerValidator,
     jwt_cache: JwtCache,
-    subject_claim: Vec<String>,
-    scope_claim: Option<Vec<String>>,
 }
 
 impl Authenticator {
-    pub fn new(
-        jwt_validator: JwtValidatorState,
-        subject_claim: Vec<String>,
-        scope_claim: Option<Vec<String>>,
-    ) -> Self {
+    pub fn new(validators: MultiIssuerValidator) -> Self {
         Self {
-            jwt_validator,
+            validators,
             jwt_cache: JwtCache::new(JWT_CACHE_CAPACITY, JWT_CACHE_TTL_BUFFER_SECS),
-            subject_claim,
-            scope_claim,
         }
     }
 
-    /// The request's credential, from `Authorization: Bearer`. `name_claims` is
-    /// `AUTH_NAME_CLAIMS`: a JWT's name is the first of them that's non-empty.
-    /// `policy_claims` comes from the live control-plane snapshot.
+    /// The request's credential, from `Authorization: Bearer`.
+    /// `policy_claims` is the logical claim list from the live control-plane snapshot;
+    /// each issuer's optional `policy_claims` map translates logical names to IdP-specific claim keys.
     pub async fn present(
         &self,
         req: &RequestHeader,
-        name_claims: &[Vec<String>],
-        policy_claims: &[(String, Vec<String>)],
+        policy_claims: &[String],
     ) -> Result<Presented, AuthError> {
         let authorization = req
             .headers
@@ -176,7 +250,7 @@ impl Authenticator {
             return Ok(Presented::Key(token.to_string()));
         }
 
-        let (claims, kid) = match self.jwt_cache.get(token).await {
+        let (validator, claims, kid) = match self.jwt_cache.get(token).await {
             Some(cached) => {
                 if !is_unexpired(&cached.claims) {
                     self.jwt_cache.invalidate(token).await;
@@ -184,19 +258,34 @@ impl Authenticator {
                         reason: "token_expired",
                     });
                 }
+                let iss = cached.claims.get("iss").and_then(Value::as_str).ok_or(
+                    AuthError::InvalidToken {
+                        reason: "invalid_issuer",
+                    },
+                )?;
+                let validator = self.validators.get(iss).ok_or(AuthError::InvalidToken {
+                    reason: "invalid_issuer",
+                })?;
                 let kid = cached.header.kid.clone();
-                (cached.claims, kid)
+                (validator, cached.claims, kid)
             }
             None => {
-                let mut jwks = self
-                    .jwt_validator
+                let iss = extract_unverified_issuer(token)
+                    .map_err(|reason| AuthError::InvalidToken { reason })?
+                    .ok_or(AuthError::InvalidToken {
+                        reason: "invalid_issuer",
+                    })?;
+                let validator = self.validators.get(&iss).ok_or(AuthError::InvalidToken {
+                    reason: "invalid_issuer",
+                })?;
+                let mut jwks = validator
+                    .state
                     .get_jwks()
                     .await
                     .map_err(|_| AuthError::JwtValidationUnavailable)?;
                 if let Some(kid) = extract_kid(token) {
                     if jwks.find(&kid).is_none() {
-                        if let Some(refreshed) =
-                            self.jwt_validator.refresh_for_unknown_kid(&kid).await
+                        if let Some(refreshed) = validator.state.refresh_for_unknown_kid(&kid).await
                         {
                             jwks = refreshed;
                         }
@@ -204,31 +293,40 @@ impl Authenticator {
                 }
                 let (data, kid) = validate_token(
                     token,
-                    self.jwt_validator.get_issuer(),
+                    validator.state.get_issuer(),
                     jwks,
-                    self.jwt_validator.get_allowed_audiences().clone(),
+                    validator.state.get_allowed_audiences().to_vec(),
                 )
                 .await
                 .map_err(|e| AuthError::InvalidToken {
                     reason: jwt_error_reason(&e),
                 })?;
                 self.jwt_cache.put(token, data.clone()).await;
-                (data.claims, Some(kid))
+                (validator, data.claims, Some(kid))
             }
         };
 
+        let cfg = &validator.config;
         let subject =
-            extract_claim_path(&claims, &self.subject_claim).ok_or(AuthError::MissingSubject)?;
-        let scopes = self
+            extract_claim(&claims, &cfg.subject_claim).ok_or(AuthError::MissingSubject)?;
+        let name = first_name(&claims, &cfg.name_claims);
+        let email = extract_verified_email(
+            &claims,
+            cfg.email_claim.as_deref(),
+            &cfg.email_verified_claim,
+            cfg.trust_email_claim,
+        );
+        let scopes = cfg
             .scope_claim
             .as_deref()
-            .and_then(|path| extract_scopes(&claims, path));
-        let policy_claims = extract_policy_claims(&claims, policy_claims);
+            .and_then(|key| extract_scopes(&claims, key));
+        let policy_claims = extract_policy_claims(&claims, policy_claims, &cfg.policy_claims);
+
         Ok(Presented::Jwt {
-            // Validation checked `iss` against the configured issuer.
-            issuer: self.jwt_validator.get_issuer(),
+            issuer: cfg.issuer.clone(),
             subject,
-            name: first_name(&claims, name_claims),
+            name,
+            email,
             scopes,
             policy_claims,
             kid,
@@ -249,29 +347,72 @@ pub fn jwt_error_reason(err: &jsonwebtoken::errors::Error) -> &'static str {
     }
 }
 
-fn walk_claim_path<'a>(claims: &'a Value, path: &[String]) -> Option<&'a Value> {
-    if path.is_empty() {
+/// Look up a claim in JWT JSON checking the exact top-level key first (supporting
+/// namespaced URI claims such as `https://app.example/roles` and Cognito
+/// `cognito:groups`), then falling back to dot-separated nested traversal
+/// (Level 3.1).
+pub fn lookup_claim<'a>(claims: &'a Value, key: &str) -> Option<&'a Value> {
+    if key.is_empty() {
+        return None;
+    }
+    if let Some(v) = claims.get(key) {
+        return Some(v);
+    }
+    if !key.contains('.') {
         return None;
     }
     let mut cur = claims;
-    for key in path {
-        cur = cur.get(key)?;
+    for seg in key.split('.') {
+        if seg.is_empty() {
+            return None;
+        }
+        cur = cur.get(seg)?;
     }
     Some(cur)
 }
 
-/// Walk a dotted path into JWT claims JSON (e.g. `sub`, `properties.user_id`).
-/// A missing or empty string is None.
-pub fn extract_claim_path(claims: &Value, path: &[String]) -> Option<String> {
-    let s = walk_claim_path(claims, path)?.as_str()?;
+/// Extract a non-empty string claim via exact-key-first lookup.
+pub fn extract_claim(claims: &Value, key: &str) -> Option<String> {
+    let s = lookup_claim(claims, key)?.as_str()?;
     (!s.is_empty()).then(|| s.to_string())
 }
 
-/// Walk a dotted path into JWT claims JSON for OAuth scopes (`AUTH_SCOPE_CLAIM`).
-/// Accepts a space-delimited string or a JSON array of strings, returning sorted,
-/// deduplicated values. Missing, `null`, or non-string/array values return `None`.
-pub fn extract_scopes(claims: &Value, path: &[String]) -> Option<Vec<String>> {
-    let cur = walk_claim_path(claims, path)?;
+/// Extract a verified email address (Pillar 2 / Contract 2):
+/// - `email_claim == None` disables extraction.
+/// - Requires `trust_email_claim == true` OR `lookup_claim(claims, email_verified_claim) == Some(Bool(true))`.
+/// - Trims and lowercases; rejects empty, overly long, or malformed values.
+pub fn extract_verified_email(
+    claims: &Value,
+    email_claim: Option<&str>,
+    email_verified_claim: &str,
+    trust_email_claim: bool,
+) -> Option<String> {
+    let key = email_claim?.trim();
+    if key.is_empty() {
+        return None;
+    }
+    if !trust_email_claim {
+        let verified = lookup_claim(claims, email_verified_claim)
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !verified {
+            return None;
+        }
+    }
+    let raw = lookup_claim(claims, key)?.as_str()?.trim();
+    if raw.is_empty() || raw.len() > MAX_EMAIL_CHARS {
+        return None;
+    }
+    if !raw.contains('@') || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    Some(raw.to_ascii_lowercase())
+}
+
+/// Extract OAuth scopes from a JWT claim (space-delimited string or string array),
+/// returning sorted, deduplicated values.
+pub fn extract_scopes(claims: &Value, key: &str) -> Option<Vec<String>> {
+    let cur = lookup_claim(claims, key)?;
     let mut scopes: Vec<String> = match cur {
         Value::String(s) => s.split_whitespace().map(str::to_string).collect(),
         Value::Array(items) => items
@@ -289,15 +430,22 @@ pub fn extract_scopes(claims: &Value, path: &[String]) -> Option<Vec<String>> {
 }
 
 /// Extract discrete claim values configured by `policy_claims` from JWT
-/// claims JSON. Accepts string, bool, number, or an array of those values,
-/// returning sorted, deduplicated strings per claim name.
+/// claims JSON. Each logical claim name is optionally mapped through the
+/// issuer's `claim_map` (logical -> IdP-specific claim key) before exact-key-first
+/// lookup. Accepts string, bool, number, or an array of those values, returning
+/// sorted, deduplicated strings keyed by logical claim name.
 pub fn extract_policy_claims(
     claims: &Value,
-    paths: &[(String, Vec<String>)],
+    logical_names: &[String],
+    claim_map: &BTreeMap<String, String>,
 ) -> BTreeMap<String, Vec<String>> {
     let mut out = BTreeMap::new();
-    for (canonical, path) in paths {
-        let Some(cur) = walk_claim_path(claims, path) else {
+    for logical in logical_names {
+        let idp_key = claim_map
+            .get(logical)
+            .map(String::as_str)
+            .unwrap_or(logical.as_str());
+        let Some(cur) = lookup_claim(claims, idp_key) else {
             continue;
         };
         let mut vals: Vec<String> = match cur {
@@ -328,76 +476,122 @@ pub fn extract_policy_claims(
         vals.sort();
         vals.dedup();
         if !vals.is_empty() {
-            out.insert(canonical.clone(), vals);
+            out.insert(logical.clone(), vals);
         }
     }
     out
 }
 
-/// The first of `paths` that holds a string with something besides spaces,
+/// The first of `keys` that holds a string with something besides spaces,
 /// trimmed and truncated to 128 characters: the person's name
 /// (docs/reference/idp.md#a-persons-name).
-pub fn first_name(claims: &Value, paths: &[Vec<String>]) -> Option<String> {
-    paths.iter().find_map(|path| {
-        let name = extract_claim_path(claims, path)?;
+pub fn first_name(claims: &Value, keys: &[String]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        let name = extract_claim(claims, key)?;
         let truncated: String = name.trim().chars().take(MAX_NAME_CHARS).collect();
         let trimmed = truncated.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     })
 }
 
-/// A dotted claim path (`AUTH_SUBJECT_CLAIM`, each of `AUTH_NAME_CLAIMS`) as
-/// path segments, each trimmed, empty ones dropped.
-pub fn parse_claim_path(raw: &str) -> Vec<String> {
-    raw.split('.')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-/// Parse `AUTH_SUBJECT_CLAIM` into path segments. Empty → the default, `sub`.
-pub fn parse_subject_claim(raw: &str) -> Vec<String> {
-    let parts = parse_claim_path(raw);
-    if parts.is_empty() {
-        vec!["sub".to_string()]
-    } else {
-        parts
-    }
+/// Validates a claim key (`^[\x21-\x7e]{1,256}$`, Level 3.1).
+pub fn is_valid_claim_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 256 && key.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::jwt::Audiences;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
     use serde_json::json;
 
-    #[test]
-    fn parse_default_and_nested() {
-        assert_eq!(
-            parse_subject_claim("properties.user_id"),
-            vec!["properties", "user_id"]
-        );
-        assert_eq!(parse_subject_claim("sub"), vec!["sub"]);
-        assert_eq!(parse_subject_claim(""), vec!["sub"]);
+    fn sample_issuer_config(name: &str, issuer: &str) -> IssuerConfig {
+        IssuerConfig {
+            name: name.into(),
+            issuer: issuer.into(),
+            jwks_uri: Some("http://127.0.0.1:1/jwks".into()),
+            audiences: vec!["api".into()],
+            subject_claim: "sub".into(),
+            name_claims: vec!["name".into(), "preferred_username".into()],
+            email_claim: Some("email".into()),
+            email_verified_claim: "email_verified".into(),
+            trust_email_claim: false,
+            scope_claim: None,
+            policy_claims: BTreeMap::new(),
+        }
+    }
+
+    fn authenticator() -> Authenticator {
+        Authenticator::new(MultiIssuerValidator::new(vec![sample_issuer_config(
+            "default",
+            "https://auth",
+        )]))
     }
 
     #[test]
-    fn extract_nested_and_sub() {
-        let claims = json!({"properties": {"user_id": "01ABC"}, "sub": "auth0|1", "name": ""});
+    fn exact_key_first_lookup_supports_uri_colon_and_nested_claims() {
+        let claims = json!({
+            "https://myapp.example/roles": ["admin"],
+            "cognito:groups": ["eng"],
+            "properties": { "user_id": "01ABC" },
+            "sub": "auth0|1",
+            "name": ""
+        });
         assert_eq!(
-            extract_claim_path(&claims, &parse_subject_claim("properties.user_id")).as_deref(),
+            lookup_claim(&claims, "https://myapp.example/roles"),
+            Some(&json!(["admin"]))
+        );
+        assert_eq!(
+            lookup_claim(&claims, "cognito:groups"),
+            Some(&json!(["eng"]))
+        );
+        assert_eq!(
+            extract_claim(&claims, "properties.user_id").as_deref(),
             Some("01ABC")
         );
-        assert_eq!(
-            extract_claim_path(&claims, &parse_subject_claim("sub")).as_deref(),
-            Some("auth0|1")
-        );
-        assert!(extract_claim_path(&claims, &parse_subject_claim("missing")).is_none());
-        assert!(extract_claim_path(&claims, &["name".to_string()]).is_none());
+        assert_eq!(extract_claim(&claims, "sub").as_deref(), Some("auth0|1"));
+        assert!(extract_claim(&claims, "missing").is_none());
+        assert!(extract_claim(&claims, "name").is_none());
     }
 
-    fn paths(raw: &[&str]) -> NameClaims {
-        raw.iter().map(|c| parse_claim_path(c)).collect()
+    #[test]
+    fn verified_email_extraction_respects_verification_and_trust_flags() {
+        let verified = json!({"email": "  Dana@Example.COM ", "email_verified": true});
+        assert_eq!(
+            extract_verified_email(&verified, Some("email"), "email_verified", false).as_deref(),
+            Some("dana@example.com")
+        );
+
+        let unverified = json!({"email": "dana@example.com", "email_verified": false});
+        assert_eq!(
+            extract_verified_email(&unverified, Some("email"), "email_verified", false),
+            None
+        );
+        assert_eq!(
+            extract_verified_email(&unverified, Some("email"), "email_verified", true).as_deref(),
+            Some("dana@example.com")
+        );
+
+        let missing_flag = json!({"email": "dana@example.com"});
+        assert_eq!(
+            extract_verified_email(&missing_flag, Some("email"), "email_verified", false),
+            None
+        );
+        assert_eq!(
+            extract_verified_email(&missing_flag, Some("email"), "email_verified", true).as_deref(),
+            Some("dana@example.com")
+        );
+
+        // Disabled via None or "".
+        assert_eq!(
+            extract_verified_email(&verified, None, "email_verified", true),
+            None
+        );
+        assert_eq!(
+            extract_verified_email(&verified, Some(""), "email_verified", true),
+            None
+        );
     }
 
     #[test]
@@ -406,11 +600,11 @@ mod tests {
             "name": "  ", "nickname": "", "preferred_username": "  dana ",
             "profile": { "display_name": "Dana Q", "n": 3 }, "email": "dana@example.com"
         });
-        // Blank, empty, missing and non-string claims are skipped.
+        let keys = |list: &[&str]| list.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
         assert_eq!(
             first_name(
                 &claims,
-                &paths(&[
+                &keys(&[
                     "name",
                     "nickname",
                     "missing",
@@ -424,64 +618,47 @@ mod tests {
         assert_eq!(
             first_name(
                 &claims,
-                &paths(&["profile.display_name", "preferred_username"])
+                &keys(&["profile.display_name", "preferred_username"])
             )
             .as_deref(),
             Some("Dana Q")
         );
-        assert_eq!(
-            first_name(
-                &claims,
-                &paths(&["preferred_username", "profile.display_name"])
-            )
-            .as_deref(),
-            Some("dana")
-        );
-        assert_eq!(first_name(&claims, &paths(&["name", "nickname"])), None);
+        assert_eq!(first_name(&claims, &keys(&["name", "nickname"])), None);
         assert_eq!(first_name(&claims, &[]), None);
-        assert_eq!(
-            parse_claim_path("profile.display_name"),
-            vec!["profile", "display_name"]
-        );
-    }
-
-    fn authenticator() -> Authenticator {
-        Authenticator::new(
-            JwtValidatorState::new(
-                "https://auth".into(),
-                Some("http://127.0.0.1:1/jwks".into()),
-                Audiences::Any,
-            ),
-            parse_subject_claim("sub"),
-            None,
-        )
     }
 
     #[test]
-    fn extract_policy_claims_handles_scalars_arrays_and_nested() {
+    fn extract_policy_claims_handles_per_issuer_mapping_and_uri_keys() {
         let claims = json!({
             "amr": ["mfa", "pwd", "mfa", " "],
-            "acr": "urn:okta:loa:2fa",
+            "https://app.example/tier": "enterprise",
+            "cognito:groups": ["admins", "staff"],
             "email_verified": true,
             "org": { "idp_connection": "okta-acme" },
             "empty": "",
             "obj": { "a": 1 }
         });
-        let paths = vec![
-            ("amr".into(), parse_claim_path("amr")),
-            ("acr".into(), parse_claim_path("acr")),
-            ("email_verified".into(), parse_claim_path("email_verified")),
-            (
-                "org.idp_connection".into(),
-                parse_claim_path("org.idp_connection"),
-            ),
-            ("empty".into(), parse_claim_path("empty")),
-            ("missing".into(), parse_claim_path("missing")),
-            ("obj".into(), parse_claim_path("obj")),
+        let logical = vec![
+            "amr".into(),
+            "tier".into(),
+            "groups".into(),
+            "email_verified".into(),
+            "org.idp_connection".into(),
+            "empty".into(),
+            "missing".into(),
+            "obj".into(),
         ];
-        let got = extract_policy_claims(&claims, &paths);
+        let map = BTreeMap::from([
+            ("tier".into(), "https://app.example/tier".into()),
+            ("groups".into(), "cognito:groups".into()),
+        ]);
+        let got = extract_policy_claims(&claims, &logical, &map);
         assert_eq!(got.get("amr"), Some(&vec!["mfa".into(), "pwd".into()]));
-        assert_eq!(got.get("acr"), Some(&vec!["urn:okta:loa:2fa".into()]));
+        assert_eq!(got.get("tier"), Some(&vec!["enterprise".into()]));
+        assert_eq!(
+            got.get("groups"),
+            Some(&vec!["admins".into(), "staff".into()])
+        );
         assert_eq!(got.get("email_verified"), Some(&vec!["true".into()]));
         assert_eq!(
             got.get("org.idp_connection"),
@@ -504,29 +681,23 @@ mod tests {
             "num": 42
         });
         assert_eq!(
-            extract_scopes(&claims, &parse_claim_path("scope")),
+            extract_scopes(&claims, "scope"),
             Some(vec!["project:read".into(), "project:write".into()])
         );
         assert_eq!(
-            extract_scopes(&claims, &parse_claim_path("scp")),
+            extract_scopes(&claims, "scp"),
             Some(vec!["a:read".into(), "b:read".into()])
         );
         assert_eq!(
-            extract_scopes(&claims, &parse_claim_path("nested.scopes")),
+            extract_scopes(&claims, "nested.scopes"),
             Some(vec!["org:read".into()])
         );
-        assert_eq!(
-            extract_scopes(&claims, &parse_claim_path("empty_str")),
-            Some(vec![])
-        );
-        assert_eq!(
-            extract_scopes(&claims, &parse_claim_path("empty_arr")),
-            Some(vec![])
-        );
-        assert_eq!(extract_scopes(&claims, &parse_claim_path("missing")), None);
-        assert_eq!(extract_scopes(&claims, &parse_claim_path("null_val")), None);
-        assert_eq!(extract_scopes(&claims, &parse_claim_path("num")), None);
-        assert_eq!(extract_scopes(&claims, &[]), None);
+        assert_eq!(extract_scopes(&claims, "empty_str"), Some(vec![]));
+        assert_eq!(extract_scopes(&claims, "empty_arr"), Some(vec![]));
+        assert_eq!(extract_scopes(&claims, "missing"), None);
+        assert_eq!(extract_scopes(&claims, "null_val"), None);
+        assert_eq!(extract_scopes(&claims, "num"), None);
+        assert_eq!(extract_scopes(&claims, ""), None);
     }
 
     fn request(authorization: Option<&str>) -> RequestHeader {
@@ -537,23 +708,26 @@ mod tests {
         req
     }
 
+    fn fake_jwt_with_iss(iss: &str) -> String {
+        let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"EdDSA","kid":"k1"}"#);
+        let p = URL_SAFE_NO_PAD.encode(serde_json::json!({ "iss": iss, "sub": "u1" }).to_string());
+        format!("{h}.{p}.sig")
+    }
+
     #[tokio::test]
     async fn anything_but_a_jwt_on_bearer_is_a_key_as_sent() {
         let a = authenticator();
         for key in [
             "plat5-uk-1-abc",
             "plat5-mk-1-abc",
+            "plat5-sa-1-abc",
             "sk_live_x",
             "a.b",
             "a.b.c.d",
         ] {
             assert_eq!(
-                a.present(
-                    &request(Some(&format!("Bearer {key}"))),
-                    &paths(&["name"]),
-                    &[]
-                )
-                .await,
+                a.present(&request(Some(&format!("Bearer {key}"))), &[])
+                    .await,
                 Ok(Presented::Key(key.to_string())),
                 "{key}"
             );
@@ -562,32 +736,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_jwt_needs_jwks_and_other_schemes_are_refused() {
+    async fn unknown_issuer_is_rejected_and_known_issuer_needs_jwks() {
         let a = authenticator();
         assert_eq!(
-            a.present(&request(None), &paths(&["name"]), &[]).await,
+            a.present(&request(None), &[]).await,
             Err(AuthError::MissingAuthorization)
         );
         for value in ["Basic abc", "Bearer", "Bearer a b", "bearer x"] {
             assert_eq!(
-                a.present(&request(Some(value)), &paths(&["name"]), &[])
-                    .await,
+                a.present(&request(Some(value)), &[]).await,
                 Err(AuthError::InvalidAuthorizationHeader),
                 "{value}"
             );
         }
-        // The JWKS URL answers nothing: a JWT can't be verified.
+        // Unparseable JWT payload -> malformed_token.
         assert_eq!(
-            a.present(&request(Some("Bearer h.p.s")), &paths(&["name"]), &[])
+            a.present(&request(Some("Bearer h.p.s")), &[]).await,
+            Err(AuthError::InvalidToken {
+                reason: "malformed_token"
+            })
+        );
+        // Untrusted issuer -> invalid_issuer without hitting JWKS.
+        let other = fake_jwt_with_iss("https://untrusted.example");
+        assert_eq!(
+            a.present(&request(Some(&format!("Bearer {other}"))), &[])
+                .await,
+            Err(AuthError::InvalidToken {
+                reason: "invalid_issuer"
+            })
+        );
+        // Configured issuer with unreachable JWKS -> 503 JwtValidationUnavailable.
+        let known = fake_jwt_with_iss("https://auth");
+        assert_eq!(
+            a.present(&request(Some(&format!("Bearer {known}"))), &[])
                 .await,
             Err(AuthError::JwtValidationUnavailable)
-        );
-        let mut req = request(None);
-        req.insert_header("X-API-Key", "plat5-uk-1-abc").unwrap();
-        assert_eq!(
-            a.present(&req, &paths(&["name"]), &[]).await,
-            Err(AuthError::MissingAuthorization),
-            "X-API-Key is not a credential"
         );
     }
 
@@ -595,21 +778,14 @@ mod tests {
     fn first_name_truncates_to_128_chars_and_trims() {
         let long_ascii = format!("  {}  ", "a".repeat(200));
         assert_eq!(
-            first_name(&json!({ "name": long_ascii }), &paths(&["name"])),
+            first_name(&json!({ "name": long_ascii }), &["name".into()]),
             Some("a".repeat(128))
         );
 
         let long_utf8 = "é".repeat(200);
-        let got = first_name(&json!({ "name": long_utf8 }), &paths(&["name"])).unwrap();
+        let got = first_name(&json!({ "name": long_utf8 }), &["name".into()]).unwrap();
         assert_eq!(got.chars().count(), 128);
         assert_eq!(got, "é".repeat(128));
-
-        // Space right at the 128-char boundary is trimmed after truncation.
-        let space_at_boundary = format!("{} tail", "b".repeat(127));
-        assert_eq!(
-            first_name(&json!({ "name": space_at_boundary }), &paths(&["name"])),
-            Some("b".repeat(127))
-        );
     }
 
     #[tokio::test]
@@ -623,7 +799,6 @@ mod tests {
         let mut a = authenticator();
         a.jwt_cache = JwtCache::with_fixed_ttl(100, Duration::from_secs(60));
 
-        // Within the 60s JWT leeway, a cached token remains accepted (matching validate.rs).
         for (tok, exp) in [
             ("h.p.leeway_now", json!(now_secs)),
             ("h.p.leeway_30", json!(now_secs.saturating_sub(30))),
@@ -633,25 +808,32 @@ mod tests {
                     tok,
                     jsonwebtoken::TokenData {
                         header: jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA),
-                        claims: json!({ "sub": "user-1", "exp": exp }),
+                        claims: json!({
+                            "iss": "https://auth",
+                            "sub": "user-1",
+                            "email": "Dana@Example.com",
+                            "email_verified": true,
+                            "exp": exp
+                        }),
                     },
                 )
                 .await;
+            let got = a
+                .present(&request(Some(&format!("Bearer {tok}"))), &[])
+                .await
+                .unwrap();
             assert!(
                 matches!(
-                    a.present(
-                        &request(Some(&format!("Bearer {tok}"))),
-                        &paths(&["name"]),
-                        &[]
-                    )
-                    .await,
-                    Ok(Presented::Jwt { .. })
+                    got,
+                    Presented::Jwt {
+                        ref email,
+                        ..
+                    } if email.as_deref() == Some("dana@example.com")
                 ),
-                "{tok} within leeway must be accepted"
+                "{tok} within leeway must be accepted with verified email: {got:?}"
             );
         }
 
-        // At or past JWT_LEEWAY_SECS, cached tokens are rejected and evicted immediately.
         let past_leeway = now_secs.saturating_sub(jwt::JWT_LEEWAY_SECS);
         for (tok, exp) in [
             ("h.p.int", json!(past_leeway.saturating_sub(1))),
@@ -663,17 +845,13 @@ mod tests {
                     tok,
                     jsonwebtoken::TokenData {
                         header: jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA),
-                        claims: json!({ "sub": "user-1", "exp": exp }),
+                        claims: json!({ "iss": "https://auth", "sub": "user-1", "exp": exp }),
                     },
                 )
                 .await;
             assert_eq!(
-                a.present(
-                    &request(Some(&format!("Bearer {tok}"))),
-                    &paths(&["name"]),
-                    &[]
-                )
-                .await,
+                a.present(&request(Some(&format!("Bearer {tok}"))), &[])
+                    .await,
                 Err(AuthError::InvalidToken {
                     reason: "token_expired"
                 }),

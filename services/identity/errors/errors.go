@@ -154,13 +154,27 @@ func StateError(code, message string, details interface{}) *ApiError {
 	}
 }
 
-// The 409 codes for state refusals.
+// InviteEmailMismatchError: redeeming an email-bound invite with a user whose
+// verified email doesn't match (or is absent).
+func InviteEmailMismatchError() *ApiError {
+	return &ApiError{
+		Type:    "invalid_request_error",
+		Code:    CodeInviteEmailMismatch,
+		Message: "This invite was issued for a different email address.",
+		Details: nil,
+		Status:  fiber.StatusForbidden,
+		Kind:    KindAuth,
+	}
+}
+
+// The 403/409 codes for state refusals.
 const (
 	CodeParentDeleted       = "PARENT_DELETED"
 	CodeGraceExpired        = "GRACE_EXPIRED"
 	CodeNodePurged          = "NODE_PURGED"
 	CodeSlugNotReleasable   = "SLUG_NOT_RELEASABLE"
 	CodeInviteNotRedeemable = "INVITE_NOT_REDEEMABLE"
+	CodeInviteEmailMismatch = "INVITE_EMAIL_MISMATCH"
 	CodeCursorAhead         = "CURSOR_AHEAD"
 	CodeKeyRevoked          = "KEY_REVOKED"
 )

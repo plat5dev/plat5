@@ -36,13 +36,15 @@ pub struct AdmitRequest {
 pub enum AdmitCredential {
     /// A bearer value that isn't a JWT, as presented.
     Credential(String),
-    /// A verified JWT's issuer, subject, optional name, optional OAuth scopes,
-    /// and optional policy claims (`policy_claims`).
+    /// A verified JWT's issuer, subject, optional name, optional verified email,
+    /// optional OAuth scopes, and optional policy claims (`policy_claims`).
     Idp {
         issuer: String,
         subject: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        email: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         scopes: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -82,7 +84,7 @@ pub struct AdmitAnswer {
     #[serde(default)]
     pub key_type: Option<String>,
     #[serde(default)]
-    pub user_credential: bool,
+    pub jwt_authenticated: bool,
     pub allowed_cidrs: Vec<String>,
     pub root_allowed_cidrs: Vec<String>,
     pub nodes: Vec<NodeRef>,
@@ -96,7 +98,7 @@ pub struct AdmitAnswer {
     #[serde(default)]
     pub roles: Vec<String>,
     #[serde(deserialize_with = "Option::deserialize")]
-    pub credential_scopes: Option<Vec<String>>,
+    pub credential_permissions: Option<Vec<String>>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub rate_limit_tier: Option<String>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -418,6 +420,7 @@ fn hash_credential(h: &mut blake3::Hasher, credential: &AdmitCredential) {
         AdmitCredential::Idp {
             issuer,
             subject,
+            email,
             scopes,
             claims,
             ..
@@ -425,6 +428,10 @@ fn hash_credential(h: &mut blake3::Hasher, credential: &AdmitCredential) {
             hash_part(h, "idp");
             hash_part(h, issuer);
             hash_part(h, subject);
+            if let Some(email) = email {
+                hash_part(h, "email");
+                hash_part(h, email);
+            }
             if let Some(scopes) = scopes {
                 hash_part(h, "scopes");
                 hash_part(h, &scopes.len().to_string());
@@ -541,7 +548,7 @@ pub mod tests {
             valid: true,
             key_id: Some(KEY_ID.into()),
             key_type: None,
-            user_credential: false,
+            jwt_authenticated: false,
             allowed_cidrs: vec![],
             root_allowed_cidrs: vec![],
             nodes: nodes
@@ -556,7 +563,7 @@ pub mod tests {
             user_id: None,
             permissions: permissions.iter().map(|p| p.to_string()).collect(),
             roles: vec![],
-            credential_scopes: None,
+            credential_permissions: None,
             rate_limit_tier: None,
             expires_at: None,
             invalidation_seq: 0,
@@ -570,7 +577,7 @@ pub mod tests {
             valid: true,
             key_id: None,
             key_type: None,
-            user_credential: true,
+            jwt_authenticated: true,
             allowed_cidrs: vec![],
             root_allowed_cidrs: vec![],
             nodes: vec![],
@@ -579,7 +586,7 @@ pub mod tests {
             user_id: Some(USER.into()),
             permissions: vec![],
             roles: vec![],
-            credential_scopes: None,
+            credential_permissions: None,
             rate_limit_tier: None,
             expires_at: None,
             invalidation_seq: 0,
@@ -593,7 +600,7 @@ pub mod tests {
             valid: true,
             key_id: Some(KEY_ID.into()),
             key_type: Some("member_key".into()),
-            user_credential: false,
+            jwt_authenticated: false,
             allowed_cidrs: vec![],
             root_allowed_cidrs: vec![],
             nodes: vec![],
@@ -602,7 +609,7 @@ pub mod tests {
             user_id: None,
             permissions: vec![],
             roles: vec![],
-            credential_scopes: None,
+            credential_permissions: None,
             rate_limit_tier: None,
             expires_at: None,
             invalidation_seq: 0,
@@ -616,7 +623,7 @@ pub mod tests {
             valid: true,
             key_id: Some(KEY_ID.into()),
             key_type: None,
-            user_credential: false,
+            jwt_authenticated: false,
             allowed_cidrs: vec![],
             root_allowed_cidrs: vec![],
             nodes: vec![],
@@ -625,7 +632,7 @@ pub mod tests {
             user_id: None,
             permissions: vec![],
             roles: vec![],
-            credential_scopes: None,
+            credential_permissions: None,
             rate_limit_tier: None,
             expires_at: None,
             invalidation_seq: 0,
@@ -638,7 +645,7 @@ pub mod tests {
             valid: false,
             key_id: None,
             key_type: None,
-            user_credential: false,
+            jwt_authenticated: false,
             allowed_cidrs: vec![],
             root_allowed_cidrs: vec![],
             nodes: vec![],
@@ -647,7 +654,7 @@ pub mod tests {
             user_id: None,
             permissions: vec![],
             roles: vec![],
-            credential_scopes: None,
+            credential_permissions: None,
             rate_limit_tier: None,
             expires_at: None,
             invalidation_seq: 0,
@@ -682,6 +689,7 @@ pub mod tests {
             issuer: "https://auth".into(),
             subject: subject.into(),
             name: name.map(str::to_string),
+            email: None,
             scopes: None,
             claims: BTreeMap::new(),
         }
@@ -719,7 +727,7 @@ pub mod tests {
             "valid": true, "key_id": null, "allowed_cidrs": [],
             "root_allowed_cidrs": [], "nodes": [],
             "member_id": null, "user_id": "01u", "permissions": [],
-            "credential_scopes": null,
+            "credential_permissions": null,
             "rate_limit_tier": null, "expires_at": null,
             "invalidation_seq": 0, "config_revision": 1
         });
@@ -733,7 +741,7 @@ pub mod tests {
             "member_id",
             "user_id",
             "permissions",
-            "credential_scopes",
+            "credential_permissions",
             "rate_limit_tier",
             "expires_at",
             "invalidation_seq",
@@ -801,6 +809,7 @@ pub mod tests {
             issuer: "https://auth".into(),
             subject: "s".into(),
             name: None,
+            email: None,
             scopes: Some(vec!["project:read".into()]),
             claims: BTreeMap::new(),
         };
@@ -808,6 +817,7 @@ pub mod tests {
             issuer: "https://auth".into(),
             subject: "s".into(),
             name: None,
+            email: None,
             scopes: Some(vec!["project:write".into()]),
             claims: BTreeMap::new(),
         };
@@ -815,6 +825,7 @@ pub mod tests {
             issuer: "https://auth".into(),
             subject: "s".into(),
             name: None,
+            email: None,
             scopes: Some(vec![]),
             claims: BTreeMap::new(),
         };
@@ -830,11 +841,25 @@ pub mod tests {
             cache_key(&request(idp("s", None), &[], false)),
             cache_key(&request(scoped_empty, &[], false))
         );
+        // Different verified emails must not share a cache entry so email sync lands promptly.
+        let with_email = AdmitCredential::Idp {
+            issuer: "https://auth".into(),
+            subject: "s".into(),
+            name: None,
+            email: Some("dana@example.com".into()),
+            scopes: None,
+            claims: BTreeMap::new(),
+        };
+        assert_ne!(
+            cache_key(&request(idp("s", None), &[], false)),
+            cache_key(&request(with_email, &[], false))
+        );
         // Different policy claims must not share a cache entry.
         let mfa = AdmitCredential::Idp {
             issuer: "https://auth".into(),
             subject: "s".into(),
             name: None,
+            email: None,
             scopes: None,
             claims: BTreeMap::from([("amr".into(), vec!["mfa".into()])]),
         };
@@ -842,6 +867,7 @@ pub mod tests {
             issuer: "https://auth".into(),
             subject: "s".into(),
             name: None,
+            email: None,
             scopes: None,
             claims: BTreeMap::from([("amr".into(), vec!["pwd".into()])]),
         };
@@ -986,6 +1012,7 @@ pub mod tests {
                 issuer: "https://auth".into(),
                 subject: "s".into(),
                 name: None,
+                email: None,
                 scopes: Some(vec!["project:read".into()]),
                 claims: BTreeMap::new(),
             },

@@ -42,6 +42,7 @@ type Grant struct {
 type Invite struct {
 	ID          string
 	RootID      string
+	Email       *string
 	Role        *string
 	Grants      []Grant
 	MaxUses     *int // nil: unlimited
@@ -54,14 +55,14 @@ type Invite struct {
 	Token string
 }
 
-const inviteColumns = `id, root_id, role, grants, max_uses, use_count, status, expires_at, token_prefix, created_at`
+const inviteColumns = `id, root_id, email, role, grants, max_uses, use_count, status, expires_at, token_prefix, created_at`
 
 // scanInvite reads an invite, with an active one past its expiry read as
 // expired: the sweeper writes that later.
 func (s *Store) scanInvite(row dbx.Scannable) (*Invite, error) {
 	var inv Invite
 	var grants []byte
-	if err := row.Scan(&inv.ID, &inv.RootID, &inv.Role, &grants, &inv.MaxUses, &inv.UseCount,
+	if err := row.Scan(&inv.ID, &inv.RootID, &inv.Email, &inv.Role, &grants, &inv.MaxUses, &inv.UseCount,
 		&inv.Status, &inv.ExpiresAt, &inv.TokenPrefix, &inv.CreatedAt); err != nil {
 		return nil, err
 	}
@@ -79,15 +80,36 @@ func (s *Store) scanInvite(row dbx.Scannable) (*Invite, error) {
 
 // InviteInput is POST /nodes/{root_id}/invites, read.
 type InviteInput struct {
+	Email     *string
 	Role      string
 	Grants    []Grant
 	MaxUses   *int // nil: unlimited
 	ExpiresIn time.Duration
 }
 
+func normalizeInviteEmail(raw *string) (*string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	s := strings.ToLower(strings.TrimSpace(*raw))
+	if s == "" || len(s) > 254 {
+		return nil, errors.FieldError("email", "Must be a valid email address.")
+	}
+	at := strings.IndexByte(s, '@')
+	if at <= 0 || at == len(s)-1 || strings.LastIndexByte(s, '@') != at {
+		return nil, errors.FieldError("email", "Must be a valid email address.")
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] >= 0x7f {
+			return nil, errors.FieldError("email", "Must be a valid email address.")
+		}
+	}
+	return &s, nil
+}
+
 // CreateInvite makes a root-level invite. Non-root nodes return nodes.ErrNotFound.
-// In built-in RBAC mode, at least one of role or grants is required.
-// In external authorizer mode, role and grants are both forbidden.
+// Role and grants are optional in role-managed modes (omitting both creates a
+// Layer A membership-only invite) and forbidden when Plat5 does not manage roles.
 func (s *Store) CreateInvite(ctx context.Context, snap *feed.Snapshot, rootID string, in InviteInput) (*Invite, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "create_invite", dbx.DefaultTimeout)
 	defer cancel()
@@ -98,6 +120,10 @@ func (s *Store) CreateInvite(ctx context.Context, snap *feed.Snapshot, rootID st
 	}
 	if in.MaxUses != nil && *in.MaxUses < 1 {
 		return nil, op.Expected("invalid", MaxUsesError())
+	}
+	email, err := normalizeInviteEmail(in.Email)
+	if err != nil {
+		return nil, op.Expected("invalid", err)
 	}
 
 	w, err := s.begin(ctx)
@@ -125,9 +151,6 @@ func (s *Store) CreateInvite(ctx context.Context, snap *feed.Snapshot, rootID st
 		}
 		grants = []Grant{}
 	} else {
-		if roleStr == "" && len(in.Grants) == 0 {
-			return nil, op.Expected("invalid", errors.FieldError("role", "Choose a role or at least one grant."))
-		}
 		if roleStr != "" {
 			if err := rbac.CheckRoleTx(ctx, w.tx, snap, root.ID, roleStr, root.Kind, "role"); err != nil {
 				return nil, op.Expected("invalid", err)
@@ -151,10 +174,10 @@ func (s *Store) CreateInvite(ctx context.Context, snap *feed.Snapshot, rootID st
 	}
 	now := s.now().UTC()
 	inv, err := s.scanInvite(w.tx.QueryRow(ctx, `
-		INSERT INTO invites (id, root_id, role, grants, token_hash, token_prefix, status, max_uses, expires_at, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9)
+		INSERT INTO invites (id, root_id, email, role, grants, token_hash, token_prefix, status, max_uses, expires_at, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8, $9, $10)
 		RETURNING `+inviteColumns,
-		id.New(), root.ID, role, grantsJSON, secret.Hash(token),
+		id.New(), root.ID, email, role, grantsJSON, secret.Hash(token),
 		secret.DisplayPrefix(token, prefix), in.MaxUses, now.Add(in.ExpiresIn), now))
 	if err != nil {
 		return nil, op.Fail(err)
@@ -356,10 +379,11 @@ func (s *Store) Redeem(ctx context.Context, snap *feed.Snapshot, userID, token s
 			fmt.Sprintf("This invite's %s was deleted.", root.Kind), "node_deleted"))
 	}
 
-	// Re-check principal status inside the transaction to prevent TOCTOU if the
-	// user was suspended or deleted concurrently with this redeem.
+	// Re-check principal status and verified email inside the transaction to
+	// prevent TOCTOU if the user was suspended, updated, or deleted concurrently.
 	var principalStatus string
-	err = w.tx.QueryRow(ctx, `SELECT status FROM principals WHERE id = $1 FOR SHARE`, u.principalID).Scan(&principalStatus)
+	var principalEmail *string
+	err = w.tx.QueryRow(ctx, `SELECT status, email FROM principals WHERE id = $1 FOR SHARE`, u.principalID).Scan(&principalStatus, &principalEmail)
 	if dbx.IsNoRows(err) {
 		return nil, op.Expected("account deleted", ErrNotFound)
 	}
@@ -368,6 +392,11 @@ func (s *Store) Redeem(ctx context.Context, snap *feed.Snapshot, userID, token s
 	}
 	if principalStatus != StatusActive {
 		return nil, op.Expected("suspended user", errors.InviteNotRedeemableError("This account is suspended.", "user_suspended"))
+	}
+	if inv.Email != nil {
+		if principalEmail == nil || !strings.EqualFold(*principalEmail, *inv.Email) {
+			return nil, op.Expected("email mismatch", errors.InviteEmailMismatchError())
+		}
 	}
 
 	out := &Redeemed{Node: root}

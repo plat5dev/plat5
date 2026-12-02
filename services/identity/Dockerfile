@@ -61,6 +61,7 @@ COPY --from=builder /app/server ./server
 
 USER app
 
-EXPOSE 3000
+EXPOSE 3000 3001
 
-CMD ["./server"]
+ENTRYPOINT ["./server"]
+CMD ["serve"]

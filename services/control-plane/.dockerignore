@@ -1,7 +1,4 @@
 .git
-.github
-*.md
-target/
-tmp/
-Dockerfile
-.dockerignore
+fixtures
+README.md
+*_test.go

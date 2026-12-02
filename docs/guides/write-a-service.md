@@ -25,8 +25,8 @@ These three rules keep multi-tenant isolation intact:
    -- Right: scoped to the project the gateway authorized
    SELECT * FROM tasks WHERE project_id = $1 AND id = $2;
    ```
-   A record in another node returns the same **404** as one that doesn't exist. Inserts take the node id from the request, never from the body. (You may also store ancestor ids from `X-Plat5-<Kind>-Id` alongside the node id for roll-ups or Postgres RLS, never instead of it.)
-3. **Leave auth and access decisions to the front door.** Don't validate JWTs, parse `Authorization`, implement CORS, or check roles yourself. Document which `X-Plat5-*` headers your endpoints require (e.g. `X-Plat5-Member-Id` when recording an author) and answer **400** if a required header is missing.
+   A record in another node returns the same **404** as one that doesn't exist. Inserts take the node id from the request, never from the body. (Plat5 stays database-agnostic and enforces isolation at the perimeter; SQL scoping is an explicit service responsibility. If you use PostgreSQL and want database-level defense in depth, enable Row-Level Security (`RLS`) keyed on `X-Plat5-<Kind>-Id` — see [Opt-in PostgreSQL RLS](#opt-in-postgresql-rls) below.)
+3. **Leave perimeter and hierarchy auth to the front door.** Don't validate JWTs, parse `Authorization`, implement CORS, or check hierarchy roles yourself. Document which `X-Plat5-*` headers your endpoints require (e.g. `X-Plat5-Member-Id` when recording an author) and answer **400** if a required header is missing. (When using an external AuthZEN PDP for record-level ReBAC, your service still owns record-level list filtering and tuple writes — see [Record-level auth with an external PDP](#record-level-auth-with-an-external-pdp).)
 
 Key tree data by node id (and `X-Plat5-Member-Id` when logic needs an author or owner). Key per-user data that is the same across every tree by `X-Plat5-User-Id` on user routes ([where a field goes](../concepts/model.md#where-a-field-goes)).
 
@@ -34,13 +34,27 @@ Key tree data by node id (and `X-Plat5-Member-Id` when logic needs an author or 
 
 Everything below is opt-in — each gives you a concrete capability across the platform:
 
-### Audit log enrichment
-Set optional response headers on audited routes ([`concepts/audit.md`](../concepts/audit.md#what-a-service-adds)) to get richer customer audit logs:
+### Opt-in PostgreSQL RLS
+For defense in depth against missing `WHERE` clauses on tenant tables, set a transaction-local Postgres setting from the verified `X-Plat5-<RootKind>-Id` header (for example `X-Plat5-Organization-Id`) inside your request middleware and enforce it with Row-Level Security:
+
+```sql
+ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tasks FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON tasks
+  USING (organization_id = current_setting('app.organization_id', true));
+```
+
+In each request transaction, execute `SELECT set_config('app.organization_id', $1, true)` (transaction-local) using the `X-Plat5-Organization-Id` header before running application queries. Keep explicit `WHERE organization_id = $1 AND project_id = $2` predicates in your SQL as well so query plans use composite indexes cleanly.
+
+### Audit log enrichment and opt-in outbox
+Set optional response headers on audited routes ([`concepts/audit.md`](../concepts/audit.md#what-a-service-adds)) to get richer customer audit logs with zero extra network calls:
 - `X-Plat5-Audit-Details` (a JSON object, e.g. `{ "status": { "from": "open", "to": "done" } }`) → shows before/after diffs in the audit log.
 - `X-Plat5-Audit-Created` → records the created resource's id on the audit event.
 - `X-Plat5-Audit-Nodes` and `X-Plat5-Audit-Member` (on user routes) → also publishes the event into the affected tree's audit logs.
 
 The gateway strips all `X-Plat5-Audit-*` headers before responding to the client. Never put secrets in details.
+
+For operations that require strict ACID transactional guarantees, background-job audit, or cross-gateway entity history, write to a local `audit_outbox` table in your domain transaction and ship rows idempotently to `POST {AUDIT_URL}/internal/events` (`source: "service"`, `outcome: "recorded"`, [`reference/api/internal.md`](../reference/api/internal.md#service-outbox-event)).
 
 ### End-to-end traces and correlated logs
 - **Log `X-Request-ID` as `request_id`** → tie a single request across gateway logs, audit events, error responses, and your service logs.
@@ -86,14 +100,13 @@ POST {IDENTITY_INTERNAL_URL}/access/v1/search/resource
   "resource": { "type": "project" },
   "scope":    { "node_id": "<organization id>" }
 }
-→ { "all": true, "results": [] }
-// or { "all": false, "results": [ { "type": "project", "id": "<project id>" } ] }
+→ { "results": [ { "type": "project", "id": "<project id>" } ], "page": { "next_token": "..." } }
 ```
 
-When `all` is `true`, the member holds the permission on every live node of that kind under `scope`; otherwise filter by the returned `results` ids.
+By default, `POST /access/v1/search/resource` returns strict AuthZEN 1.0 paginated concrete `results`. Callers that want the built-in RBAC ancestor-grant wildcard short-circuit (`{ "all": true, "results": [] }`) can opt in explicitly by passing `"options": { "allow_wildcard": true }`.
 
 ### Record-level auth with an external PDP
-If your deployment configures a top-level external AuthZEN 1.0 `authorizer` and your routes add `resource: { type, id }` ([authorizer](../reference/config/authorizer.md)), the gateway enforces record-level decisions before requests reach your handler. Leave `AUTHORIZER_CACHE_TTL` and `AUTHORIZER_NEGATIVE_CACHE_TTL` at `0s` (the default) when share/unshare writes must take effect immediately, or use short TTLs (`2s`–`5s`) for high-traffic read routes. See the [Topaz playbook](../playbooks/record-level-auth-topaz.md).
+If your deployment configures a top-level external AuthZEN 1.0 `authorizer` and your routes add `resource: { type, id }` ([authorizer](../reference/config/authorizer.md)), the gateway enforces single-record decisions before requests reach your handler. **Collection list endpoints** (such as `GET /projects/{project}/documents`) cannot be filtered per-record by the gateway alone: your service should query the external PDP (batch `POST /access/v1/evaluations` or PDP resource search) to filter returned records to those the caller (`X-Plat5-Member-Id`) may read, and write/delete relationship tuples when records are created, shared, or deleted. Leave `AUTHORIZER_CACHE_TTL` and `AUTHORIZER_NEGATIVE_CACHE_TTL` at `0s` (the default) when share/unshare writes must take effect immediately, or use short TTLs (`2s`–`5s`) for high-traffic read routes. See the [Topaz playbook](../playbooks/record-level-auth-topaz.md).
 
 ## Nodes with service fields
 
@@ -104,9 +117,9 @@ Identity stores a node's `id`, `kind`, `parent_id`, `slug`, `display_name`, and 
 
 ## Wrapping identity routes for custom orchestration
 
-Identity's public routes live in `services/identity.yml` like any other service. When a lifecycle mutation needs synchronous business logic — such as checking seat or project limits, refusing to delete a project that still has active resources, creating default child nodes, or writing bootstrap relations to an external PDP before returning **201** — the expected pattern is to **claim that `(method, path)` in your own service file** (`services/api.yml`) and call identity's service API (`http://identity:3000/…`) from your handler:
+When `identity: true` is declared in `plat5.yml`, the control plane automatically expands identity's public routes. Any `(method, path)` declared in your own `services/*.yml` **automatically takes precedence** over the matching built-in `identity` or `audit` route. When a lifecycle mutation needs synchronous business logic — such as checking seat or project limits, refusing to delete a project that still has active resources, creating default child nodes, or writing bootstrap relations to an external PDP before returning **201** — claim that `(method, path)` in your own service file (`services/api.yml`) and call identity's service API (`http://identity:3000/…`) from your handler:
 
 1. Claim the public route (for example `POST /orgs`, `POST /orgs/{organization}/projects`, or `DELETE /orgs/{organization}/projects/{project}`) in your service's YAML. The gateway still handles authentication, permission checks, rate limits, and audit, and forwards `X-Plat5-User-Id` or `X-Plat5-<Kind>-Id` + `X-Plat5-Member-Id`.
-2. In your handler, run your validation or checks, call identity's service API (`POST /roots/organization`, `POST /nodes/{org_id}/children/project`, `DELETE /nodes/{id}`, …) forwarding `X-Plat5-User-Id` / `X-Plat5-Member-Id`, perform any synchronous follow-up work (seeding DB rows, writing PDP tuples), and return the response. Remember that identity's service API trusts its front door on the private network: only pass verified `X-Plat5-*` values received from the gateway.
+2. In your handler, run your validation or checks, call identity's service API (`POST /roots/organization`, `POST /nodes/{org_id}/children/project`, `DELETE /nodes/{id}`, …) forwarding `X-Plat5-User-Id` / `X-Plat5-Member-Id`, perform any synchronous follow-up work (for `POST /roots/{kind}`, read `creator_member_id` directly from the JSON response body rather than parsing audit headers), and return the response. Remember that identity's service API trusts its front door on the private network: only pass verified `X-Plat5-*` values received from the gateway.
 3. Forward any `X-Plat5-Audit-*` response headers (`X-Plat5-Audit-Details`, `X-Plat5-Audit-Created`, `X-Plat5-Audit-Nodes`, `X-Plat5-Audit-Member`) returned by identity back to the gateway so user routes like `POST /orgs` and `POST /user/invites/redeem` still land in the new tree's audit log and carry full audit details.
-4. Because the public path and response shape stay unchanged, consoles and API clients keep working without modification — and `plat5 routes generate` skips routes already claimed by your services.
+4. Because the public path and response shape stay unchanged, consoles and API clients keep working without modification, and no route-generation step is required.
