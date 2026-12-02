@@ -28,6 +28,7 @@ Never sent: the caller's permissions or role, or a user id on a kind route.
 | Every `X-Plat5-*` | Request, before the gateway's own are set | A client can't name a node, a member or a user |
 | `Authorization` | Request | Consumed by the gateway; never leaked to services |
 | `X-Plat5-Audit-*` | Response | What the service tells audit ([`concepts/audit.md`](../concepts/audit.md#what-a-service-adds)). Stripped on every route, audit on or off |
+| `Access-Control-*` | Response | Stripped before the gateway applies its own CORS headers (`CORS_ALLOWED_ORIGINS`) so upstreams cannot override edge CORS policy |
 
 Clients still send `Authorization` **to the gateway**, and CORS allows browsers to send it.
 

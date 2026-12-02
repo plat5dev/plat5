@@ -1,6 +1,6 @@
 # Module map
 
-Internal dependency structure of the four Plat5 services (`services/gateway` and `services/control-plane` in Rust, `services/identity` and `services/audit` in Go) and `schema/`. Layering follows: wiring → handlers → domain → infrastructure leaves.
+Internal dependency structure of the four Plat5 services (`services/gateway` in Rust; `services/control-plane`, `services/identity`, and `services/audit` in Go), the shared Go config library (`pkg/config`), and `schema/`. Layering follows: wiring → handlers → domain → infrastructure leaves.
 
 ## 1. Services (runtime)
 
@@ -18,7 +18,8 @@ flowchart LR
   identity --> pg[(Postgres)]
   audit --> pg
   cp --> pg
-  schema[/schema/*.json/] -->|build.rs, compiled in| cp
+  schema[/schema/*.json/] -->|embedded via go:embed| pkg[pkg/config]
+  pkg --> cp
 ```
 
 The dotted `control-plane → identity` edge closes a cycle with `identity → control-plane`. It is deliberate and documented: `docs/concepts/config.md#blocked-changes`.
@@ -43,24 +44,18 @@ flowchart TD
 
 `metrics` is used by `auth`, `gateway`, `pipeline`, `audit`, `control_plane` and `telemetry` (omitted from the graph for readability). `config` imports `gateway::signing::UpstreamSigner` for upstream request signing configuration. `route_map` holds `upstream` (each route's compiled upstream template), and `pipeline` fills it per request.
 
-## 3. control-plane (Rust crate)
+## 3. control-plane (Go module) + `pkg/config`
 
 ```mermaid
 flowchart TD
-  main --> api & store & feed & counts
-  api --> apply & served & store & schema & error & telemetry & counts & feed
-  apply --> plan & store & served & rules & schema & counts & config
-  plan --> served & expand & schema & counts & config
-  store --> served
-  served --> expand & config
-  rules --> expand & schema & config
-  expand --> config
+  main --> api & auth & store & feed & counts & db & telemetry
+  api --> auth & store & feed & counts & pkg[pkg/config] & telemetry
+  store --> pkg & db
   feed --> store
-  error --> schema
-  telemetry --> metrics
+  pkg --> schema[/schema/*.json/]
 ```
 
-No cycles. Test-only modules (`api_tests`, `docgen`, `fixtures`, `plan/tests`) are omitted. `served` projects a validated config into the two feed bodies; `apply` orchestrates validation, planning and commit; `plan` compares two `Served` snapshots; `store` persists revisions.
+No cycles. `pkg/config` is the single shared Go config library (embedded JSON Schemas, declarative `identity`/`audit` built-in route expansion, validation, planning, and feed projection), imported by both `services/control-plane` and `plat5dev/cli`. `store` persists revisions and replica status in Postgres; `feed` serves `/internal/gateway`, `/internal/identity`, and `/internal/services` over long-poll.
 
 ## 4. identity (Go module), packages grouped
 
@@ -107,14 +102,11 @@ No cycles. `events` is the only domain package.
 | gw `duration` | Duration format shared by env and config documents | none | config, route_map, control_plane |
 | gw `audit` | Sends audited intent and outcome writes to audit | auth, error, internal_http, time, metrics | gateway |
 | gw `rate_limit`, `kinds`, `config`, `error`, `health`, `internal_http`, `metrics`, `telemetry` | Leaves and infrastructure | mostly none (`config` → auth, client_ip, duration, rate_limit, gateway; `error` → route_map) | many |
-| **control-plane** (service) | Stores and validates the deployment's config, serves feeds | identity (counts), Postgres, `schema/` | gateway, identity |
-| cp `api`, `middleware` | HTTP API (plan, apply, revisions, status, feeds) and request logging/auth middleware | apply, served, store, schema, error, telemetry, counts, feed, metrics | main |
-| cp `apply` | Checks a config, plans it against the head, writes the revision | plan, store, served, rules, schema, counts, config | api |
-| cp `served` | Builds the gateway and identity feed bodies from a checked config | expand, config | api, apply, plan, store |
-| cp `plan` | Compares the head's served bodies with the new ones; checks blocked changes | served, expand, schema, counts, config | apply |
-| cp `rules`, `expand`, `schema`, `config` | Config validation and expansion | schema, config, expand | apply, plan |
-| cp `store` | Postgres storage of revisions and replica status | served | api, apply, feed, main |
-| cp `feed`, `counts` | Long-poll feeds; HTTP client for identity's plan counts | store / none | main, api, apply, plan |
+| **control-plane** (Go service) | Stores and validates the deployment's config, serves feeds (`/internal/gateway`, `/internal/identity`, `/internal/services`) | `pkg/config`, identity (counts), Postgres | gateway, identity, operator |
+| cp `api`, `auth` | HTTP Admin API (plan, apply, revisions, status, auth/whoami, auth/info, schema) and multi-issuer OIDC / `ADMIN_TOKEN` auth | `pkg/config`, store, feed, counts, telemetry | main |
+| cp `store`, `db` | Postgres storage of revisions and replica status, `migrate` / `serve` role separation | `pkg/config` | api, feed, main |
+| cp `feed`, `counts` | Long-poll feeds; HTTP client for identity's plan counts | store / none | main, api |
+| **`pkg/config`** (Go library) | Embedded `schema/*.json`, config validation, built-in `identity`/`audit` route expansion, plan diffing, served feed projection, auth/IdP config validation | `schema/` | `control-plane`, `plat5dev/cli` |
 | **identity** (service) | Tree of nodes, users, service accounts, members, security policies, keys, invites, built-in RBAC (bindings, groups, custom roles), lifecycle log, access decisions | control-plane (feed), Postgres, optional AuthZEN PDP | gateway, control-plane |
 | id `access` | Read/decision plane: gateway admit, AuthZEN evaluation and resource search, outbound AuthZEN PDP client (`pdp.go`), role-to-permission resolution | nodes, feed, internal/*, errors, metrics | main, members, rbac |
 | id `rbac` | Layer B role & binding management: bindings, groups, custom roles, permission catalog, membership view (returns 404 on custom-role/permission routes when `authorizer` is configured, and on all RBAC routes when `roles` is omitted) | access, nodes, lifecycle, feed, internal/*, errors, metrics | main, members |

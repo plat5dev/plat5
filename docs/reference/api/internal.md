@@ -53,7 +53,7 @@ Identity resolves `chain` by kind name only and doesn't check it against its kin
 | Admit result | Status |
 |--------------|--------|
 | `valid: false`, or `allowed_cidrs` non-empty and doesn't contain the [client IP](../gateway.md#client-ip) | **401** |
-| `user_id: null` on a user route (a service account, a personal key narrowed by `scopes` or `allowed_roots`, or a scoped JWT) | **403** |
+| `user_id: null` on a user route (a service account, a personal key narrowed by `allowed_permissions` or `allowed_roots`, or a scoped JWT), or a non-JWT / narrowed token on a `require_jwt: true` route | **403** |
 | `root_allowed_cidrs` non-empty and doesn't contain the [client IP](../gateway.md#client-ip) | **403** |
 | `member_id: null` on a kind route | **403** |
 | Built-in `permissions` share none with the route (or external `authorizer` denies), and the route isn't `any_member` | **403** |
@@ -395,7 +395,7 @@ GET /internal/events?after=40&limit=100
 | `after` | Optional. Last `seq` cursor read (positive decimal integer, no leading zero); omitted starts from the beginning. Malformed → **422** |
 | `limit` | Optional. Default **100**, max **1000** (over-max clamped). Below 1 or non-integer → **422** |
 
-- Only finalized events (`responded`, `rejected`, `no_response`) are exported; `pending` events appear once finalized, ordered by their finalization `seq` so slow requests that finish after faster ones are never missed.
+- Only finalized events (`responded`, `rejected`, `no_response`, `recorded`) are exported; `pending` events appear once finalized, ordered by their finalization `seq` so slow requests that finish after faster ones are never missed.
 - Each item carries all fields of the [audit event](audit.md#event) plus `"seq"` (decimal string). A **200** always has at least one event; use the last item's `seq` as the next `after`.
 - When nothing newer has finalized past `after`, the server waits up to 25 seconds for a new event and answers **204 No Content** if none arrives; poll again with the same `after`.
 - An `after` past the sequence head (e.g., database reset/recreate) answers **409** `CURSOR_AHEAD` (`details: null`); reset the reader's cursor and start from the beginning. Partition pruning does not reset the sequence head.

@@ -35,16 +35,22 @@ docker compose -f docker-compose.prod.yml --env-file .env up -d
 Required in `.env`:
 - `PLAT5_VERSION` — released `v*` tag (do not use `latest`)
 - `POSTGRES_PASSWORD` — URL-safe (hex recommended; raw base64 `+` / `/` breaks `DATABASE_URL`)
-- `AUDIT_OWNER_PASSWORD`, `AUDIT_WRITER_PASSWORD` — passwords for the separate `audit_owner` (`audit migrate` / `audit prune`) and non-deleting `audit_writer` (`audit serve`) Postgres roles ([audit storage](../internals/audit-storage.md#roles))
+- Separate schema-scoped Owner (`migrate` init containers) and least-privilege runtime Postgres role passwords:
+  - `CONTROL_PLANE_OWNER_PASSWORD`, `CONTROL_PLANE_APP_PASSWORD` (`control_plane_owner` / `control_plane_app`)
+  - `IDENTITY_OWNER_PASSWORD`, `IDENTITY_APP_PASSWORD` (`identity_owner` / `identity_app`)
+  - `AUDIT_OWNER_PASSWORD`, `AUDIT_WRITER_PASSWORD` (`audit_owner` / non-deleting `audit_writer`, [audit storage](../internals/audit-storage.md#roles))
 - `AUTH_CONFIG_FILE` (recommended for production: mounted read-only multi-issuer OIDC auth config, [`reference/config/control-plane-auth.md`](../reference/config/control-plane-auth.md)) and/or `ADMIN_TOKEN` (static bearer token for the control plane Admin API; at least one is required)
-- `AUTH_ISSUER`, `AUTH_ALLOWED_AUDIENCES` — your IdP ([`reference/idp.md`](../reference/idp.md)); `AUTH_JWKS_URI` is optional when your IdP serves OIDC / OAuth 2.0 discovery metadata reachable from the gateway container
+- **IdP trust (one of two mutually exclusive modes):**
+  - **Multi-issuer (`IDP_CONFIG_FILE`):** mount a read-only YAML/JSON file matching `schema/idp_auth.json` — required when migrating IdPs with zero downtime or accepting tokens from multiple issuers ([`reference/idp.md`](../reference/idp.md)).
+  - **Single-issuer shorthand (`AUTH_ISSUER`, `AUTH_ALLOWED_AUDIENCES`):** explicit comma-separated audiences (wildcard `*` is forbidden); `AUTH_JWKS_URI` is optional when your IdP serves OIDC / OAuth 2.0 discovery metadata reachable from the gateway container.
 
 Optional tuning:
 - `AUTH_JWKS_URI` — explicit JWKS URL when your IdP doesn't expose discovery metadata or when the gateway reaches JWKS over a container-internal hostname
 - `AUTH_SUBJECT_CLAIM` — defaults to `sub` (standard for [Plat5 Auth](https://github.com/plat5dev/auth), Auth0, Okta, Keycloak, etc.)
 - `AUTH_NAME_CLAIMS` — defaults to `name,preferred_username`
-- `AUTH_SCOPE_CLAIM` — optional JWT claim path for narrowing token permissions
-- `SECRET_BRAND` — prefix for API keys and invite tokens (default `plat5`)
+- `AUTH_EMAIL_CLAIM`, `AUTH_EMAIL_VERIFIED_CLAIM`, `AUTH_TRUST_EMAIL_CLAIM` — verified email syncing into `User.email` / `Member.email` (defaults: `email`, `email_verified`, `false`; set `AUTH_EMAIL_CLAIM=off` to disable)
+- `AUTH_SCOPE_CLAIM` — optional JWT claim key for narrowing token permissions
+- `SECRET_BRAND` — prefix for API keys (`-uk-1-`, `-mk-1-`, `-sa-1-`) and invite tokens (`-i-1-`, default `plat5`)
 - `TRUSTED_PROXIES` — CIDR/IP list of your edge proxy so `X-Forwarded-For` and `X-Forwarded-Proto` are honored
 - `CORS_ALLOWED_ORIGINS` / `CORS_ALLOWED_HEADERS` — browser origins (or `*`) and extra request headers allowed by the gateway ([CORS](../reference/gateway.md#cors))
 - `UPSTREAM_SIGNING_KEY` / `UPSTREAM_SIGNING_KEY_ID` — optional Ed25519 signing of forwarded upstream requests ([signing](../reference/headers.md#upstream-request-signing))
@@ -74,7 +80,7 @@ docker buildx imagetools inspect --format '{{json .SBOM}}' ghcr.io/plat5dev/gate
 
 Both **audit** and **rate limiting** default to on (`AUDIT_URL` and `VALKEY_URL` are required unless turned off):
 
-- **Audit mode (`AUDIT_MODE`):** defaults to `sync` (fail-closed intent before forward). Set `AUDIT_MODE=async` for lower write latency via background queuing, or `AUDIT_MODE=off` to disable audit writes (then don't run the `audit` container and omit `audit` from `services`).
+- **Audit mode (`AUDIT_MODE`):** defaults to `sync` (fail-closed intent before forward). Set `AUDIT_MODE=async` for lower write latency via background queuing, or `AUDIT_MODE=off` to disable audit writes (then don't run the `audit` container and omit `audit:` or set `audit: false` in `plat5.yml`).
 - **Without rate limiting:** set `RATE_LIMIT_ENABLED=false` on the gateway and don't run `valkey`. Rate-limit policies in your config are still accepted at apply and ignored at runtime. When enabled, rate limiting fails open if Valkey is unreachable and resumes automatically when Valkey recovers.
 - **With an external AuthZEN PDP:** put the PDP on `plat5_plat5` (or an HTTPS endpoint) and set `AUTHORIZER_URL` (and optional `AUTHORIZER_TOKEN`, `AUTHORIZER_TIMEOUT`, `AUTHORIZER_CACHE_TTL`, `AUTHORIZER_NEGATIVE_CACHE_TTL`) on `gateway` and `identity` ([authorizer](../reference/config/authorizer.md), [env](../reference/env.md)).
 

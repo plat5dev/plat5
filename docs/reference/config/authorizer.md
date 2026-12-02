@@ -29,6 +29,7 @@ authorizer:
 | `authorizer` | External OpenID AuthZEN 1.0 PDP configuration. Combine with `roles` + `creator_role` (without `permissions` or `custom_roles`) so Plat5 stores bindings and passes resolved roles to the PDP, or omit `roles` to leave both assignments and policy to the PDP |
 | `mode` | External authorization protocol. Currently only `authzen` (OpenID AuthZEN 1.0). Runtime PDP wiring (`AUTHORIZER_URL`, `AUTHORIZER_TOKEN`, `AUTHORIZER_TIMEOUT`, `AUTHORIZER_CACHE_TTL`, `AUTHORIZER_NEGATIVE_CACHE_TTL`) belongs to gateway and identity process environment |
 | `roles_property` | Optional property key inside AuthZEN `subject.properties` where Plat5 places the member's resolved role slugs when `authorizer` is combined with `roles`. Defaults to `roles`. Example: `cerbos.roles` produces `{"cerbos.roles": [...]}`. Valid only when `roles` is configured; cannot collide with `root_id` or `member_type` |
+| `require_roles` | Optional adapter guardrail when `authorizer` is combined with `roles`. Default `false`: Plat5 always calls the AuthZEN PDP even when the member holds no roles at the node. Set `true` for PDPs (such as Cerbos) whose schema rejects empty role lists; Plat5 then denies locally without calling the PDP when resolved roles are empty. Valid only when `roles` is configured |
 <!-- end generated -->
 
 ## Record-level resources

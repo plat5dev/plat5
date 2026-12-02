@@ -20,9 +20,10 @@ Every credential is `Authorization: Bearer`. Three dot-separated segments is a J
 ```
 POST {IDENTITY_INTERNAL_URL}/internal/admit
 { "credential" | "idp", "chain": [{ "kind", "ref" }], "allow_deleted" }
-→ { "valid", "key_id", "allowed_cidrs", "root_allowed_cidrs", "credential_scopes",
-    "nodes": [{ "kind", "id" }], "member_id", "user_id", "permissions", "rate_limit_tier",
-    "expires_at", "invalidation_seq", "config_revision" }
+→ { "valid", "key_id", "key_type", "jwt_authenticated", "allowed_cidrs", "root_allowed_cidrs",
+    "credential_permissions", "nodes": [{ "kind", "id" }], "member_id", "member_type",
+    "user_id", "permissions", "roles", "rate_limit_tier", "expires_at", "invalidation_seq",
+    "config_revision" }
 ```
 
 On identity's `INTERNAL_PORT`. An empty chain is a user route. Contract: [`reference/api/internal.md`](api/internal.md#admit).
@@ -33,7 +34,7 @@ In-process per replica, backed by identity's invalidation feed (`GET {IDENTITY_I
 
 | | |
 |--|--|
-| Key | The credential (a key as presented, or a verified JWT's issuer, subject, forwarded scopes when `AUTH_SCOPE_CLAIM` is set, and forwarded policy claims when `policy_claims` is set in config), `allow_deleted`, and the chain refs as written in the path |
+| Key | The credential (a key as presented, or a verified JWT's issuer, subject, forwarded scopes when `scope_claim` / `AUTH_SCOPE_CLAIM` is set, and forwarded policy claims when `policy_claims` is set in config), `allow_deleted`, and the chain refs as written in the path |
 | Invalidation | Targeted epoch checks (`key_id`, `user_id`, `member_id`, `root_id`, global reset, and identity's `config_revision`) driven by identity's invalidation feed; entries stamped before the admit call so in-flight revocations are never pinned. A lagging identity replica returning an older `config_revision` is served without caching |
 | TTL | `ADMIT_CACHE_TTL` (default `5m`), capped at `expires_at - now` when admit returns a key or binding expiry — fallback upper bound if the invalidation feed is disconnected |
 | Negative entries | For invalid credentials and `member_id: null`, for `ADMIT_NEGATIVE_CACHE_TTL` (default `10s`). Authenticated tree refusals (`valid: true`, `member_id: null`) and JWT refusals are invalidated immediately via the invalidation feed; invalid API keys live until TTL or DB reset. Never cached for identity errors |
@@ -115,8 +116,8 @@ Each `allowed` runs the gateway's own route match, admit (using the admit cache)
 |-----------|-----------|
 | None matches the path and method | `false` |
 | `public` | `true` |
-| `user` | `true` when admit returns a `user_id` (an unrestricted user credential), `false` otherwise (service account, narrowed personal key, or scoped JWT) |
-| A kind | `true` when admit accepts the caller on the chain (a deleted node only on an `allow_deleted` route), the root's `allowed_cidrs` permits the client IP, and either built-in permissions or the configured top-level `authorizer` (batched) allows the route |
+| `user` | `true` when admit returns a `user_id` (an unrestricted user credential — and an interactive unscoped JWT when the route sets `require_jwt: true`), `false` otherwise (service account, narrowed personal key, or scoped JWT) |
+| A kind | `true` when admit accepts the caller on the chain (a deleted node only on an `allow_deleted` route), the root's `allowed_cidrs` permits the client IP, `require_jwt: true` (if set) is satisfied, and either built-in permissions or the configured top-level `authorizer` (batched) allows the route |
 
 - **Credential.** Missing, malformed, or locally refused JWT → **401**. Any admit answering `valid: false` makes the whole call **401** (counted once by the failed-auth limiter when enabled). A batch that needs no admit (all `public` or unmatched) never calls identity.
 - **Rate limit.** When rate limiting is enabled and `defaults.rate_limit` is set, counted once per call against `defaults.rate_limit` per admitted credential (or by client IP when the batch needs no admit), with `X-RateLimit-*` on 200 and 429.
@@ -138,7 +139,7 @@ When top-level `authorizer` is configured (standalone or combined with Plat5-sto
 
 ## CORS
 
-Configured on the gateway process via `CORS_ALLOWED_ORIGINS` and `CORS_ALLOWED_HEADERS` ([`reference/env.md`](env.md#gateway)). The gateway answers every `OPTIONS` request as a preflight: `204 No Content`, `Access-Control-Allow-*` and `Access-Control-Max-Age: 86400`. It adds `Access-Control-Allow-Origin` and `Access-Control-Expose-Headers` on responses.
+Configured on the gateway process via `CORS_ALLOWED_ORIGINS` and `CORS_ALLOWED_HEADERS` ([`reference/env.md`](env.md#gateway)). The gateway answers every `OPTIONS` request as a preflight: `204 No Content`, `Access-Control-Allow-*` and `Access-Control-Max-Age: 86400`. On proxied responses it strips any upstream `Access-Control-*` headers and sets its own `Access-Control-Allow-Origin` and `Access-Control-Expose-Headers`.
 
 | Header | Value |
 |--------|-------|
@@ -157,7 +158,7 @@ On public proxy responses (errors included, not `/health` or `/metrics`), each a
 
 ## JWKS
 
-`AUTH_JWKS_URI` is optional: when omitted, the gateway discovers `jwks_uri` from `{AUTH_ISSUER}/.well-known/openid-configuration`, falling back to `{AUTH_ISSUER}/.well-known/oauth-authorization-server`. Set `AUTH_JWKS_URI` explicitly when the issuer doesn't serve discovery metadata or when the gateway reaches JWKS over a container-internal URL that differs from `AUTH_ISSUER`. An empty cache retries every 2s until loaded; a loaded cache refreshes every 15 minutes (and on demand on an unknown `kid`, with a 30s cooldown). Tokens must use an allowed asymmetric algorithm (`RS256/384/512`, `PS256/384/512`, `ES256/384`, `EdDSA`), carry valid `exp`, `nbf` (if present), and `iss` claims (60s clock-skew leeway), and match `AUTH_ALLOWED_AUDIENCES` (required; `*` accepts any audience) ([`reference/idp.md`](idp.md)).
+Configured via multi-issuer `IDP_CONFIG_FILE` or single-issuer `AUTH_*` shorthand (mutually exclusive; [`reference/idp.md`](idp.md)). For each issuer, `jwks_uri` / `AUTH_JWKS_URI` is optional: when omitted, the gateway discovers `jwks_uri` from `{issuer}/.well-known/openid-configuration`, falling back to `{issuer}/.well-known/oauth-authorization-server`. Set an explicit `jwks_uri` when the issuer doesn't serve discovery metadata or when the gateway reaches JWKS over a container-internal URL that differs from `issuer`. An empty cache retries every 2s until loaded; a loaded cache refreshes every 15 minutes (and on demand on an unknown `kid`, with a 30s cooldown). Tokens must use an allowed asymmetric algorithm (`RS256/384/512`, `PS256/384/512`, `ES256/384`, `EdDSA`), carry valid `exp`, `nbf` (if present), and `iss` claims (60s clock-skew leeway), and match an explicit configured audience (wildcard `*` is forbidden).
 
 ## Boot and ready
 

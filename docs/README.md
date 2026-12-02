@@ -28,8 +28,8 @@ Concepts hold the rules, reference holds the wire and config shapes, guides walk
 
 | Doc | Contents |
 |-----|----------|
-| [config/settings](reference/config/settings.md), [kinds](reference/config/kinds.md), [roles](reference/config/roles.md), [authorizer](reference/config/authorizer.md), [rate limits](reference/config/rate-limits.md), [services](reference/config/services.md), [control-plane auth](reference/config/control-plane-auth.md) | Control-plane config shapes (field tables generated from `schema/`) |
-| [config/generated-routes](reference/config/generated-routes.md) | Reference routes for exposing `identity` and `audit` through the gateway |
+| [config/settings](reference/config/settings.md), [kinds](reference/config/kinds.md), [roles](reference/config/roles.md), [authorizer](reference/config/authorizer.md), [rate limits](reference/config/rate-limits.md), [services](reference/config/services.md), [control-plane auth](reference/config/control-plane-auth.md) | Control-plane config shapes (matching `schema/*.json`) |
+| [config/builtin-services](reference/config/builtin-services.md) | Declarative `identity:` and `audit:` built-in routes expanded natively by the control plane |
 | [api/identity](reference/api/identity.md) | Identity service API |
 | [api/control-plane](reference/api/control-plane.md) | Control plane admin API |
 | [api/audit](reference/api/audit.md) | Audit events and read API |

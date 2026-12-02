@@ -9,6 +9,13 @@ Plat5 provides a **two-tier audit model** backed by one append-only store and on
 1. **Gateway perimeter audit (`source: "gateway"`, zero-code default):** The gateway automatically records every audited HTTP request with the admitted actor (`member` or `user`, including `jwt`, `user_key`, `member_key`, or `service_account_key`), node chain, route, params, origin, and outcome. Services can optionally enrich events via `X-Plat5-Audit-*` response headers.
 2. **Opt-in transactional service outbox (`source: "service"`):** Services that need strict ACID transactional audit (for example, financial mutations written in the same DB transaction as an `audit_outbox` row), background-job audit (`actor.type: "system"`), or sanitized customer-visible support actions (`actor.type: "support"`) can ship finalized events directly to `POST {AUDIT_URL}/internal/events` (idempotent on `idempotency_key`, `outcome: "recorded"`). Both tiers share the same per-node logs, query API, and `GET /internal/events` SIEM export stream.
 
+| Choose | When | Guarantee & trade-off |
+|---|---|---|
+| **Tier 1 — Gateway perimeter** (default, ~90% of routes) | Standard CRUD HTTP routes where knowing the request intent, actor, status, and optional `X-Plat5-Audit-Details` is sufficient | Zero service code; `AUDIT_MODE=sync` fails closed before forwarding; outcome/details patch runs asynchronously after upstream response |
+| **Tier 2 — Service outbox (`POST /internal/events`)** (opt-in, ~10% of mutations) | Financial/ledger writes, background workers, multi-gateway entity history (e.g. operator + customer writes), or mutations requiring atomic DB + audit commit | Strict ACID commit in your service's DB transaction + idempotent relay to `audit`; set `audit: false` on the route if you want only the service event without a duplicate gateway event |
+
+> For an end-to-end `audit_outbox` SQL schema and relay payload example, see [write a service](../guides/write-a-service.md#audit-log-enrichment-and-opt-in-outbox).
+
 | Piece | Says | Owner |
 |-------|------|-------|
 | Source | `"gateway"` or `"service"` | Gateway / Service outbox |

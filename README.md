@@ -1,6 +1,6 @@
 # Plat5
 
-Open-source **platform runtime** for multi-tenant APIs. Plat5 sits in front of your services and owns authentication (any JWT issuer plus scoped API keys), isolation boundaries, per-root security policies (IP allowlists, required IdP claims, key restrictions), access enforcement, tiered rate limits, lifecycle events, and tamper-resistant audit logs. Services stay plain HTTP: they receive verified node ids and the caller's member id, never an IdP credential or another root's id, and do no auth themselves.
+Open-source **platform runtime** for multi-tenant APIs. Plat5 sits in front of your services and owns authentication (multi-issuer `IDP_CONFIG_FILE` or single-issuer JWTs plus narrowed API keys), isolation boundaries, per-root security policies (IP allowlists, required IdP claims, key restrictions), access enforcement, tiered rate limits, lifecycle events, and two-tier tamper-resistant audit logs. Services stay plain HTTP: they receive verified node ids and the caller's member id, never an IdP credential or another root's id, and leave perimeter auth to the gateway.
 
 Configure as much or as little hierarchy and authorization in Plat5 as fits your product:
 
@@ -20,10 +20,11 @@ Start with the [CLI](https://github.com/plat5dev/cli): `plat5 init` composes a p
 | Path | Purpose |
 |------|---------|
 | `services/gateway/` | Reverse proxy, auth, routing (Rust / Pingora) |
-| `services/control-plane/` | The deployment's config: validation, plans, admin API, revisions, feeds (Rust) |
+| `services/control-plane/` | The deployment's config: validation, plans, admin API, revisions, feeds (Go) |
 | `services/identity/` | Nodes, users, service accounts, members, bindings, keys, admit (Go) |
-| `services/audit/` | Audit log store and read API, per root and by node (Go) |
-| `schema/` | JSON Schema contracts for `plat5.yml` and control-plane auth |
+| `services/audit/` | Two-tier append-only audit log store, outbox ingest, and read/export API (Go) |
+| `pkg/config/` | Shared Go config validation, built-in route expansion, and plan diff library |
+| `schema/` | JSON Schema contracts for `plat5.yml`, `idp_auth.json`, and control-plane auth |
 | `compose/` | Self-contained Plat5 stack, waiting for its first `plat5 apply` |
 | `docs/` | Contracts |
 

@@ -54,7 +54,62 @@ Set optional response headers on audited routes ([`concepts/audit.md`](../concep
 
 The gateway strips all `X-Plat5-Audit-*` headers before responding to the client. Never put secrets in details.
 
-For operations that require strict ACID transactional guarantees, background-job audit, or cross-gateway entity history, write to a local `audit_outbox` table in your domain transaction and ship rows idempotently to `POST {AUDIT_URL}/internal/events` (`source: "service"`, `outcome: "recorded"`, [`reference/api/internal.md`](../reference/api/internal.md#service-outbox-event)).
+For operations that require strict ACID transactional guarantees, background-job audit, or cross-gateway entity history (for example, customer-visible audit entries regardless of whether a customer gateway or an operator plane mutated the record), write an outbox row inside your domain transaction and ship it idempotently to `POST {AUDIT_URL}/internal/events` ([`reference/api/internal.md`](../reference/api/internal.md#service-outbox-event)):
+
+```sql
+-- Inside your service's database, written in the same transaction as the domain mutation:
+CREATE TABLE audit_outbox (
+  id              TEXT PRIMARY KEY,          -- ULID, used as idempotency_key
+  payload         JSONB NOT NULL,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  shipped_at      TIMESTAMPTZ
+);
+```
+
+Your outbox relay posts unshipped rows to `POST {AUDIT_URL}/internal/events` and marks `shipped_at` on `201` or `200` (idempotent retry):
+
+```json
+POST {AUDIT_URL}/internal/events
+{
+  "idempotency_key": "outbox-01ja2z6q…",
+  "occurred_at": "2026-10-08T18:30:00.123Z",
+  "service": "billing",
+  "action": "invoice.finalized",
+  "nodes": [
+    { "kind": "organization", "id": "<X-Plat5-Organization-Id>" }
+  ],
+  "actor": {
+    "type": "member",
+    "member_id": "<X-Plat5-Member-Id>",
+    "user_id": null,
+    "auth_type": null,
+    "key_id": null,
+    "ref": null
+  },
+  "request_id": "<X-Request-ID>",
+  "details": { "invoice_id": "inv_42", "amount_cents": 4200 },
+  "created_id": "inv_42"
+}
+```
+
+Use `actor.type: "system"` (with `ref: "billing-worker"`) for scheduled jobs, or `actor.type: "support"` (with `ref: "support-case-123"`) for sanitized staff mutations. If a route already ships its own service event and you don't want a second gateway-tier event for the same HTTP call, set `audit: false` on that route in `services/<name>.yml`.
+
+### Exposing internal routes to Operator (`GET /internal/routes`)
+If you run [Plat5 Operator](https://github.com/plat5dev/operator) for internal support or staff workflows, customer-facing services in `plat5.yml` are already discovered automatically via the control plane's `GET /internal/services` feed. For **internal-only** services (or endpoints on your service that are never published on the customer gateway), expose a `GET /internal/routes` manifest on your service's internal port so Operator can auto-discover those routes without hand-maintaining route lists in `operator.yml`:
+
+```json
+GET /internal/routes
+→ 200
+{
+  "service": "billing",
+  "routes": [
+    { "path": "/organizations/{org_id}/invoices", "methods": ["GET", "POST"], "node_param": "org_id" },
+    { "path": "/organizations/{org_id}/refunds", "methods": ["POST"], "node_param": "org_id" }
+  ]
+}
+```
+
+Set `node_param` to the path parameter holding the customer node ULID whenever the route acts on a customer tree; Operator extracts it into `resource.properties.node_id` for AuthZEN checks and `operator-audit` logs. Operator stays default-closed (`404` on any unlisted path).
 
 ### End-to-end traces and correlated logs
 - **Log `X-Request-ID` as `request_id`** → tie a single request across gateway logs, audit events, error responses, and your service logs.

@@ -4,7 +4,7 @@ How nodes and members are created, deleted, restored and purged, how a user's ac
 
 ## Creating nodes
 
-Nodes are created through identity's routes ([generated routes](../reference/config/generated-routes.md)), or identity's service API by another front door. The creator gets `creator_role` on the new node when its kind binds its creator ([access](access.md#assigning)). A slug is fixed at creation ([ids and slugs](model.md#ids-and-slugs)). Identity writes `node.created`. Nothing is created under a deleted or purged parent (**409**).
+Nodes are created through identity's routes ([built-in services](../reference/config/builtin-services.md)), or identity's service API by another front door. The creator gets `creator_role` on the new node when its kind binds its creator ([access](access.md#assigning)). A slug is fixed at creation ([ids and slugs](model.md#ids-and-slugs)). Identity writes `node.created`. Nothing is created under a deleted or purged parent (**409**).
 
 A service never creates a node in its own tables first: it creates it through the node API, so the gateway's check never runs ahead of Plat5. When a deployment needs synchronous checks or provisioning around a lifecycle write (plan quotas, delete guards, default child nodes, or writing initial tuples to an external authorizer), claim that route in your own service (`services/api.yml`) — user routes automatically take precedence over declarative `identity: true` routes — and call identity's service API internally ([wrapping identity routes](../guides/write-a-service.md#wrapping-identity-routes-for-custom-orchestration)).
 
@@ -92,4 +92,4 @@ Three events carry a duty, for a service that keeps the data they name:
 | `member.removed` | Deletes what that member owned; authored records stay ([where a field goes](model.md#where-a-field-goes)) |
 | `user.deleted` | Deletes everything keyed by that user id |
 
-Each is an ending that never changes, so a service that reads the log from its first event and acts idempotently ends up correct. The other five are informational. State is created lazily, and background work checks node state and access through identity's evaluation API when it runs ([access](access.md#outside-a-request)).
+Each is an ending that never changes, so a service that reads the log from its first event and acts idempotently ends up correct. The other nine (`node.created`, `node.deleted`, `node.restored`, `member.created`, `member.suspended`, `member.reactivated`, `user.created`, `user.suspended`, `user.reactivated`) are informational. State is created lazily, and background work checks node state and access through identity's evaluation API when it runs ([access](access.md#outside-a-request)).

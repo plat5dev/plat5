@@ -28,6 +28,9 @@ roles:
     permissions: [project:read, project:write]
     bindable_at: [organization, project]
 creator_role: admin
+
+identity: true
+audit: true
 ```
 
 Put unauthenticated endpoints under `scopes.public`, and authenticated tenant endpoints under the kind scope in `services/portal.yml`:
@@ -68,9 +71,10 @@ When an org wants to invite an outside contractor to **only one project**, creat
 ```bash
 POST /orgs/acme/invites
 {
+  "email": "contractor@external.example",
   "grants": [{ "node_id": "<roadmap_project_id>", "role": "editor" }],
   "expires_in": "7d"
 }
 ```
 
-The invitee redeems the token via `POST /user/invites/redeem` and gets a `member_id` in `acme` (visible on `GET /orgs/acme/members`) with the `editor` binding on `roadmap` and no root-level permissions — able to reach only `/projects/roadmap` (and see it in `GET /orgs/acme/projects`) and nothing else in `acme`.
+The invitee redeems the token via `POST /user/invites/redeem` (verified against `email` when set — returning **403** `INVITE_EMAIL_MISMATCH` if another address tries to redeem it) and gets a `member_id` in `acme` (visible on `GET /orgs/acme/members`) with the `editor` binding on `roadmap` and no root-level permissions — able to reach only `/projects/roadmap` (and see it in `GET /orgs/acme/projects`) and nothing else in `acme`.

@@ -6,7 +6,7 @@ This playbook uses **full-external `authorizer` mode** (top-level `authorizer` w
 
 ## 1. Topaz manifest (`topaz/manifest.yaml`)
 
-Define types matching Plat5's AuthZEN payloads (`member` subjects, node kinds, and your record types). Topaz permission identifiers cannot contain `:`, so use underscore-separated permission names (`organization_read`, `project_read`, `docs_read`, …) across your Topaz manifest, `plat5.yml` `list_permission` values, and service route files (the `topaz` authorizer integration in [`plat5dev/registry`](https://github.com/plat5dev/registry) sets `routes.permission_separator: "_"` for `plat5 routes generate`, and the standalone `topaz-documents` example in [`plat5dev/templates`](https://github.com/plat5dev/templates) puts the whole stack together via `plat5 init my-docs --example topaz-documents`):
+Define types matching Plat5's AuthZEN payloads (`member` subjects, node kinds, and your record types). Topaz permission identifiers cannot contain `:`, so set top-level `permission_separator: "_"` in `plat5.yml` and use underscore-separated permission names (`organization_read`, `project_read`, `docs_read`, …) across your Topaz manifest, `plat5.yml`, and service route files (the control plane expands `identity: true` and `audit: true` with `_` natively; the standalone `topaz-documents` example in [`plat5dev/templates`](https://github.com/plat5dev/templates) puts the whole stack together via `plat5 init my-docs --example topaz-documents`):
 
 ```yaml
 model:
@@ -68,6 +68,8 @@ AUTHORIZER_NEGATIVE_CACHE_TTL=2s
 Declare top-level `authorizer:` in `plat5.yml` instead of `roles` / `creator_role` ([authorizer reference](../reference/config/authorizer.md)):
 
 ```yaml
+permission_separator: "_"
+
 kinds:
   organization:
     path: /orgs/{organization}
@@ -79,6 +81,9 @@ kinds:
 
 authorizer:
   mode: authzen
+
+identity: true
+audit: true
 ```
 
 In `services/docs.yml`, declare route `permissions` as usual, and add a flat `resource: { type, id }` on routes that check a record instead of the node:
@@ -116,14 +121,15 @@ Identity automatically queries Topaz on node lists (`GET /orgs/{org}/projects` u
 
 ## 3. What your service does
 
-Your `docs` service still does **no auth checks** on individual document endpoints — the gateway already enforced Topaz before forwarding. Your service only:
+Your `docs` service still does **no perimeter or single-record auth checks** on individual document endpoints — the gateway already enforced Topaz before forwarding. Your service owns domain-deep integration with Topaz:
 
-1. **Bootstraps root and project relations in Topaz:** in external `authorizer` mode, creating an organization creates the creator's `member` row but writes no role in Plat5. The cleanest synchronous pattern is to **wrap `POST /orgs` and `POST /orgs/{organization}/projects` in your own service** ([wrapping identity routes](../guides/write-a-service.md#wrapping-identity-routes-for-custom-orchestration)): call identity's service API (`POST /roots/organization`, `POST /nodes/{org_id}/children/project`), write `(subject: member:<member_id>, relation: admin, object: organization:<org_id>)` (and `(subject: organization:<org_id>, relation: organization, object: project:<project_id>)` for inheritance) to Topaz's directory, forward identity's `X-Plat5-Audit-*` response headers back to the gateway, and return **201** — so the creator's very next request succeeds immediately with no async race.
+1. **Bootstraps root and project relations in Topaz:** in external `authorizer` mode, creating an organization creates the creator's `member` row but writes no role in Plat5. The cleanest synchronous pattern is to **wrap `POST /orgs` and `POST /orgs/{organization}/projects` in your own service** ([wrapping identity routes](../guides/write-a-service.md#wrapping-identity-routes-for-custom-orchestration)): declare those routes in `services/docs.yml` (which automatically takes precedence over `identity: true`), call identity's service API (`POST /roots/organization`, `POST /nodes/{org_id}/children/project`), read `creator_member_id` directly from the `POST /roots/organization` JSON response body, write `(subject: member:<member_id>, relation: admin, object: organization:<org_id>)` (and `(subject: organization:<org_id>, relation: organization, object: project:<project_id>)` for inheritance) to Topaz's directory, forward identity's `X-Plat5-Audit-*` response headers back to the gateway, and return **201** — so the creator's very next request succeeds immediately with no async race.
 2. **Writes record relations to Topaz on create/share/unshare** using `X-Plat5-Member-Id` and the document ID:
    - On `POST /projects/{project_id}/documents`: create the document in your DB and write `(subject: member:<X-Plat5-Member-Id>, relation: owner, object: document:<project_id>:<doc_id>)` to Topaz's directory.
    - On `POST /projects/{project_id}/documents/{doc_id}/shares`: write/delete the `viewer`/`editor` relation in Topaz.
-3. **Tunes cache TTLs for freshness vs latency:** keep `AUTHORIZER_CACHE_TTL=0s` and `AUTHORIZER_NEGATIVE_CACHE_TTL=0s` (the default) when share/unshare changes must take effect immediately, or set short TTLs (`2s`–`5s`) for high-traffic read paths.
-4. **Cleans up tuples on lifecycle events:** when consuming `node.purged` (`kind: project`) or `member.removed` from identity's lifecycle log, delete the corresponding objects/relations in Topaz.
+3. **Filters collection lists per-record:** on `GET /projects/{project_id}/documents`, the gateway verifies project-level `project_read`, and your handler sends one batched AuthZEN `POST /access/v1/evaluations` (`docs_read`) to Topaz to filter returned documents to those the caller (`X-Plat5-Member-Id`) may read.
+4. **Tunes cache TTLs for freshness vs latency:** keep `AUTHORIZER_CACHE_TTL=0s` and `AUTHORIZER_NEGATIVE_CACHE_TTL=0s` (the default) when share/unshare changes must take effect immediately, or set short TTLs (`2s`–`5s`) for high-traffic read paths.
+5. **Cleans up tuples on lifecycle events:** when consuming `node.purged` (`kind: project`) or `member.removed` from identity's lifecycle log, delete the corresponding objects/relations in Topaz.
 
 ## 4. UI button visibility (`POST /access/routes`)
 
@@ -161,4 +167,4 @@ With one root kind and an external AuthZEN PDP:
 - **Your service and PDP own the inner graph:** folder trees, reparenting/moves, inheritance, and per-item shares live in your database and Topaz/OpenFGA, enforced at the gateway through route `resource: { type, id }` templates (for example `resource: { type: page, id: "{workspace.id}:{page_id}" }`).
 - **Public links and cross-workspace views:** unauthenticated "anyone with the link" endpoints use `scope: public`, and cross-workspace views (such as "shared with me") use `scope: user` (which receives `X-Plat5-User-Id`).
 
-If you instead combine `authorizer` with Plat5-stored `roles` (for example with Cerbos), keep in mind that Plat5 denies members holding zero roles on the node before calling the PDP ([authorizer reference](../reference/config/authorizer.md#wire-contract)), so assign workspace members a base role or use standalone `authorizer` mode when the PDP owns all assignments.
+If you instead combine `authorizer` with Plat5-stored `roles` (for example with Cerbos using `roles_property: cerbos.roles`), Plat5 forwards `[]` by default when a member holds zero roles so the PDP can still evaluate attribute-based rules; set `authorizer.require_roles: true` if you want Plat5 to short-circuit zero-role members to deny before calling the PDP ([authorizer reference](../reference/config/authorizer.md#wire-contract)).

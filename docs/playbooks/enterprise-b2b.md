@@ -2,11 +2,11 @@
 
 A complete configuration pattern for multi-tenant B2B products moving upmarket: `organization → project → environment`, customer-defined custom roles, per-org SSO/MFA and IP guardrails, scoped keys, reversible member suspension, JIT bindings, and plan-tiered rate limits.
 
-Every control lives in Plat5's config and identity API — backend services still do zero auth.
+Every control lives in Plat5's config and identity API — backend services stay SDK-free for perimeter auth, tenancy, and policy.
 
 ## 1. Gateway environment
 
-Forward the JWT claims your IdP puts on SSO/MFA sessions and scoped OAuth tokens ([env](../reference/env.md#gateway)):
+Forward the JWT claims your IdP puts on SSO/MFA sessions and scoped OAuth tokens ([env](../reference/env.md#gateway), or configure multiple issuers in `IDP_CONFIG_FILE`, [idp](../reference/idp.md)):
 
 ```bash
 AUTH_ISSUER=https://idp.example.com
@@ -96,13 +96,14 @@ rate_limits:
 defaults:
   rate_limit: [standard]
 
+identity: true
+audit: true
+
 services:
-  - services/identity.yml
-  - services/audit.yml
   - services/api.yml
 ```
 
-Regenerate `services/identity.yml` so the org-level routes for `/roles`, `/permissions`, `/security-policy`, `/groups`, and `/members/{member_id}/status` are present ([generated routes](../reference/config/generated-routes.md)).
+The control plane expands `identity: true` and `audit: true` natively at plan/apply time, including the org-level routes for `/roles`, `/permissions`, `/security-policy`, `/groups`, `/members/lookup`, and `/members/{member_id}/status` ([built-in services](../reference/config/builtin-services.md)).
 
 ## 3. Per-org enterprise workflows
 
@@ -115,6 +116,7 @@ PATCH /orgs/acme/security-policy
 {
   "allow_personal_keys": false,
   "allow_member_keys": false,
+  "allow_service_account_keys": true,
   "allowed_cidrs": ["198.51.100.0/24", "203.0.113.10"],
   "required_idp_claims": {
     "idp_connection": ["okta-acme"],
@@ -123,7 +125,7 @@ PATCH /orgs/acme/security-policy
 }
 ```
 
-- Both personal API keys (`allow_personal_keys: false`) and org-scoped user member keys (`allow_member_keys: false`, which defaults to `true`) are immediately rejected in `acme`, ensuring human callers must present an SSO/MFA JWT because `required_idp_claims` evaluates JWTs only (org-owned service accounts still work).
+- Both personal API keys (`allow_personal_keys: false`, `-uk-1-`) and org-scoped human member keys (`allow_member_keys: false`, `-mk-1-`, which defaults to `true`) are immediately rejected in `acme`, ensuring human callers must present an SSO/MFA JWT because `required_idp_claims` evaluates JWTs only (while org-owned service-account keys `-sa-1-` remain allowed unless `allow_service_account_keys` is also set to `false`).
 - Any JWT whose `idp_connection` isn't `okta-acme` or whose `amr` doesn't match is refused with **403** in `acme`, while still working normally in other orgs.
 - Requests from outside `allowed_cidrs` are refused at the gateway with **403**.
 
@@ -175,13 +177,13 @@ POST /user/keys
 {
   "name": "CI read-only deploy check",
   "allowed_roots": ["01jbw…"],
-  "scopes": ["project:read"],
+  "allowed_permissions": ["project:read"],
   "allowed_cidrs": ["203.0.113.0/24"],
   "expires_in": "30d"
 }
 ```
 
-Narrowed personal keys cannot call user routes (**403**) and can never exceed the intersection of the member's bindings and `scopes`.
+Creating, updating, or revoking user and member keys requires an interactive unscoped JWT (`require_jwt: true`), so an existing API key cannot mint new keys. Narrowed personal keys cannot call user routes (**403**) and can never exceed the intersection of the member's bindings and `allowed_permissions`.
 
 ### Set an org's rate-limit tier
 

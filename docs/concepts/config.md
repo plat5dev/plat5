@@ -4,34 +4,46 @@ The deployment's desired state: settings, kinds, authorization (`roles` + `creat
 
 The runtime reads no config files from disk — it accepts JSON or YAML over the control plane's [admin API](../reference/api/control-plane.md). Teams managing config in Git typically use the [`plat5` CLI](https://github.com/plat5dev/cli) (`plat5.yml` plus one file per service); an API client or control UI can call `POST /apply` directly.
 
+## Four-bucket config placement
+
+Plat5 splits configuration into four clean buckets so portable application design stays in Git and hot-applies through the control plane, while environment wiring and secrets never enter config revisions:
+
+| Bucket | Lives in | Holds | Mutated by |
+|---|---|---|---|
+| **Customer platform model** | `plat5.yml` + `services/*.yml` (submitted to control plane `POST /apply`) | `kinds`, `roles` / `authorizer`, `custom_roles`, `permission_separator`, `policy_claims`, `deletion_grace`, `reserved_slugs`, `rate_limits`, `defaults`, declarative `identity:` / `audit:`, and custom `services:` | `plat5 plan` / `plat5 apply` (revisioned in Postgres, hot-reloaded by `gateway` & `identity`) |
+| **Operator platform model** | `operator.yml` (if running [Plat5 Operator](https://github.com/plat5dev/operator)) | Staff gateway services, route overrides, and `allow_unlisted_routes` (portable across environments — no secrets or URLs) | Deployed alongside operator |
+| **Trust files & process env** | `IDP_CONFIG_FILE`, `AUTH_CONFIG_FILE`, `.env` / `.env.local` | IdP issuers & claim maps, control-plane OIDC trust, DB/Valkey/PDP URLs, `ADMIN_TOKEN`, `UPSTREAM_SIGNING_KEY`, `AUTHORIZER_*`, `AUDIT_MODE`, `RATE_LIMIT_ENABLED`, `CORS_*`, `SECRET_BRAND`, `TRUSTED_PROXIES`, cache TTLs | Deployment runtime / secrets manager (requires restart; outside the config API) |
+| **Local dev orchestration** | `plat5.local.yml` (used by `plat5` CLI only) | Laptop-only compose services, ports, plugins, `idp_config` / `operator_idp_config` paths, and custom containers | Local developer workstation |
+
 ## What it holds
 
-The control plane holds the operator's typed, deployment-wide state that changes while the deployment runs. Everything that belongs to a tree (nodes, members, bindings, custom roles, security policies, keys) stays in identity.
+The control plane holds the deployment's typed, deployment-wide state that changes while the deployment runs. Everything that belongs to a tree (nodes, members, bindings, custom roles, security policies, keys) stays in identity.
 
 | Document | Read by | Contract |
 |----------|---------|----------|
-| Settings: `deletion_grace`, `reserved_slugs`, `policy_claims`, `defaults` | identity, gateway | [settings](../reference/config/settings.md) |
+| Settings: `deletion_grace`, `reserved_slugs`, `policy_claims`, `permission_separator`, `defaults` | identity, gateway | [settings](../reference/config/settings.md) |
 | `kinds` | gateway, identity | [kinds](../reference/config/kinds.md) |
 | `roles`, `creator_role`, `custom_roles` | identity | [roles](../reference/config/roles.md) |
 | `authorizer` | gateway, identity | [authorizer](../reference/config/authorizer.md) |
 | `rate_limits` | gateway | [rate limits](../reference/config/rate-limits.md) |
-| `services` | gateway | [services](../reference/config/services.md); identity's and audit's [routes](../reference/config/generated-routes.md) |
+| Built-in `identity` and `audit` | gateway | [built-in services](../reference/config/builtin-services.md) |
+| `services` | gateway, operator (`GET /internal/services`) | [services](../reference/config/services.md) |
 
 Each document has a published schema ([below](#schema)), and the [rules at apply](#validation-at-apply) check them together. There is no free-form key. `kinds` is required, and the config must specify at least one of `roles` + `creator_role` or `authorizer` (`roles` only for built-in RBAC, `authorizer` + `roles` for an external AuthZEN PDP with Plat5-stored role bindings, or `authorizer` without `roles` for a standalone external AuthZEN PDP). Everything else is optional.
 
-The boundary between **process env** and **control-plane config** is the systems boundary: process env holds per-instance infrastructure wiring, secrets, boot-time plumbing, and IdP trust anchors; control-plane config holds the declarative platform model (kinds, roles/authorizer, rate limits, services) shared across replicas.
+The boundary between **process env / trust files** and **control-plane config** is the security boundary: process env holds per-instance infrastructure wiring, secrets, boot-time plumbing, and IdP trust anchors; control-plane config holds the declarative platform model shared across replicas.
 
-| Kept in process env | Why |
+| Kept in process env / trust files | Why |
 |---------------------|-----|
-| Wiring and module switches: URLs, ports, `AUDIT_MODE` / `AUDIT_URL`, `RATE_LIMIT_ENABLED` / `VALKEY_URL` | Infrastructure plumbing needed to boot and connect services, and outside the config API so an admin token can't weaken audit or rate limiting ([audit](audit.md#on-and-off), [gateway](../reference/gateway.md#rate-limits)) |
+| Wiring and module switches: URLs, ports, `AUDIT_MODE` / `AUDIT_URL`, `RATE_LIMIT_ENABLED` / `VALKEY_URL`, `AUTHORIZER_URL` | Infrastructure plumbing needed to boot and connect services, and outside the config API so an admin token can't weaken audit, rate limiting, or policy enforcement ([audit](audit.md#on-and-off), [gateway](../reference/gateway.md#rate-limits)) |
 | Secrets: `ADMIN_TOKEN`, `AUTH_CONFIG_FILE`, `UPSTREAM_SIGNING_KEY`, `AUTHORIZER_TOKEN` | Credentials never live in config revisions |
-| IdP trust anchors and claim mappings: `AUTH_ISSUER`, `AUTH_JWKS_URI`, `AUTH_ALLOWED_AUDIENCES`, `AUTH_SUBJECT_CLAIM`, `AUTH_NAME_CLAIMS`, `AUTH_SCOPE_CLAIM` | Trust root for authentication; kept outside the config API |
-| Environment plumbing: `CORS_ALLOWED_ORIGINS`, `CORS_ALLOWED_HEADERS`, `SECRET_BRAND`, `ADMIT_CACHE_TTL`, `ADMIT_NEGATIVE_CACHE_TTL` | Per-environment or boot-time runtime parameters (e.g. `localhost` vs production origins; changing `SECRET_BRAND` invalidates minted keys) |
+| IdP trust anchors and claim mappings: `IDP_CONFIG_FILE` or single-issuer `AUTH_ISSUER`, `AUTH_JWKS_URI`, `AUTH_ALLOWED_AUDIENCES`, `AUTH_SUBJECT_CLAIM`, `AUTH_NAME_CLAIMS`, `AUTH_EMAIL_*`, `AUTH_SCOPE_CLAIM` | Trust root for authentication; kept outside the config API |
+| Environment plumbing: `CORS_ALLOWED_ORIGINS`, `CORS_ALLOWED_HEADERS`, `SECRET_BRAND`, `ADMIT_CACHE_TTL`, `ADMIT_NEGATIVE_CACHE_TTL`, `TRUSTED_PROXIES` | Per-environment or boot-time runtime parameters (e.g. `localhost` vs production origins; changing `SECRET_BRAND` invalidates minted keys) |
 | Per-tree tenant data | Owned by identity's API and Postgres |
 
 ## The config shape
 
-The control plane validates and stores one flat object (`schema/config.json`): top-level settings (`deletion_grace`, `reserved_slugs`, `policy_claims`, `defaults`), `kinds`, `roles` + `creator_role` (+ optional `custom_roles` when `authorizer` is omitted) and/or `authorizer`, optional `rate_limits`, and `services` as a map of service name to service.
+The control plane validates and stores one flat object (`schema/config.json`): top-level settings (`deletion_grace`, `reserved_slugs`, `policy_claims`, `permission_separator`, `defaults`), `kinds`, `roles` + `creator_role` (+ optional `custom_roles` when `authorizer` is omitted) and/or `authorizer`, optional `rate_limits`, declarative `identity` and `audit` blocks, and `services` as a map of service name to service.
 
 ```yaml
 deletion_grace: 30d
@@ -40,9 +52,9 @@ kinds: { … }
 roles: { … }       # optional when top-level authorizer: { mode: authzen } is set (combine with authorizer to store role bindings in Plat5)
 creator_role: admin
 rate_limits: { … }
+identity: true     # expanded natively by the control plane (or object with url/exclude/overrides)
+audit: true        # expanded natively by the control plane
 services:
-  identity: { … }
-  audit: { … }
   api:
     url: http://api:3000
     scopes:
@@ -55,7 +67,7 @@ services:
 
 The config is parsed strictly at apply and dry run: any unknown key is **422**. Historical revisions returned by `GET /config` and `GET /revisions/{rev}` are returned as stored so operators can still inspect or roll back revisions written by an older version.
 
-Identity's and audit's public routes are ordinary entries under `services` — the control plane adds no hidden routes to them ([reference routes](../reference/config/generated-routes.md)).
+Identity's and audit's public routes are declared via top-level `identity:` and `audit:` (`true`, `false`, or an options object with `url`, `timeouts`, `max_body_bytes`, `exclude`, and `overrides`) and expanded natively by the control plane at plan/apply time. Any `(method, path)` declared in your own `services:` automatically takes precedence over the matching built-in route ([built-in services](../reference/config/builtin-services.md)).
 
 ## Validation at apply
 
@@ -64,12 +76,12 @@ The control plane is the one validator: it checks the schema, then these rules, 
 1. Every `parent` is a kind, and there are no cycles. Kind names are lowercase identifiers and not `public`, `member` or `user`.
 2. At least one of `roles` or `authorizer` is declared:
    - **`roles` only** (built-in RBAC): `creator_role` is required and `custom_roles` is allowed.
-   - **`authorizer` + `roles`**: `creator_role` is required, `roles.*.permissions` and `custom_roles` are forbidden, and `authorizer.roles_property` (default `roles`) must be a valid dotted path not starting with `root_id` or `member_type`.
-   - **`authorizer` only** (full external): `creator_role`, `custom_roles`, `authorizer.roles_property`, and `kinds.*.bind_creator` are forbidden.
+   - **`authorizer` + `roles`**: `creator_role` is required, `roles.*.permissions` and `custom_roles` are forbidden, `authorizer.roles_property` (default `roles`) cannot collide with `root_id` or `member_type`, and `authorizer.require_roles` (default `false`) is allowed.
+   - **`authorizer` only** (full external): `creator_role`, `custom_roles`, `authorizer.roles_property`, `authorizer.require_roles`, and `kinds.*.bind_creator` are forbidden.
    Whenever `roles` is declared, every `bindable_at` kind (on roles and, in built-in RBAC mode, `custom_roles.permissions` metadata) exists, every role in `includes` exists without cycles, and `creator_role` is bindable at every kind.
-3. Every route's scope is a kind, `user` or `public`, and its path, methods, `permissions`, `resource`, and upstream follow the [route rules](../reference/config/services.md#validation).
+3. Every route's scope is a kind, `user` or `public`, and its path, methods, `permissions`, `require_jwt`, `resource`, and upstream follow the [route rules](../reference/config/services.md#validation).
 4. Route `resource: { type, id }` templates require top-level `authorizer` (and `permissions != "any_member"`), and every `{placeholder}` in `resource.id` must exist in the route's scope/path.
-5. No two routes, in one service or across services, have the same method and shape ([route matching](../reference/config/services.md#matching)). No route matches `/access/routes`, where the gateway answers [route checks](../reference/gateway.md#route-checks), in any method.
+5. No two routes, in one service or across services, have the same method and shape ([route matching](../reference/config/services.md#matching)), and `services` cannot declare entries named `identity` or `audit` (use top-level `identity:` / `audit:` instead). No route matches `/access/routes`, where the gateway answers [route checks](../reference/gateway.md#route-checks), in any method.
 6. Every policy `defaults.rate_limit` names is in `rate_limits` and has no `count_at`. Every route's `rate_limit` names a policy in `rate_limits`, and a policy's `count_at` is the route's kind or an ancestor.
 
 A role may grant any permission, whether or not a route requires it (a service can check permissions via identity's evaluation API), and a route may require one no role grants (accessible only to `"*"` roles).

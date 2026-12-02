@@ -37,6 +37,7 @@ CREATE TABLE principals (
     user_id       TEXT UNIQUE,                         -- users only: the id user routes carry
     status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
     name          TEXT,                                -- a service account's name; a user's, null until known
+    email         TEXT,                                -- read-only verified email synced from IdP (users only)
     node_id       TEXT REFERENCES nodes (id),          -- service accounts only
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -45,10 +46,12 @@ CREATE TABLE principals (
 );
 
 CREATE TABLE idp_links (
-    issuer TEXT NOT NULL, subject TEXT NOT NULL,
+    id           TEXT PRIMARY KEY,
+    issuer       TEXT NOT NULL,
+    subject      TEXT NOT NULL,
     principal_id TEXT NOT NULL REFERENCES principals (id) ON DELETE CASCADE,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (issuer, subject)
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (issuer, subject)
 );
 
 CREATE TABLE members (                                -- one per user or service account per tree: the id services see
@@ -79,12 +82,13 @@ CREATE TABLE group_members (
 );
 
 CREATE TABLE root_security_policies (
-    root_id             TEXT PRIMARY KEY REFERENCES nodes (id),
-    allow_personal_keys BOOLEAN NOT NULL DEFAULT true,
-    allow_member_keys   BOOLEAN NOT NULL DEFAULT true,
-    allowed_cidrs       TEXT[] NOT NULL DEFAULT '{}',
-    required_idp_claims JSONB NOT NULL DEFAULT '{}'::jsonb,
-    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+    root_id                    TEXT PRIMARY KEY REFERENCES nodes (id),
+    allow_personal_keys        BOOLEAN NOT NULL DEFAULT true,
+    allow_member_keys          BOOLEAN NOT NULL DEFAULT true,
+    allow_service_account_keys BOOLEAN NOT NULL DEFAULT true,
+    allowed_cidrs              TEXT[] NOT NULL DEFAULT '{}',
+    required_idp_claims        JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE custom_roles (
@@ -115,36 +119,50 @@ CREATE UNIQUE INDEX bindings_member_role_uidx ON bindings (member_id, node_id, r
 CREATE UNIQUE INDEX bindings_group_role_uidx ON bindings (group_id, node_id, role) WHERE group_id IS NOT NULL;
 
 CREATE TABLE user_api_keys (
-    id            TEXT PRIMARY KEY,
-    user_id       TEXT NOT NULL REFERENCES principals (user_id) ON DELETE CASCADE,
-    name          TEXT NOT NULL,
-    key_prefix    TEXT NOT NULL,
-    key_hash      TEXT NOT NULL UNIQUE,
-    allowed_cidrs TEXT[] NOT NULL DEFAULT '{}',
-    scopes        TEXT[] NOT NULL DEFAULT '{}',
-    allowed_roots TEXT[] NOT NULL DEFAULT '{}',
-    expires_at    TIMESTAMPTZ,
-    revoked_at    TIMESTAMPTZ,
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+    id                  TEXT PRIMARY KEY,
+    user_id             TEXT NOT NULL REFERENCES principals (user_id) ON DELETE CASCADE,
+    name                TEXT NOT NULL,
+    key_prefix          TEXT NOT NULL,
+    key_hash            TEXT NOT NULL UNIQUE,
+    allowed_cidrs       TEXT[] NOT NULL DEFAULT '{}',
+    allowed_permissions TEXT[] NOT NULL DEFAULT '{}',
+    allowed_roots       TEXT[] NOT NULL DEFAULT '{}',
+    expires_at          TIMESTAMPTZ,
+    revoked_at          TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE member_api_keys (
-    id            TEXT PRIMARY KEY,
-    member_id     TEXT NOT NULL REFERENCES members (id) ON DELETE CASCADE,
-    name          TEXT NOT NULL,
-    key_prefix    TEXT NOT NULL,
-    key_hash      TEXT NOT NULL UNIQUE,
-    allowed_cidrs TEXT[] NOT NULL DEFAULT '{}',
-    scopes        TEXT[] NOT NULL DEFAULT '{}',
-    expires_at    TIMESTAMPTZ,
-    revoked_at    TIMESTAMPTZ,
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+    id                  TEXT PRIMARY KEY,
+    member_id           TEXT NOT NULL REFERENCES members (id) ON DELETE CASCADE,
+    name                TEXT NOT NULL,
+    key_prefix          TEXT NOT NULL,
+    key_hash            TEXT NOT NULL UNIQUE,
+    allowed_cidrs       TEXT[] NOT NULL DEFAULT '{}',
+    allowed_permissions TEXT[] NOT NULL DEFAULT '{}',
+    expires_at          TIMESTAMPTZ,
+    revoked_at          TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE service_account_api_keys (
+    id                  TEXT PRIMARY KEY,
+    member_id           TEXT NOT NULL REFERENCES members (id) ON DELETE CASCADE,
+    name                TEXT NOT NULL,
+    key_prefix          TEXT NOT NULL,
+    key_hash            TEXT NOT NULL UNIQUE,
+    allowed_cidrs       TEXT[] NOT NULL DEFAULT '{}',
+    allowed_permissions TEXT[] NOT NULL DEFAULT '{}',
+    expires_at          TIMESTAMPTZ,
+    revoked_at          TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE invites (
     id           TEXT PRIMARY KEY,
     root_id      TEXT NOT NULL REFERENCES nodes (id),  -- root nodes only
-    role         TEXT,                                 -- optional root role (NULL for grants-only or external authorizer)
+    email        TEXT,                                 -- optional normalized recipient email
+    role         TEXT,                                 -- optional root role (NULL when omitted or external authorizer)
     grants       JSONB NOT NULL DEFAULT '[]',          -- [{node_id, role}] under the same root
     token_hash   TEXT NOT NULL UNIQUE,                 -- the token is shown once, at create
     token_prefix TEXT NOT NULL,
@@ -158,21 +176,24 @@ CREATE TABLE invites (
 CREATE TABLE events (                                 -- append-only; outlives what it names
     id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     type        TEXT NOT NULL CHECK (type IN ('node.created', 'node.deleted', 'node.restored', 'node.purged',
-                                              'member.created', 'member.removed',
-                                              'user.created', 'user.deleted')),
+                                              'member.created', 'member.suspended', 'member.reactivated', 'member.removed',
+                                              'user.created', 'user.suspended', 'user.reactivated', 'user.deleted')),
     kind        TEXT,                                  -- node events: the node's kind
     node_id     TEXT,                                  -- node events
+    parent_id   TEXT,                                  -- node events (nullable on roots)
     member_id   TEXT,                                  -- member events
+    member_type TEXT,                                  -- member events: 'user' or 'service_account'
     root_id     TEXT,                                  -- node and member events
     user_id     TEXT,                                  -- user events
     occurred_at TIMESTAMPTZ NOT NULL DEFAULT now(),    -- the transaction's time
     -- Each type carries its own fields and no others.
     CHECK ((type LIKE 'node.%') = (kind IS NOT NULL AND node_id IS NOT NULL)),
-    CHECK ((type LIKE 'member.%') = (member_id IS NOT NULL)),
+    CHECK ((type LIKE 'member.%') = (member_id IS NOT NULL AND member_type IS NOT NULL)),
     CHECK ((type LIKE 'user.%') = (user_id IS NOT NULL)),
     CHECK ((type LIKE 'user.%') = (root_id IS NULL)),
-    CHECK (type LIKE 'node.%' OR (kind IS NULL AND node_id IS NULL)),
-    CHECK (type LIKE 'member.%' OR member_id IS NULL)
+    CHECK (type LIKE 'node.%' OR (kind IS NULL AND node_id IS NULL AND parent_id IS NULL)),
+    CHECK (type LIKE 'member.%' OR (member_id IS NULL AND member_type IS NULL)),
+    CHECK (member_type IS NULL OR member_type IN ('user', 'service_account'))
 );
 
 CREATE TABLE admit_invalidations (                    -- commit-ordered cache invalidations; pruned on sweep

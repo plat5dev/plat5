@@ -2,7 +2,7 @@
 
 Each service in the control-plane config sits under `services` keyed by its name, holding its upstream URL, settings and routes grouped by scope ([config](../../concepts/config.md#the-config-shape)). How the gateway uses them: [access](../../concepts/access.md#how-a-request-is-decided), [`reference/gateway.md`](../gateway.md).
 
-Identity and audit are ordinary entries under `services` ([reference routes](generated-routes.md)).
+Plat5's own `identity` and `audit` APIs are enabled via declarative top-level `identity:` and `audit:` blocks rather than entries under `services` ([built-in services](builtin-services.md)). Any `(method, path)` declared in your own service file automatically takes precedence over a matching built-in route.
 
 ## Format
 
@@ -41,7 +41,7 @@ With the kinds in [kinds](kinds.md), the versions route is `GET` and `POST /orgs
 <!-- generated from schema with types: services.json#/$defs/service_name services.json#/$defs/service/properties -->
 | Field | Type | Rule |
 |-------|------|------|
-| service name | `string` | The file's one top-level key: 1–128 of `[A-Za-z0-9._-]`. No name is reserved. The `service` on every audit event |
+| service name | `string` | Lowercase identifier, `[a-z][a-z0-9-]{0,63}`, max 64 characters (`identity` and `audit` are reserved for top-level built-in blocks). Matches the `service` recorded on audit events and operator service routing |
 | `url` | `string` | Upstream, `http://host[:port]` (default port `80`) or `https://host[:port]` (default port `443`), no path or query, from the **gateway's** network view. Credentials in the URL, a port outside 1–65535, or any other form is **422** |
 | `timeouts` | `{connect, read}?` | Upstream timeouts, each a duration. One left out uses `defaults.timeouts` ([settings](settings.md)) |
 | `max_body_bytes` | `integer?` | The largest request body forwarded to this service. Larger is **413**. Omitted uses `defaults.max_body_bytes` |
@@ -64,12 +64,12 @@ With the kinds in [kinds](kinds.md), the versions route is `GET` and `POST /orgs
 |-------|------|------|
 | `path` | `string` | In a kind scope, relative to the node: `/` is the node itself. In `user` and `public`, absolute |
 | `upstream` | `string?` | A full upstream template, replacing `upstream_prefix` plus `path` |
-| `methods` | `array<string> \| map<string, null \| method>` | The verbs: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`. A list is a map with no overrides. In a map, each verb's `permissions`, `rate_limit`, `audit`, and `resource` override the route's |
+| `methods` | `array<string> \| map<string, null \| method>` | The verbs: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`. A list is a map with no overrides. In a map, each verb's `permissions`, `rate_limit`, `audit`, `require_jwt`, and `resource` override the route's |
 | `permissions` | `string \| array<string> \| "any_member"?` | Any one of these permissions admits (single permission string or list), or `any_member` for any active member of the tree (tenancy check; authorizer not consulted). Required for every verb in a kind scope, from the route or the verb. Not in `user` or `public` |
 | `rate_limit` | `string \| array<string> \| false?` | Policies from `rate_limits` (single policy name or list; [rate limits](rate-limits.md)). Omitted: `defaults.rate_limit` if set, else unlimited. `false`: unlimited |
 | `audit` | `bool?` | Omitted: the method default. Not in `public` |
 | `allow_deleted` | `bool?` | Default `false`. `true` lets the route's node be deleted (not purged); its own bindings are kept until purge and still count here, so whoever managed the node can restore it. For identity's restore route ([`reference/api/internal.md`](../api/internal.md#admit)). Kind scopes only |
-| `user_credential` | `bool?` | Default `false`. `true` requires an un-narrowed user credential (the same eligibility as a `user` route: an unscoped IdP JWT or an unscoped, root-unrestricted personal user key; refuses member keys, service accounts, and narrowed credentials). Used on self-service member key routes to prevent scope escalation. Kind scopes only |
+| `require_jwt` | `bool?` | Default `false`. `true` requires an un-narrowed interactive IdP JWT (`jwt_authenticated: true`) and refuses all API keys (`user_key`, `member_key`, `service_account_key`) and narrowed tokens. Valid in `kind` and `user` scopes; forbidden in `public` |
 | `resource` | `resource?` | Optional AuthZEN resource override (`{ type, id }`) when top-level `authorizer` is configured (kind scopes only, [authorizer](authorizer.md)) |
 <!-- end generated -->
 

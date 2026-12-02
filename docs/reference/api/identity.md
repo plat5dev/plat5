@@ -1,8 +1,8 @@
 # Identity service API
 
-What identity's [generated routes](../config/generated-routes.md) point at, and what any other front door calls. Every path is ids; nothing here resolves slugs. Concepts: [access](../../concepts/access.md), [lifecycle](../../concepts/lifecycle.md).
+What identity's [built-in routes](../config/builtin-services.md) point at, and what any other front door calls. Every path is ids; nothing here resolves slugs. Concepts: [access](../../concepts/access.md), [lifecycle](../../concepts/lifecycle.md).
 
-The service is a function of the URL. Its own API addresses everything by id: `/nodes/{node_id}/…`, `/users/{user_id}/…`. Slugs exist only at the gateway; identity's service file maps public paths onto these.
+The service is a function of the URL. Its own API addresses everything by id: `/nodes/{node_id}/…`, `/users/{user_id}/…`. Slugs exist only at the gateway; declarative `identity: true` in `plat5.yml` maps public paths onto these.
 
 Who may call is the front door. Identity doesn't know which front door called, and doesn't compare the caller to what it grants. It reads the caller on three routes only:
 
@@ -24,7 +24,7 @@ Each is optional: without it, nobody is bound, and the list is the full list. A 
 | `POST` | `/nodes/{node_id}/restore` | Within `deletion_grace`. Restores the node and the descendants its delete cascaded to (same `deletion_id`). Returns the node. A live node: **200**, no change. **409** `PARENT_DELETED` if the parent is deleted, **409** `GRACE_EXPIRED` if the grace has passed |
 | `GET` | `/nodes/{node_id}/children/{kind}` | Nodes. [Filtered](../../concepts/access.md#lists) when `X-Plat5-Member-Id` is sent. `?status=deleted` for deleted ones. **422** if `{kind}` isn't a kind whose parent is this node's kind |
 | `POST` | `/nodes/{node_id}/children/{kind}` | `{ display_name, slug? }`. **422** if `{kind}` isn't a kind whose parent is this node's kind. **409** `PARENT_DELETED` if this node is deleted. Returns the node, **201** |
-| `POST` | `/roots/{kind}` | `{ display_name, slug? }`. A root kind. Returns the node, **201** |
+| `POST` | `/roots/{kind}` | `{ display_name, slug? }`. A root kind. Returns the node plus `creator_member_id` (nullable when `X-Plat5-User-Id` is omitted), **201** |
 | `GET` | `/nodes` | Every node, unfiltered: `?kind=`, `?parent_id=`, `?status=`. For other front doors |
 | `POST` | `/nodes/{node_id}/release-slug` | <a id="slug-release"></a>On a purged root: frees its slug for a new root. **409** `SLUG_NOT_RELEASABLE` on a node that isn't a purged root. For an operator plane |
 | `GET` | `/nodes/{root_id}/rate-limit-tier` | Returns `{ rate_limit_tier }` (configured tier name or `null`). Root nodes only (**404** on a child node) |
@@ -40,7 +40,7 @@ Available whenever `roles` is configured (`roles` only or `authorizer` + `roles`
 | `POST` | `/nodes/{node_id}/bindings` | `{ member_id, role, expires_at?, expires_in? }` or `{ group_id, role, expires_at?, expires_in? }` (exactly one of `member_id` or `group_id`; at most one of `expires_at` or `expires_in`). **422** if the member isn't an active, unsuspended member of the node's tree, the group isn't in the tree, the role isn't bindable at the kind, or the expiry is invalid. Replaces an expired binding for the same `(subject, node, role)`; **409** if an unexpired one already exists. Returns the binding, **201** |
 | `PATCH` | `/nodes/{node_id}/bindings/{binding_id}` | `{ role?, expires_at?, expires_in? }`, at least one required (`expires_at: null` clears expiry; `expires_at` and `expires_in` are mutually exclusive). **409** if changing `role` collides with an existing binding for that member or group here |
 | `DELETE` | `/nodes/{node_id}/bindings/{binding_id}` | **204**, and again **204** once it's gone. Never removes a member (a member with zero bindings stays active until explicitly removed) |
-| `GET` | `/nodes/{node_id}/memberships/{member_id}` | [Membership](#membership): member id, status, unexpired bindings, and (in `roles`-only mode) permissions (`[]` when `authorizer` is set). Leaving a tree uses `DELETE /nodes/{root_id}/members/{member_id}` |
+| `GET` | `/nodes/{node_id}/memberships/{member_id}` | [Membership](#membership): member id, status, unexpired bindings, and (in `roles`-only mode) `permissions` (`permissions` is omitted when `authorizer` is set). Leaving a tree uses `DELETE /nodes/{root_id}/members/{member_id}` |
 
 ## Groups
 
@@ -64,17 +64,18 @@ Available whenever `roles` is configured (`roles` only or `authorizer` + `roles`
 | Method | Path | Notes |
 |--------|------|--------|
 | `GET` | `/nodes/{root_id}/members` | Non-removed [members](#member) of the tree (active and suspended). Optional `?type=user` or `?type=service_account` filter (**422** otherwise) |
-| `POST` | `/nodes/{root_id}/members` | `{ idp: { issuer, subject }, role? }`. Resolves the user, creating them if the subject is new. When `roles` is configured (`roles` only or `authorizer` + `roles`), `role` is required and bound at the root; when `authorizer` is used without `roles`, `role` must be omitted (**422** if passed). **409** if already a member. Returns the member, **201** |
+| `POST` | `/nodes/{root_id}/members` | `{ idp: { issuer, subject }, role? }`. Resolves the user, creating them if the subject is new. When `roles` is configured (`roles` only or `authorizer` + `roles`), `role` is optional (bound at the root when passed); when `authorizer` is used without `roles`, `role` must be omitted (**422** if passed). **409** if already a member. Returns the member, **201** |
+| `POST` | `/nodes/{root_id}/members/lookup` | `{ member_ids: [...] }` (1–100 ULIDs). Batch-resolves [members](#member) in this root (including removed members so historical authors/assignees still render cleanly); unknown or other-tree IDs are omitted |
 | `GET` | `/nodes/{root_id}/members/{member_id}` | [Member](#member). A removed member answers with `status: removed`. **404** if not in this tree |
 | `PATCH` | `/nodes/{root_id}/members/{member_id}/status` | `{ status: active \| suspended }`. Reversibly suspends or reactivates a member within this tree without deleting bindings or rotating `member_id`. **422** on a removed member. Returns the member |
-| `DELETE` | `/nodes/{root_id}/members/{member_id}` | Remove a `user` or `service_account` member: bindings, group memberships, and member API keys deleted, `member.removed` emitted. For a `service_account` member, also deletes its service account (same effect as deleting the service account). Final. **204**; already removed: **204**, no change |
-| `GET`, `POST` | `/nodes/{root_id}/members/{member_id}/keys` | Org-scoped [member keys](#key) (`{brand}-mk-1-…`), revoked ones included. `GET` works on active or suspended members (`user` or `service_account`). `POST { name?, allowed_cidrs?, scopes?, expires_at?, expires_in? }` mints a key for an active, unsuspended `user` member (**422** if suspended, **404** if removed or `service_account`) and returns the one-time secret in `"key"`, **201** |
-| `PATCH`, `DELETE` | `/nodes/{root_id}/members/{member_id}/keys/{key_id}` | `PATCH { name?, allowed_cidrs?, scopes?, expires_at?, expires_in? }` updates a live key on an active, unsuspended `user` member (**409** `KEY_REVOKED` if revoked, **422** if suspended, **404** if removed or `service_account`). `DELETE` revokes a key on any active or suspended member (`user` or `service_account`), **204** |
+| `DELETE` | `/nodes/{root_id}/members/{member_id}` | Remove a `user` or `service_account` member: bindings, group memberships, and member/service-account API keys deleted, `member.removed` emitted. For a `service_account` member, also deletes its service account (same effect as deleting the service account). Final. **204**; already removed: **204**, no change |
+| `GET`, `POST` | `/nodes/{root_id}/members/{member_id}/keys` | Org-scoped human [member keys](#key) (`{brand}-mk-1-…`), revoked ones included. Human `user` members only (**404** on a `service_account` member; manage service-account keys under `/service-accounts/{id}/keys`). `POST { name?, allowed_cidrs?, allowed_permissions?, expires_at?, expires_in? }` mints a key for an active, unsuspended `user` member (**422** if suspended, **404** if removed) and returns the one-time secret in `"key"`, **201** |
+| `PATCH`, `DELETE` | `/nodes/{root_id}/members/{member_id}/keys/{key_id}` | `PATCH { name?, allowed_cidrs?, allowed_permissions?, expires_at?, expires_in? }` updates a live key on an active, unsuspended `user` member (**409** `KEY_REVOKED` if revoked, **422** if suspended, **404** if removed or `service_account`). `DELETE` revokes a human member key, **204** |
 | `GET` | `/members/{member_id}/user` | The [user](#user) behind a `user` member, removed members included. **404** for a `service_account` member or a deleted account |
 
 ## Users
 
-End users, by user id. Not behind any generated public route except the caller's own ([generated routes](../config/generated-routes.md)); for an operator plane and other front doors.
+End users, by user id. Not behind any built-in public route except the caller's own ([built-in services](../config/builtin-services.md)); for an operator plane and other front doors.
 
 | Method | Path | Notes |
 |--------|------|--------|
@@ -83,21 +84,24 @@ End users, by user id. Not behind any generated public route except the caller's
 | `PATCH` | `/users/{user_id}` | `{ name }`: a string sets the user's name, `null` clears it ([a user's name](../idp.md#a-persons-name)). Returns the user |
 | `DELETE` | `/users/{user_id}` | [Delete the account](../../concepts/lifecycle.md#deleting-an-account). **204**; already deleted: **204** |
 | `PATCH` | `/users/{user_id}/status` | `{ status: active \| suspended }` |
+| `GET` | `/users/{user_id}/idp-links` | Lists the user's linked `(issuer, subject)` rows (`{ idp_links: [{ id, issuer, subject, created_at }] }`) |
+| `POST` | `/users/{user_id}/idp-links` | `{ issuer, subject }`. Links an additional IdP subject to an existing user for zero-downtime IdP migrations (**409** `CONFLICT` if `(issuer, subject)` is already linked). Returns the link, **201** |
+| `DELETE` | `/users/{user_id}/idp-links/{link_id}` | Removes an IdP link (**409** `LAST_IDP_LINK` if it is the user's only remaining link). **204** |
 | `GET` | `/users/{user_id}/nodes` | `?kind=` across every tree (omitted: every kind), [filtered](../../concepts/access.md#lists) to what the user can read. `?status=deleted` for deleted ones. Nodes |
-| `GET`, `POST` | `/users/{user_id}/keys` | The user's personal [user keys](#key). `POST { name?, allowed_cidrs?, scopes?, allowed_roots?, expires_at?, expires_in? }` returns the one-time secret in `"key"` (`"{brand}-uk-1-…"`), **201** |
-| `PATCH` | `/users/{user_id}/keys/{key_id}` | `{ name?, allowed_cidrs?, scopes?, allowed_roots?, expires_at?, expires_in? }`, at least one required. `[]` or `null` clears list fields; `expires_at: null` clears expiry. Returns the key |
+| `GET`, `POST` | `/users/{user_id}/keys` | The user's personal [user keys](#key). `POST { name?, allowed_cidrs?, allowed_permissions?, allowed_roots?, expires_at?, expires_in? }` returns the one-time secret in `"key"` (`"{brand}-uk-1-…"`), **201** |
+| `PATCH` | `/users/{user_id}/keys/{key_id}` | `{ name?, allowed_cidrs?, allowed_permissions?, allowed_roots?, expires_at?, expires_in? }`, at least one required. `[]` or `null` clears list fields; `expires_at: null` clears expiry. Returns the key |
 | `DELETE` | `/users/{user_id}/keys/{key_id}` | Revoke. **204**, again **204** |
-| `POST` | `/users/{user_id}/invites/redeem` | `{ token }`. **200** `{ member_id, node }`: the user's member in the invite's tree, and the root [node](#node) |
+| `POST` | `/users/{user_id}/invites/redeem` | `{ token }`. **200** `{ member_id, node }`: the user's member in the invite's tree, and the root [node](#node). **403** `INVITE_EMAIL_MISMATCH` if the invite specifies `email` and the user's verified email does not match |
 
 ## Service accounts and keys
 
 | Method | Path | Notes |
 |--------|------|--------|
 | `GET` | `/nodes/{node_id}/service-accounts` | [Service accounts](#service-account) that belong to this node |
-| `POST` | `/nodes/{node_id}/service-accounts` | `{ name, role? }`. One transaction: service account, member (`type: "service_account"`) in the node's tree, `member.created`, and (when `roles` is configured, where `role` is required) binding at the node. In full-external `authorizer` mode (without `roles`), `role` must be omitted (**422** if passed). Returns the service account, **201** |
+| `POST` | `/nodes/{node_id}/service-accounts` | `{ name, role? }`. One transaction: service account, member (`type: "service_account"`) in the node's tree, `member.created`, and (when `roles` is configured and `role` is passed) binding at the node. In full-external `authorizer` mode (without `roles`), `role` must be omitted (**422** if passed). Returns the service account, **201** |
 | `GET`, `PATCH`, `DELETE` | `/nodes/{node_id}/service-accounts/{service_account_id}` | Addressed by its member id. **404** if it doesn't belong to this node. `PATCH { name }`. Delete, **204**: the service account and its keys are deleted and the member removed with `member.removed`; a lookup shows the removed member with no name. Already deleted: **204** |
-| `GET`, `POST` | `/nodes/{node_id}/service-accounts/{service_account_id}/keys` | [Member keys](#key) owned by the service account, revoked ones included. `POST { name?, allowed_cidrs?, scopes?, expires_at?, expires_in? }` returns the one-time secret in `"key"` (`"{brand}-mk-1-…"`), **201** |
-| `PATCH` | `/nodes/{node_id}/service-accounts/{service_account_id}/keys/{key_id}` | `{ name?, allowed_cidrs?, scopes?, expires_at?, expires_in? }`, at least one required (`allowed_roots` is not accepted on member/service-account keys). `[]` or `null` clears list fields; `expires_at: null` clears expiry. Returns the key |
+| `GET`, `POST` | `/nodes/{node_id}/service-accounts/{service_account_id}/keys` | [Service-account keys](#key) owned by the service account, revoked ones included. `POST { name?, allowed_cidrs?, allowed_permissions?, expires_at?, expires_in? }` returns the one-time secret in `"key"` (`"{brand}-sa-1-…"`), **201** |
+| `PATCH` | `/nodes/{node_id}/service-accounts/{service_account_id}/keys/{key_id}` | `{ name?, allowed_cidrs?, allowed_permissions?, expires_at?, expires_in? }`, at least one required (`allowed_roots` is not accepted on member/service-account keys). `[]` or `null` clears list fields; `expires_at: null` clears expiry. Returns the key |
 | `DELETE` | `/nodes/{node_id}/service-accounts/{service_account_id}/keys/{key_id}` | Revoke. **204**, again **204** |
 
 A service account gets a member in its tree: its bindings can sit anywhere in its own tree (`POST /nodes/{node_id}/bindings` with its member id), never outside it, and it can be queried or removed through the tree's `/members` routes.
@@ -108,7 +112,7 @@ A service account gets a member in its tree: its bindings can sit anywhere in it
 
 | Method | Path | Notes |
 |--------|------|--------|
-| `GET`, `POST` | `/nodes/{root_id}/invites` | [Invites](#invite). Post: `{ role?, grants?, max_uses?, expires_in? }`, **201** with `token`, shown once. When `roles` is configured (`roles` only or `authorizer` + `roles`), at least one of `role` (bound at the root) or non-empty `grants` (bound on child nodes) is required; when `authorizer` is used without `roles`, both `role` and `grants` must be omitted (**422** if passed) |
+| `GET`, `POST` | `/nodes/{root_id}/invites` | [Invites](#invite). Post: `{ email?, role?, grants?, max_uses?, expires_in? }`, **201** with `token`, shown once. When `roles` is configured (`roles` only or `authorizer` + `roles`), `role` (bound at the root) and `grants` (bound on child nodes) are both optional; when `authorizer` is used without `roles`, both `role` and `grants` must be omitted (**422** if passed). Optional `email` (lowercased) restricts redemption to a user with that verified IdP email |
 | `DELETE` | `/nodes/{root_id}/invites/{invite_id}` | Revoke. **204**, again **204** |
 
 `expires_in` is how long the token works, a duration (`7d`, `8h`: a whole number and `s`, `m`, `h` or `d`), default `7d`, from `60s` to `30d`. `max_uses` omitted is 1, a number is that many, and `null` is unlimited. `grants` are `[{ node_id, role }]`: live nodes below the root, each once, each role bindable at that node's kind.
@@ -120,7 +124,7 @@ Tokens are `{brand}-i-1-{secret}` ([secrets](#secrets)), hashed at rest and show
 ## Roles
 
 - **`roles` only** (built-in RBAC): all `/roles…` and `/permissions` routes work (custom-role writes require `custom_roles` enabled).
-- **`authorizer` + `roles`**: `GET /nodes/{node_id}/roles` and `GET /nodes/{root_id}/roles/{role_id}` return predefined config roles (with `permissions: []`); custom-role mutations (`POST`, `PATCH`, `DELETE /nodes/{root_id}/roles…`) and `GET /nodes/{root_id}/permissions` return **404**.
+- **`authorizer` + `roles`**: `GET /nodes/{node_id}/roles` and `GET /nodes/{root_id}/roles/{role_id}` return predefined config roles (with `permissions` omitted); custom-role mutations (`POST`, `PATCH`, `DELETE /nodes/{root_id}/roles…`) and `GET /nodes/{root_id}/permissions` return **404**.
 - **Full-external `authorizer` (without `roles`)**: all `/roles…` and `/permissions` routes return **404**.
 
 | Method | Path | Notes |
@@ -151,7 +155,7 @@ Predefined roles appear first (sorted by `id`), followed by custom roles (sorted
 | Method | Path | Notes |
 |--------|------|--------|
 | `GET` | `/nodes/{root_id}/security-policy` | The root's [security policy](#security-policy-shape) (defaults when no row exists yet) |
-| `PATCH` | `/nodes/{root_id}/security-policy` | `{ allow_personal_keys?, allow_member_keys?, allowed_cidrs?, required_idp_claims? }`, at least one required. `allowed_cidrs` accepts up to 50 IPv4/IPv6 addresses or CIDRs (`[]` or `null` clears). `required_idp_claims` is a map of up to 16 claim paths (each must be listed in top-level `policy_claims` in config, **422** otherwise) to non-empty arrays of allowed string values (`{}` or `null` clears). Returns the updated policy |
+| `PATCH` | `/nodes/{root_id}/security-policy` | `{ allow_personal_keys?, allow_member_keys?, allow_service_account_keys?, allowed_cidrs?, required_idp_claims? }`, at least one required. `allowed_cidrs` accepts up to 50 IPv4/IPv6 addresses or CIDRs (`[]` or `null` clears). `required_idp_claims` is a map of up to 16 claim keys (each must be listed in top-level `policy_claims` in config, **422** otherwise) to non-empty arrays of allowed string values (`{}` or `null` clears). Returns the updated policy |
 
 ## Shapes
 
@@ -159,7 +163,7 @@ Lists are [paginated](../lists.md) under the plural key. Times are RFC 3339, UTC
 
 #### Node
 
-`{ id, kind, parent_id, root_id, slug, display_name, status, deleted_at, purge_after, created_at, updated_at, ancestors }`, on every response that returns a node. `status` is `active`, `deleted` or `purged`. `purge_after` is when a deleted node is purged, `null` while live. `slug` is `null` once it's freed: on a purged node below a root, and on a root whose slug was [released](#slug-release), here and in `ancestors`. `ancestors` is `[{ id, kind, slug, display_name }]`, root first, without the node itself; `[]` on a root. A console builds its own URLs from it.
+`{ id, kind, parent_id, root_id, slug, display_name, status, deleted_at, purge_after, created_at, updated_at, ancestors }`, on every response that returns a node (`POST /roots/{kind}` also includes `creator_member_id`). `status` is `active`, `deleted` or `purged`. `purge_after` is when a deleted node is purged, `null` while live. `slug` is `null` once it's freed: on a purged node below a root, and on a root whose slug was [released](#slug-release), here and in `ancestors`. `ancestors` is `[{ id, kind, slug, display_name }]`, root first, without the node itself; `[]` on a root. A console builds its own URLs from it.
 
 #### Binding
 
@@ -167,7 +171,7 @@ Lists are [paginated](../lists.md) under the plural key. Times are RFC 3339, UTC
 
 #### Security policy shape
 
-<a id="security-policy-shape"></a>`{ allow_personal_keys, allow_member_keys, allowed_cidrs, required_idp_claims, updated_at }`. Defaults: `allow_personal_keys: true`, `allow_member_keys: true`, `allowed_cidrs: []`, `required_idp_claims: {}`, `updated_at: null`.
+<a id="security-policy-shape"></a>`{ allow_personal_keys, allow_member_keys, allow_service_account_keys, allowed_cidrs, required_idp_claims, updated_at }`. Defaults: `allow_personal_keys: true`, `allow_member_keys: true`, `allow_service_account_keys: true`, `allowed_cidrs: []`, `required_idp_claims: {}`, `updated_at: null`.
 
 #### Group
 
@@ -175,15 +179,15 @@ Lists are [paginated](../lists.md) under the plural key. Times are RFC 3339, UTC
 
 #### Membership
 
-`{ member_id, status, bindings, permissions }`: `status` is `active`, `suspended`, or `removed`, alongside every unexpired [binding](#binding) that counts for that member at the node (both direct and through groups) and the `permissions` they grant in `roles`-only mode (empty `[]` when `authorizer` is set, or when the member is suspended or removed), sorted, with `*` as the role wrote it. When `authorizer` is used without `roles`, `GET /nodes/{node_id}/memberships/{member_id}` returns **404**.
+`{ member_id, status, bindings, permissions? }`: `status` is `active`, `suspended`, or `removed`, alongside every unexpired [binding](#binding) that counts for that member at the node (both direct and through groups) and — in `roles`-only mode — the `permissions` they grant (sorted, with `*` as the role wrote it; empty `[]` when suspended or removed). When `authorizer` is set, `permissions` is omitted. When `authorizer` is used without `roles`, `GET /nodes/{node_id}/memberships/{member_id}` returns **404**.
 
 #### Member
 
-`{ id, type, name, status }`. `type` is `user` or `service_account`; `status` is `active`, `suspended`, or `removed`. `name` is `null` for a user who hasn't signed in, or whose account was deleted.
+`{ id, type, name, email, status }`. `type` is `user` or `service_account`; `status` is `active`, `suspended`, or `removed`. `name` is `null` for a user who hasn't signed in, or whose account was deleted; `email` is `null` for service accounts, removed members, or users without a verified IdP email.
 
 #### User
 
-`{ id, name, status }`. `name` is `null` until it's known ([a user's name](../idp.md#a-persons-name)). `status` is `active` or `suspended`.
+`{ id, name, email, status }`. `name` is `null` until it's known ([a user's name](../idp.md#a-persons-name)); `email` is read-only and synced from the IdP's verified email claim (`null` if absent or disabled). `status` is `active` or `suspended`.
 
 #### Service account
 
@@ -191,7 +195,7 @@ Lists are [paginated](../lists.md) under the plural key. Times are RFC 3339, UTC
 
 #### Key
 
-`{ id, name, key_prefix, allowed_cidrs, scopes, allowed_roots?, expires_at, created_at, revoked_at }`. `allowed_cidrs` is the canonicalized IP/CIDR allowlist (`[]` when unrestricted); `scopes` is the sorted permission allowlist (`[]` when unrestricted); `allowed_roots` is present only on personal user keys (`[]` when unrestricted) and omitted on member and service-account keys; `expires_at` is RFC 3339 UTC or `null`.
+`{ id, name, key_prefix, allowed_cidrs, allowed_permissions, allowed_roots?, expires_at, created_at, revoked_at }`. `allowed_cidrs` is the canonicalized IP/CIDR allowlist (`[]` when unrestricted); `allowed_permissions` is the sorted permission allowlist (`[]` when unrestricted); `allowed_roots` is present only on personal user keys (`[]` when unrestricted) and omitted on member and service-account keys; `expires_at` is RFC 3339 UTC or `null`.
 
 On create (**201**), the response includes the one-time secret in `"key"` (never returned again on `GET` or `PATCH`):
 
@@ -202,7 +206,7 @@ On create (**201**), the response includes the one-time secret in `"key"` (never
   "key": "plat5-uk-1-…",
   "key_prefix": "plat5-uk-1-abcd",
   "allowed_cidrs": [],
-  "scopes": [],
+  "allowed_permissions": [],
   "allowed_roots": [],
   "expires_at": null,
   "created_at": "2026-10-08T18:30:00Z",
@@ -212,7 +216,7 @@ On create (**201**), the response includes the one-time secret in `"key"` (never
 
 #### Invite
 
-`{ id, root_id, role, grants, max_uses, use_count, status, expires_at, token_prefix, created_at }`. `role` is the role bound at the root, or `null` when the invite only carries `grants` or runs in full-external `authorizer` mode (without `roles`). `max_uses` is a number, or `null` for unlimited. `status` is `active`, `redeemed`, `revoked` or `expired`.
+`{ id, root_id, email, role, grants, max_uses, use_count, status, expires_at, token_prefix, created_at }`. `email` is the optional normalized recipient email (`null` when open to any user). `role` is the role bound at the root, or `null` when omitted or in full-external `authorizer` mode (without `roles`). `max_uses` is a number, or `null` for unlimited. `status` is `active`, `redeemed`, `revoked` or `expired`.
 
 On create (**201**), the response includes the one-time invite secret in `"token"` (`"{brand}-i-1-…"`, never returned again on `GET`):
 
@@ -220,6 +224,7 @@ On create (**201**), the response includes the one-time invite secret in `"token
 {
   "id": "01jby…",
   "root_id": "01jbx…",
+  "email": "alice@acme.example",
   "role": "member",
   "grants": [],
   "max_uses": 1,
@@ -262,7 +267,9 @@ All responses use the [Plat5 error envelope](../errors.md).
 | Release the slug of a node that isn't a purged root | **409** `SLUG_NOT_RELEASABLE` |
 | Any write to a purged node or to what hangs off it ([lifecycle](../../concepts/lifecycle.md#deleting-restoring-and-purging)): `PATCH`, a child create, adding or changing a binding, member or service account, creating, changing or revoking a service account's key or an invite. Not a slug release, and not a delete that finds nothing left (**204**) | **409** `NODE_PURGED` |
 | Changing a revoked key (`PATCH`) | **409** `KEY_REVOKED` |
+| Redeem of an email-pinned invite by a user whose verified email doesn't match | **403** `INVITE_EMAIL_MISMATCH` |
 | Redeem of an invite that's redeemed, revoked or expired, or whose root is deleted | **409** `INVITE_NOT_REDEEMABLE` (`{ reason }`) |
+| Deleting a user's only remaining IdP link | **409** `LAST_IDP_LINK` |
 | Postgres or external authorizer unavailable | **503** `SERVICE_UNAVAILABLE` |
 
 ## Audit details
@@ -273,22 +280,23 @@ A user route that changes a tree names it, so the event lands in that tree's log
 
 ## Credentials
 
-Three credentials: an IdP token (users), a personal user API key (`{brand}-uk-1-…`, users), and an org-scoped member API key (`{brand}-mk-1-…`, user members and service accounts). There are no sessions. Clients send each as `Authorization: Bearer`; the gateway sends anything that isn't a JWT to identity, so identity alone owns the key format ([secrets](#secrets)).
+Four credentials: an IdP token (users), a personal user API key (`{brand}-uk-1-…`, users), a human org-scoped member API key (`{brand}-mk-1-…`, user members), and a service-account API key (`{brand}-sa-1-…`, service accounts). There are no sessions. Clients send each as `Authorization: Bearer`; the gateway sends anything that isn't a JWT to identity, so identity alone owns the key format ([secrets](#secrets)).
 
 ## Secrets
 
-Identity mints three kinds of secret, all in one format:
+Identity mints four kinds of secret, all in one format:
 
 ```
 {brand}-uk-1-{secret}   personal user API keys
-{brand}-mk-1-{secret}   org-scoped member API keys (user members and service accounts)
+{brand}-mk-1-{secret}   human org-scoped member API keys
+{brand}-sa-1-{secret}   service-account API keys
 {brand}-i-1-{secret}    invite tokens
 ```
 
 | Part | |
 |------|--|
 | `brand` | `SECRET_BRAND`. `[a-z][a-z0-9]*`, max 32. Default `plat5`; empty-but-set refuses boot |
-| `uk`, `mk`, `i` | What the secret is: a user API key, a member API key, or an invite token |
+| `uk`, `mk`, `sa`, `i` | What the secret is: a user API key, a member API key, a service-account API key, or an invite token |
 | `1` | The format's version for that kind of secret |
 | `secret` | 32 random bytes, base64url without padding (43 characters) |
 
