@@ -9,8 +9,6 @@ import (
 	"github.com/plat5dev/plat5/internal/svc/apierr"
 )
 
-var testNow = time.Now().UTC().Truncate(time.Millisecond)
-
 func testIntentJSON(at time.Time) string {
 	return `{
 		"occurred_at": "` + at.UTC().Format(time.RFC3339Nano) + `",

@@ -88,7 +88,7 @@ func (s *Store) Present(ctx context.Context, ns ...*Node) ([]NodeResponse, error
 			Ancestors:   []AncestorResponse{},
 		}
 		for _, a := range ancestors[n.ID] {
-			r.Ancestors = append(r.Ancestors, AncestorResponse{ID: a.ID, Kind: a.Kind, Slug: a.Slug, DisplayName: a.DisplayName})
+			r.Ancestors = append(r.Ancestors, AncestorResponse(a))
 		}
 		out = append(out, r)
 	}

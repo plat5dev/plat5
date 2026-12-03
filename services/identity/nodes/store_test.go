@@ -178,13 +178,6 @@ func (e *env) principal(kind string, node, root *Node, nodes ...*Node) (principa
 	return principalID, memberID
 }
 
-func (e *env) memberKey(memberID string) string {
-	e.t.Helper()
-	keyID := id.New()
-	e.exec(`INSERT INTO member_api_keys (id, member_id, name, key_prefix, key_hash) VALUES ($1, $2, 'k', 'plat5-mk-1-AAAA', $1)`, keyID, memberID)
-	return keyID
-}
-
 func (e *env) serviceAccountKey(memberID string) string {
 	e.t.Helper()
 	keyID := id.New()
@@ -272,7 +265,7 @@ func TestCreateKindRules(t *testing.T) {
 	}
 	for _, name := range []string{"", "   ", string(make([]rune, 129))} {
 		_, err := e.store.Create(e.ctx, e.snap, CreateInput{Kind: "organization", DisplayName: name})
-		wantAPIError(t, err, 422, "VALIDATION_ERROR")
+		_ = wantAPIError(t, err, 422, "VALIDATION_ERROR")
 	}
 }
 
@@ -298,7 +291,7 @@ func TestSlugsAreUniquePerParentAndKind(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := e.store.Create(e.ctx, e.snap, in)
-	wantAPIError(t, err, 409, "CONFLICT")
+	_ = wantAPIError(t, err, 409, "CONFLICT")
 
 	// Another parent may use it.
 	if _, err := e.store.Create(e.ctx, e.snap, CreateInput{ParentID: other.ID, Kind: "folder", DisplayName: "F", Slug: slug("web")}); err != nil {
@@ -307,11 +300,11 @@ func TestSlugsAreUniquePerParentAndKind(t *testing.T) {
 
 	// Roots share one namespace per kind: org slugs are deployment-wide.
 	_, err = e.store.Create(e.ctx, e.snap, CreateInput{Kind: "organization", DisplayName: "Again", Slug: slug("gruow")})
-	wantAPIError(t, err, 409, "CONFLICT")
+	_ = wantAPIError(t, err, 409, "CONFLICT")
 
 	for _, bad := range []string{"ab", "1abc", "has_underscore", "Upper", "trailing-", "01jbx9q3t5vk8m2n4p6r7s8t9w"} {
 		_, err := e.store.Create(e.ctx, e.snap, CreateInput{ParentID: org.ID, Kind: "folder", DisplayName: "F", Slug: slug(bad)})
-		wantAPIError(t, err, 422, "VALIDATION_ERROR")
+		_ = wantAPIError(t, err, 422, "VALIDATION_ERROR")
 	}
 	_, err = e.store.Create(e.ctx, e.snap, CreateInput{ParentID: org.ID, Kind: "folder", DisplayName: "F", Slug: slug("settings")})
 	if apiErr := wantAPIError(t, err, 422, "VALIDATION_ERROR"); apiErr.Message != "That name is reserved." {
@@ -359,7 +352,7 @@ func TestPurgeFreesASlugBelowTheRoot(t *testing.T) {
 	}
 	// A purged node below a root has no slug to release.
 	_, _, err := e.store.ReleaseSlug(e.ctx, old.ID)
-	wantAPIError(t, err, 409, "SLUG_NOT_RELEASABLE")
+	_ = wantAPIError(t, err, 409, "SLUG_NOT_RELEASABLE")
 }
 
 func TestPurgedRootSlugsStayTaken(t *testing.T) {
@@ -369,7 +362,7 @@ func TestPurgedRootSlugsStayTaken(t *testing.T) {
 
 	gruow := "gruow"
 	_, err := e.store.Create(e.ctx, e.snap, CreateInput{Kind: "organization", DisplayName: "Gruow", Slug: &gruow})
-	wantAPIError(t, err, 409, "CONFLICT")
+	_ = wantAPIError(t, err, 409, "CONFLICT")
 	if s := *e.create(nil, "organization", "Gruow").Slug; s != "gruow-2" {
 		t.Fatalf("generated past a tombstone: %q", s)
 	}
@@ -393,7 +386,7 @@ func TestReleaseSlugOnlyOnAPurgedRoot(t *testing.T) {
 	}
 	e.delete(org)
 	_, _, err = e.store.ReleaseSlug(e.ctx, org.ID)
-	wantAPIError(t, err, 409, "SLUG_NOT_RELEASABLE")
+	_ = wantAPIError(t, err, 409, "SLUG_NOT_RELEASABLE")
 }
 
 func TestDeleteCascadesUnderOneDeletionID(t *testing.T) {
@@ -705,5 +698,5 @@ func TestPlanCounts(t *testing.T) {
 		t.Fatalf("project: %+v %v", p, ok)
 	}
 	_, err = e.store.PlanCounts(e.ctx, PlanRequest{Kinds: []string{""}})
-	wantAPIError(t, err, 422, "VALIDATION_ERROR")
+	_ = wantAPIError(t, err, 422, "VALIDATION_ERROR")
 }

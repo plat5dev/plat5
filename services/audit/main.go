@@ -75,7 +75,7 @@ func run(cmd string, args []string) error {
 		path := "/health/ready"
 		if len(args) == 1 && (args[0] == "--live" || args[0] == "/health/live") {
 			path = "/health/live"
-		} else if len(args) > 0 && !(len(args) == 1 && (args[0] == "--ready" || args[0] == "/health/ready")) {
+		} else if len(args) > 0 && (len(args) != 1 || (args[0] != "--ready" && args[0] != "/health/ready")) {
 			return fmt.Errorf("unexpected arguments: %v", args)
 		}
 		port, err := strconv.Atoi(cfg.InternalPort)

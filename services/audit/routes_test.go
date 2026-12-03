@@ -33,7 +33,7 @@ func TestInternalRoutesManifestMatchesFiberApp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer telem.Shutdown(context.Background())
+	defer func() { _ = telem.Shutdown(context.Background()) }()
 
 	pubApp := newPublicApp(telem, events.NewHandler(nil, time.Second), nil)
 
@@ -53,7 +53,7 @@ func TestInternalRoutesManifestMatchesFiberApp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
@@ -89,7 +89,7 @@ func TestPublicAppSignatureMiddlewareAndSecurityHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer telem.Shutdown(context.Background())
+	defer func() { _ = telem.Shutdown(context.Background()) }()
 
 	gwPub, gwPriv, err := ed25519.GenerateKey(nil)
 	if err != nil {
@@ -124,7 +124,7 @@ func TestPublicAppSignatureMiddlewareAndSecurityHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("unsigned status = %d, want 401", resp.StatusCode)
 	}
@@ -147,7 +147,7 @@ func TestPublicAppSignatureMiddlewareAndSecurityHeaders(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			if resp.StatusCode != http.StatusNoContent {
 				t.Fatalf("%s signed status = %d, want 204", name, resp.StatusCode)
 			}
@@ -166,7 +166,7 @@ func TestPublicAppSignatureMiddlewareAndSecurityHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("cross-plane status = %d, want 401", resp.StatusCode)
 	}
@@ -177,7 +177,7 @@ func TestInternalHealthLiveAndDraining(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer telem.Shutdown(context.Background())
+	defer func() { _ = telem.Shutdown(context.Background()) }()
 
 	var draining atomic.Bool
 	app := newInternalApp(telem, nil, events.NewHandler(nil, time.Second), &draining)
@@ -186,7 +186,7 @@ func TestInternalHealthLiveAndDraining(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("/health/live status = %d, want 200", resp.StatusCode)
 	}

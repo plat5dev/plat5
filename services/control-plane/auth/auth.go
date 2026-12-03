@@ -209,7 +209,7 @@ func (j *issuerJWKS) fetchAndStore(ctx context.Context) (*jose.JSONWebKeySet, er
 		telemetry.RecordJWKSRefresh(j.name, "error")
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		telemetry.RecordJWKSRefresh(j.name, "error")
 		return nil, fmt.Errorf("jwks %s: HTTP %d", uri, resp.StatusCode)
@@ -266,7 +266,7 @@ func (j *issuerJWKS) discoverJWKSURI(ctx context.Context) (string, error) {
 			continue
 		}
 		body, readErr := readBoundedBody(resp.Body, maxJWKSBytes)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if readErr != nil {
 			lastErr = readErr
 			continue
@@ -491,7 +491,7 @@ func (a *Authenticator) verifyJWT(ctx context.Context, token string, required cf
 		return nil, &AuthFailure{Kind: FailureUnauthorized, Reason: "unknown_issuer"}
 	}
 
-	jwsObj, err := jose.ParseSigned(token, allowedAlgs)
+	jwsObj, err := jose.ParseSignedCompact(token, allowedAlgs)
 	if err != nil {
 		if isMalformedJWT(token) {
 			return nil, &AuthFailure{Kind: FailureUnauthorized, Reason: "malformed_jwt"}

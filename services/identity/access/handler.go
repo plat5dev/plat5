@@ -162,7 +162,7 @@ func admitResponse(a *Admitted) AdmitResponse {
 		out.Roles = []string{}
 	}
 	for _, n := range a.Nodes {
-		out.Nodes = append(out.Nodes, AdmitNode{Kind: n.Kind, ID: n.ID})
+		out.Nodes = append(out.Nodes, AdmitNode(n))
 	}
 	return out
 }

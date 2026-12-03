@@ -47,7 +47,7 @@ func (c *HTTPCounts) PlanCounts(ctx context.Context, req plan.CountsRequest, req
 	if err != nil {
 		return plan.CountsResponse{}, fmt.Errorf("identity: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return plan.CountsResponse{}, fmt.Errorf("identity: HTTP %d", resp.StatusCode)
 	}

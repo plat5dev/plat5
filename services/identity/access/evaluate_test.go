@@ -486,7 +486,7 @@ func TestEvaluationRequestID(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if resp.StatusCode != c.status || resp.Header.Get("X-Request-ID") != "bfe9eb29-ab87-4ca3-be83-a1d5d8305716" {
 			t.Fatalf("%s: %d, X-Request-ID %q", c.path, resp.StatusCode, resp.Header.Get("X-Request-ID"))
 		}

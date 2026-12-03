@@ -167,7 +167,7 @@ func TestInvalidationHandlerLongPollAndReset(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	initCur, err := feedhead.ParseCursor(body.Head)
 	if err != nil || initCur.Xid != 0 || initCur.Seq != 0 || body.ConfigRevision != 5 || body.Reset || len(body.Events) != 0 {
 		t.Fatalf("initial sync body=%+v err=%v", body, err)
@@ -175,7 +175,7 @@ func TestInvalidationHandlerLongPollAndReset(t *testing.T) {
 
 	// 2. Idle poll times out with 204.
 	resp = get(InvalidationsPath + "?after=" + body.Head + "&config_revision=5")
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != 204 {
 		t.Fatalf("idle poll status=%d, want 204", resp.StatusCode)
 	}
@@ -186,7 +186,7 @@ func TestInvalidationHandlerLongPollAndReset(t *testing.T) {
 		r := get(InvalidationsPath + "?after=" + initCur.String() + "&config_revision=5")
 		var out InvalidationResponse
 		_ = json.NewDecoder(r.Body).Decode(&out)
-		r.Body.Close()
+		_ = r.Body.Close()
 		done <- out
 	}()
 	time.Sleep(25 * time.Millisecond)
@@ -203,7 +203,7 @@ func TestInvalidationHandlerLongPollAndReset(t *testing.T) {
 		t.Fatalf("config rev rewind status=%d", resp.StatusCode)
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if body.ConfigRevision != 4 || body.Reset {
 		t.Fatalf("config rev rewind body=%+v", body)
 	}
@@ -213,7 +213,7 @@ func TestInvalidationHandlerLongPollAndReset(t *testing.T) {
 	ahead := feedhead.Cursor{Timeline: initCur.Timeline, Xid: 999, Seq: 99}
 	resp = get(InvalidationsPath + "?after=" + ahead.String() + "&config_revision=6")
 	_ = json.NewDecoder(resp.Body).Decode(&body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != 200 || !body.Reset || body.Head != initCur.String() {
 		t.Fatalf("cursor ahead: status=%d body=%+v", resp.StatusCode, body)
 	}
@@ -221,7 +221,7 @@ func TestInvalidationHandlerLongPollAndReset(t *testing.T) {
 	otherTL := feedhead.Cursor{Timeline: "otherpitr0000", Xid: 0, Seq: 0}
 	resp = get(InvalidationsPath + "?after=" + otherTL.String() + "&config_revision=6")
 	_ = json.NewDecoder(resp.Body).Decode(&body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != 200 || !body.Reset || body.Head != initCur.String() {
 		t.Fatalf("timeline mismatch: status=%d body=%+v", resp.StatusCode, body)
 	}
@@ -231,7 +231,7 @@ func TestInvalidationHandlerLongPollAndReset(t *testing.T) {
 		r := get(InvalidationsPath + "?after=" + initCur.String() + "&config_revision=6")
 		var out InvalidationResponse
 		_ = json.NewDecoder(r.Body).Decode(&out)
-		r.Body.Close()
+		_ = r.Body.Close()
 		done <- out
 	}()
 	time.Sleep(25 * time.Millisecond)
@@ -262,13 +262,13 @@ func TestInvalidationHandlerLongPollAndReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp = get(InvalidationsPath + "?after=" + afterFirst + "&config_revision=6")
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != 204 {
 		t.Fatalf("post-prune idle poll status=%d, want 204", resp.StatusCode)
 	}
 	resp = get(InvalidationsPath + "?after=" + initCur.String() + "&config_revision=6")
 	_ = json.NewDecoder(resp.Body).Decode(&body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != 200 || !body.Reset || body.Head != afterFirst {
 		t.Fatalf("post-prune stale cursor: status=%d body=%+v, want reset=true head=%q", resp.StatusCode, body, afterFirst)
 	}

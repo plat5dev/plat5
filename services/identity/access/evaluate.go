@@ -51,7 +51,7 @@ func (s *Store) Evaluate(ctx context.Context, snap *feed.Snapshot, evals []Evalu
 	if err != nil {
 		return nil, op.Fail(err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	var nodeIDs, memberIDs []string
 	for _, e := range evals {

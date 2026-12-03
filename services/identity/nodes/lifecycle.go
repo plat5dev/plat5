@@ -36,7 +36,7 @@ func (s *Store) Delete(ctx context.Context, snap *feed.Snapshot, nodeID string) 
 	if err != nil {
 		return false, op.Fail(err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	n, err := s.LockedNode(ctx, tx, nodeID)
 	if err != nil {
 		return false, op.Reject(err, ErrNotFound)
@@ -90,7 +90,7 @@ func (s *Store) Restore(ctx context.Context, nodeID string) (*Node, bool, error)
 	if err != nil {
 		return nil, false, op.Fail(err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	n, err := s.LockedNode(ctx, tx, nodeID)
 	if err != nil {
 		return nil, false, op.Reject(err, ErrNotFound)
@@ -199,7 +199,7 @@ func (s *Store) ReleaseSlug(ctx context.Context, nodeID string) (*string, *Node,
 	if err != nil {
 		return nil, nil, op.Fail(err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	n, err := s.LockedNode(ctx, tx, nodeID)
 	if err != nil {
 		return nil, nil, op.Reject(err, ErrNotFound)
@@ -291,7 +291,7 @@ func (s *Store) purgeTreeChunk(ctx context.Context, rootID string, now time.Time
 	if err != nil {
 		return 0, op.Fail(err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	if err := LockTrees(ctx, tx, []string{rootID}); err != nil {
 		return 0, op.Fail(err)
 	}

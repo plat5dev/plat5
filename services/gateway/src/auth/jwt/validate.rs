@@ -375,7 +375,7 @@ mod tests {
     fn sign_hs256(kid: &str, secret: &[u8]) -> String {
         let mut header = Header::new(Algorithm::HS256);
         header.kid = Some(kid.to_string());
-        let key = EncodingKey::from_secret(secret);
+        let key = EncodingKey::from_secret(secret).unwrap();
         encode(&header, &claims(), &key).unwrap()
     }
 

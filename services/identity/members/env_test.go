@@ -207,24 +207,6 @@ func (e *env) bindingOf(memberID, nodeID string) string {
 	return id
 }
 
-func (e *env) userKey(userID string) string {
-	e.t.Helper()
-	k, err := e.store.CreateUserKey(e.ctx, userID, UserKeyCreate{})
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	return k.Secret
-}
-
-func (e *env) memberKey(rootID, memberID string) string {
-	e.t.Helper()
-	k, err := e.store.CreateMemberKey(e.ctx, e.snap(), rootID, memberID, MemberKeyCreate{})
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	return k.Secret
-}
-
 // serviceAccount makes one that belongs to n, with role there. It returns its member
 // id and a key.
 func (e *env) serviceAccount(n *nodes.Node, role string) (string, string) {
@@ -432,7 +414,7 @@ func (e *env) send(app *fiber.App, method, path string, headers map[string]strin
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(resp.Body)
 	out := response{status: resp.StatusCode, headers: map[string]string{}}
 	for _, h := range []string{auditx.Header, auditx.CreatedHeader, auditx.NodesHeader, auditx.MemberHeader} {

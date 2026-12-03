@@ -409,7 +409,7 @@ func (s *Store) Membership(ctx context.Context, snap *feed.Snapshot, nodeID, mem
 	if err != nil {
 		return nil, op.Fail(err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	n, err := s.nodes.GetTx(ctx, tx, nodeID)
 	if err != nil {

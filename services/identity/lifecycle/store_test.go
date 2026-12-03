@@ -35,7 +35,7 @@ func write(pool *pgxpool.Pool, events ...Event) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	if err := RecordBatch(ctx, tx, events); err != nil {
 		return err
 	}
@@ -208,7 +208,7 @@ func TestConcurrentWritersLeaveNoGap(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		defer tx.Rollback(ctx)
+		defer func() { _ = tx.Rollback(ctx) }()
 		nMembers := 1 + rand.IntN(3)
 		evts := make([]Event, 0, nMembers+1)
 		for range nMembers {

@@ -335,7 +335,7 @@ func (e *env) send(app *fiber.App, method, path string, headers map[string]strin
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(resp.Body)
 	out := response{status: resp.StatusCode}
 	if len(raw) > 0 {

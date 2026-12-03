@@ -535,12 +535,7 @@ func (h *Handler) CreateRole(c fiber.Ctx) error {
 	if err := httpx.Body(c, &req); err != nil {
 		return err
 	}
-	r, err := h.store.CreateCustomRole(access.WithFiberCaller(c), snap, httpx.PathParam(c, "node_id"), CustomRoleInput{
-		DisplayName: req.DisplayName,
-		Description: req.Description,
-		Permissions: req.Permissions,
-		BindableAt:  req.BindableAt,
-	})
+	r, err := h.store.CreateCustomRole(access.WithFiberCaller(c), snap, httpx.PathParam(c, "node_id"), CustomRoleInput(req))
 	if err != nil {
 		return mapErr(c, err, "failed to create role", "role", "")
 	}
@@ -572,12 +567,7 @@ func (h *Handler) PatchRole(c fiber.Ctx) error {
 		return err
 	}
 	roleID := httpx.PathParam(c, "role_id")
-	before, after, err := h.store.PatchCustomRole(access.WithFiberCaller(c), snap, httpx.PathParam(c, "node_id"), roleID, CustomRolePatch{
-		DisplayName: req.DisplayName,
-		Description: req.Description,
-		Permissions: req.Permissions,
-		BindableAt:  req.BindableAt,
-	})
+	before, after, err := h.store.PatchCustomRole(access.WithFiberCaller(c), snap, httpx.PathParam(c, "node_id"), roleID, CustomRolePatch(req))
 	if err != nil {
 		return mapErr(c, err, "failed to update role", "role", roleID)
 	}

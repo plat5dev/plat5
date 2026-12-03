@@ -43,7 +43,7 @@ func TestInternalRoutesManifestMatchesMountedPublicRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
@@ -149,7 +149,7 @@ func TestPublicAppSignatureVerificationMiddleware(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("unsigned request: got %d, want 401", resp.StatusCode)
 	}
@@ -164,7 +164,7 @@ func TestPublicAppSignatureVerificationMiddleware(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp2.Body.Close()
+	_ = resp2.Body.Close()
 	if resp2.StatusCode != http.StatusUnprocessableEntity {
 		t.Fatalf("signed request: got %d, want 422 (passed signature check into handler)", resp2.StatusCode)
 	}
@@ -192,7 +192,7 @@ func TestInternalHealthReadyReflectsDrainingAndConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	liveResp.Body.Close()
+	_ = liveResp.Body.Close()
 	if liveResp.StatusCode != http.StatusOK {
 		t.Fatalf("/health/live = %d, want 200", liveResp.StatusCode)
 	}
@@ -202,7 +202,7 @@ func TestInternalHealthReadyReflectsDrainingAndConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, _ := io.ReadAll(readyResp.Body)
-	readyResp.Body.Close()
+	_ = readyResp.Body.Close()
 	if readyResp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("/health/ready = %d, want 503", readyResp.StatusCode)
 	}
@@ -216,7 +216,7 @@ func TestInternalHealthReadyReflectsDrainingAndConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw2, _ := io.ReadAll(drainResp.Body)
-	drainResp.Body.Close()
+	_ = drainResp.Body.Close()
 	if drainResp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(raw2), `"draining":true`) {
 		t.Fatalf("draining /health/ready = %d %s, want 503 with draining:true", drainResp.StatusCode, raw2)
 	}

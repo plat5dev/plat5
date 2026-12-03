@@ -164,7 +164,7 @@ func TestJoinAfterDeleteLockedThePrincipal(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer tx.Rollback(e.ctx)
+			defer func() { _ = tx.Rollback(e.ctx) }()
 			if _, err := tx.Exec(e.ctx, `SELECT 1 FROM principals WHERE id = $1 FOR UPDATE`, principalID); err != nil {
 				t.Fatal(err)
 			}

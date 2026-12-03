@@ -59,7 +59,7 @@ func (s *Store) SearchResources(ctx context.Context, snap *feed.Snapshot, in Res
 	if err != nil {
 		return nil, op.Fail(err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	members, err := admissibleMembers(ctx, tx, []string{in.MemberID})
 	if err != nil {

@@ -32,14 +32,17 @@ const (
 	MaxDisplayNameLen = 128
 
 	storeTracerName = "identity.nodes.store"
+	purgeBatch      = 100
+	purgeChunkSize  = 500
+	maxSlugTries    = 1000
+	slugAttempts    = 8
+)
+
+const (
 	// treeLockSpace keys the per-tree advisory lock.
 	treeLockSpace int32 = 0x706c6135 // "pla5"
 	// slugLockSpace serializes concurrent auto-generated root slugs on the same base.
-	slugLockSpace  int32 = 0x706c6136 // "pla6"
-	purgeBatch           = 100
-	purgeChunkSize       = 500
-	maxSlugTries         = 1000
-	slugAttempts         = 8
+	slugLockSpace int32 = 0x706c6136 // "pla6"
 )
 
 var ErrNotFound = stderrors.New("node not found")
@@ -148,7 +151,7 @@ func (s *Store) Create(ctx context.Context, snap *feed.Snapshot, in CreateInput)
 	if err != nil {
 		return nil, op.Fail(err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	n, err := s.CreateTx(ctx, tx, snap, in)
 	if err != nil {
 		return nil, op.Reject(err, ErrNotFound)
@@ -235,7 +238,7 @@ func (s *Store) insertWithSlug(ctx context.Context, tx pgx.Tx, snap *feed.Snapsh
 		if err != nil {
 			return err
 		}
-		defer sp.Rollback(ctx)
+		defer func() { _ = sp.Rollback(ctx) }()
 		if _, err := sp.Exec(ctx, `
 			INSERT INTO nodes (id, kind, parent_id, root_id, slug, display_name, status, created_at, updated_at)
 			VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $7)
@@ -377,7 +380,7 @@ func (s *Store) UpdateDisplayName(ctx context.Context, nodeID, name string) (str
 	if err != nil {
 		return "", nil, op.Fail(err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	locked, err := s.LockedWritable(ctx, tx, nodeID)
 	if err != nil {
 		return "", nil, op.Reject(err, ErrNotFound)
@@ -438,7 +441,7 @@ func (s *Store) SetRateLimitTier(ctx context.Context, snap *feed.Snapshot, nodeI
 	if err != nil {
 		return nil, nil, op.Fail(err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	locked, err := s.LockedWritable(ctx, tx, nodeID)
 	if err != nil {
 		return nil, nil, op.Reject(err, ErrNotFound)

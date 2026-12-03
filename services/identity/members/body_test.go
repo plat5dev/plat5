@@ -24,7 +24,7 @@ func (e *env) sendAs(app *fiber.App, method, path, contentType, body string, hea
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, string(raw)
 }

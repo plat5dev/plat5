@@ -66,7 +66,7 @@ func TestExternalAuthorizerDisablesAllRBACRoutesWith404(t *testing.T) {
 			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
 		}
 		raw, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		var body map[string]any
 		_ = json.Unmarshal(raw, &body)
 		errObj, _ := body["error"].(map[string]any)
@@ -203,7 +203,7 @@ func TestAuthorizerWithRolesRBAC404Matrix(t *testing.T) {
 			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
 		}
 		raw, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		var body map[string]any
 		_ = json.Unmarshal(raw, &body)
 		errObj, _ := body["error"].(map[string]any)
@@ -242,7 +242,7 @@ func TestAuthorizerWithRolesRBAC404Matrix(t *testing.T) {
 			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
 		}
 		raw, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if resp.StatusCode != tc.wantStatus {
 			t.Errorf("%s %s: got %d %s, want %d (route must stay enabled when authorizer + roles are configured)", tc.method, tc.path, resp.StatusCode, raw, tc.wantStatus)
 		}

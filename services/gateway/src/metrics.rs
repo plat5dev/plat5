@@ -267,11 +267,11 @@ struct OtelInstruments {
 
 fn gather_prom_scalar(name: &str) -> Option<f64> {
     for mf in prometheus::default_registry().gather() {
-        if mf.get_name() == name {
+        if mf.name() == name {
             if let Some(m) = mf.get_metric().first() {
                 return match mf.get_field_type() {
-                    prometheus::proto::MetricType::GAUGE => Some(m.get_gauge().get_value()),
-                    prometheus::proto::MetricType::COUNTER => Some(m.get_counter().get_value()),
+                    prometheus::proto::MetricType::GAUGE => Some(m.get_gauge().value()),
+                    prometheus::proto::MetricType::COUNTER => Some(m.get_counter().value()),
                     _ => None,
                 };
             }

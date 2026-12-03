@@ -46,7 +46,7 @@ func (s *Store) PlanCounts(ctx context.Context, req PlanRequest) (*PlanCounts, e
 	if err != nil {
 		return nil, op.Fail(err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	out := &PlanCounts{Kinds: map[string]KindCount{}}
 	for _, kind := range req.Kinds {

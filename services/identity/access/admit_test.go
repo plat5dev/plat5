@@ -263,10 +263,10 @@ func TestAdmit(t *testing.T) {
 				}
 				return
 			}
-			if got := nodeIDsOf(r); !slices.Equal(got, c.want.nodes) && !(len(got) == 0 && c.want.nodes == nil) {
+			if got := nodeIDsOf(r); !slices.Equal(got, c.want.nodes) && (len(got) != 0 || c.want.nodes != nil) {
 				t.Fatalf("nodes %v, want %v", got, c.want.nodes)
 			}
-			if got := permissionsOf(r); !slices.Equal(got, c.want.permissions) && !(len(got) == 0 && c.want.permissions == nil) {
+			if got := permissionsOf(r); !slices.Equal(got, c.want.permissions) && (len(got) != 0 || c.want.permissions != nil) {
 				t.Fatalf("permissions %v, want %v", got, c.want.permissions)
 			}
 			member, _ := r.body["member_id"].(string)
@@ -377,13 +377,13 @@ func TestAdmitFirstSignInRace(t *testing.T) {
 			done <- e.admit(body)
 		}()
 	}
-	seen := map[any]bool{}
+	seen := map[string]bool{}
 	for range 8 {
 		r := <-done
 		if r.status != 200 {
 			t.Fatalf("status %d: %v", r.status, r.body)
 		}
-		seen[r.body["user_id"]] = true
+		seen[fmt.Sprint(r.body["user_id"])] = true
 	}
 	if len(seen) != 1 || e.count(`SELECT count(*) FROM principals`) != 1 {
 		raw, _ := json.Marshal(seen)

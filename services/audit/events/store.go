@@ -129,7 +129,7 @@ func (s *Store) CreateIntent(parentCtx context.Context, in *Intent, final *Outco
 		if err != nil {
 			return false, err
 		}
-		defer tx.Rollback(insertCtx)
+		defer func() { _ = tx.Rollback(insertCtx) }()
 
 		// finalized_xid and finalized_seq are assigned automatically inside the
 		// SECURITY DEFINER BEFORE INSERT trigger when outcome <> 'pending', with
@@ -258,7 +258,7 @@ func (s *Store) RecordServiceEvent(parentCtx context.Context, in *Intent, out *O
 		if err != nil {
 			return "", false, err
 		}
-		defer tx.Rollback(insertCtx)
+		defer func() { _ = tx.Rollback(insertCtx) }()
 
 		var insertedID string
 		err = tx.QueryRow(insertCtx, `
@@ -388,7 +388,7 @@ func (s *Store) ApplyOutcome(ctx context.Context, requestID string, out *Outcome
 	if err != nil {
 		return "", op.Fail(err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	// Only a user route's event names nodes. A tree route's event is in its
 	// chain's logs, and named nodes sent for it are ignored. When the caller

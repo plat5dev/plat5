@@ -233,7 +233,7 @@ func (f *Follower) fetch(ctx context.Context, after *int64) (fetched, error) {
 	if err != nil {
 		return fetched{}, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
 		return fetched{}, err

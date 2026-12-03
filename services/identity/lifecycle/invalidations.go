@@ -182,7 +182,7 @@ func (s *InvalidationStore) Poll(ctx context.Context, after feedhead.Cursor, lim
 	if err != nil {
 		return feedhead.Cursor{}, feedhead.Cursor{}, nil, err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	head, pruned, err = queryInvalidationState(ctx, tx)
 	if err != nil {
@@ -268,7 +268,7 @@ func (s *InvalidationStore) pruneChunk(ctx context.Context, cutoff time.Time, ch
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	var count int
 	var maxXid *string
 	var maxSeq *int64

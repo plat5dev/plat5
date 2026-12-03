@@ -175,7 +175,7 @@ func (p *HTTPPDP) evalChunk(ctx context.Context, authz feed.Authorizer, reqs []A
 		metrics.RecordAuthorizerRequest(authorizerMetricLabel, op, "error", time.Since(started))
 		return nil, fmt.Errorf("%w: %v", ErrPDPUnavailable, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {

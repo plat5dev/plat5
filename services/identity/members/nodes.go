@@ -249,7 +249,7 @@ func (s *Store) listChildrenRBACSQL(
 	if err != nil {
 		return nil, false, err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	// Children are only visible when parent and all of parent's ancestors are active.
 	var parentChainLive bool
