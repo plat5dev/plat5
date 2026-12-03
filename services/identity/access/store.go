@@ -18,6 +18,7 @@ import (
 
 	"github.com/plat5dev/plat5/identity/feed"
 	"github.com/plat5dev/plat5/identity/internal/dbx"
+	"github.com/plat5dev/plat5/internal/svc/feedhead"
 )
 
 const (
@@ -30,7 +31,7 @@ const (
 // seeding their display name and recording verified email when present.
 // *members.Store implements it.
 type UserRegistrar interface {
-	FirstSignIn(ctx context.Context, issuer, subject, name, email string) (principalID, userID, status string, err error)
+	FirstSignIn(ctx context.Context, issuer, subject, name, email string) (principalID, userID, status string, invCursor feedhead.Cursor, err error)
 }
 
 // Store decides access questions against identity's Postgres tables and the
@@ -117,18 +118,29 @@ func HeldOnTargets(
 	}
 	kinds, roles := snap.BindablePairs()
 	rows, err := q.Query(ctx, `
-		SELECT c.i, b.role, COALESCE(cr.permissions, '{}')
-		FROM unnest($1::int[], $2::text[], $3::text[]) AS c (i, member_id, node_id)
-		JOIN node_ancestors a ON a.node_id = c.node_id
-		JOIN bindings b ON b.node_id = a.ancestor_id AND (
-			b.member_id = c.member_id
-			OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = b.group_id AND gm.member_id = c.member_id)
+		WITH targets (i, member_id, node_id) AS (
+			SELECT * FROM unnest($1::int[], $2::text[], $3::text[])
+		),
+		member_bindings AS (
+			SELECT c.i, c.node_id AS target_node_id, b.node_id, b.role
+			FROM targets c
+			JOIN node_ancestors a ON a.node_id = c.node_id
+			JOIN bindings b ON b.node_id = a.ancestor_id AND b.member_id = c.member_id
+			WHERE b.expires_at IS NULL OR b.expires_at > $6
+			UNION ALL
+			SELECT c.i, c.node_id AS target_node_id, b.node_id, b.role
+			FROM targets c
+			JOIN node_ancestors a ON a.node_id = c.node_id
+			JOIN group_members gm ON gm.member_id = c.member_id
+			JOIN bindings b ON b.node_id = a.ancestor_id AND b.group_id = gm.group_id
+			WHERE b.expires_at IS NULL OR b.expires_at > $6
 		)
+		SELECT b.i, b.role, COALESCE(cr.permissions, '{}')
+		FROM member_bindings b
 		JOIN nodes bn ON bn.id = b.node_id
 		LEFT JOIN custom_roles cr
 		  ON $7 AND cr.id = b.role AND cr.root_id = bn.root_id AND bn.kind = ANY(cr.bindable_at)
-		WHERE (bn.status = 'active' OR ($8 AND bn.id = c.node_id))
-		  AND (b.expires_at IS NULL OR b.expires_at > $6)
+		WHERE (bn.status = 'active' OR ($8 AND bn.id = b.target_node_id))
 		  AND `+CountsWithCustomSQL("$4", "$5", "cr"),
 		idx, memberIDs, nodeIDs, kinds, roles, now, snap.CustomRoles, allowDeletedSelf)
 	if err != nil {

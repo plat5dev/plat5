@@ -3,10 +3,28 @@ package config
 import (
 	"fmt"
 	"math"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 )
+
+var serviceNameRE = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
+
+// IsValidServiceName reports whether name matches the canonical Plat5 service
+// name grammar (`^[a-z][a-z0-9-]{0,63}$`).
+func IsValidServiceName(name string) bool {
+	return serviceNameRE.MatchString(name)
+}
+
+// JoinFieldErrors formats a slice of FieldErrors as a semicolon-separated string.
+func JoinFieldErrors(errs []FieldError) string {
+	parts := make([]string, len(errs))
+	for i, e := range errs {
+		parts[i] = e.Error()
+	}
+	return strings.Join(parts, "; ")
+}
 
 // MaxDurationSecs caps durations at 100 years so Go time.Duration never overflows.
 const MaxDurationSecs = uint64(36_500) * 86_400

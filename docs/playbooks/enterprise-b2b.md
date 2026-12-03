@@ -103,7 +103,7 @@ services:
   - services/api.yml
 ```
 
-The control plane expands `identity: true` and `audit: true` natively at plan/apply time, including the org-level routes for `/roles`, `/permissions`, `/security-policy`, `/groups`, `/members/lookup`, and `/members/{member_id}/status` ([built-in services](../reference/config/builtin-services.md)).
+The control plane expands `identity: true` and `audit: true` natively at plan/apply time, including the org-level routes for `/roles`, `/permissions`, `/security-policy`, `/groups`, `/members/lookup`, and `/members/{member_id}/status` ([built-in services](../reference/config/plat5-yml.md#built-in-services)).
 
 ## 3. Per-org enterprise workflows
 

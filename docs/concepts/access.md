@@ -16,7 +16,7 @@ Plat5 separates **tenancy** from **role storage** and **policy evaluation**, so 
 
 - **Ancestor rule (`roles` only — built-in RBAC).** When the deployment declares `roles` + `creator_role` without `authorizer`, built-in RBAC allows a request when the caller holds one of the route's permissions through an unexpired binding on the route's node or an ancestor. Built-in access is the union of those bindings; there are no built-in deny rules.
 
-- **External AuthZEN authorizer (`authorizer` + `roles`, or standalone `authorizer`).** A deployment may declare a top-level `authorizer` ([`reference/config/authorizer.md`](../reference/config/authorizer.md)) pointing to an external OpenID AuthZEN 1.0 PDP (such as Topaz, Cerbos, or OpenFGA):
+- **External AuthZEN authorizer (`authorizer` + `roles`, or standalone `authorizer`).** A deployment may declare a top-level `authorizer` ([`plat5.yml` authorizer](../reference/config/plat5-yml.md#authorizer)) pointing to an external OpenID AuthZEN 1.0 PDP (such as Topaz, Cerbos, or OpenFGA):
   - **`authorizer` + `roles`:** Plat5 stores role bindings, groups, invites, and `creator_role` (`roles` carry `bindable_at` and optional `includes`, with no `permissions` and no `custom_roles`), resolves the member's roles at the target node, and passes them at the flat key `authorizer.roles_property` (default `roles`, e.g. `cerbos.roles` → `{"cerbos.roles": [...]}`) to the external PDP. By default Plat5 forwards `[]` when a member holds zero roles so the PDP can still evaluate attribute- or relationship-based rules; set `authorizer.require_roles: true` to short-circuit zero-role members to deny without calling the PDP.
   - **Full external (`authorizer` only):** `roles`, `creator_role`, `custom_roles`, `roles_property`, `require_roles`, and `kinds.*.bind_creator` are omitted; the external PDP (such as Topaz or OpenFGA) owns both assignments/relationships and policy decisions.
 
@@ -71,7 +71,7 @@ When `custom_roles` is enabled in config (`custom_roles: true` or `custom_roles:
 
 Bindings may carry an optional `expires_at` (set via `expires_at` or `expires_in`). Expired bindings grant no permissions and are excluded from admit, evaluation, search, and lists; re-binding the same `(subject, node, role)` replaces the expired row, and the member row remains so re-binding keeps the same `member_id`.
 
-The roles document's fields: [`reference/config/roles.md`](../reference/config/roles.md). The permissions identity's and audit's routes require by default: [`reference/config/builtin-services.md`](../reference/config/builtin-services.md#default-permissions).
+The roles document's fields: [`plat5.yml` roles](../reference/config/plat5-yml.md#roles). The permissions identity's and audit's routes require by default: [`plat5.yml` built-in services](../reference/config/plat5-yml.md#default-permissions).
 
 ### Resolution
 
@@ -124,7 +124,7 @@ Every route, in order:
 1. **Match.** Unmatched → **404**. Take the chain params from the path, root first (`{organization}`, `{project}`).
 2. **Authenticate and admit.** Verify the JWT, or take the key, then admit from cache when possible ([admit](../reference/api/internal.md#what-the-gateway-answers)). A missing or locally refused JWT → **401**. `valid: false` (the credential itself is bad) → **401**. On a user route, a service account or narrowed personal key → **403**. On a kind route, if the root's `allowed_cidrs` excludes the client IP, or admit finds no active member (the node doesn't exist, the caller isn't in the tree, or the root's security policy rejected the credential) → **403** "permission denied, or it may not exist".
 3. **Permissions / authorizer.** On a kind route, `any_member` passes once admitted. Otherwise, narrow by credential scopes (if any), and check either built-in RBAC permissions (`*` matches any permission) or the configured top-level `authorizer` (using the route's `resource` template when set, or the route's target node). Denied → **403** "permission denied, or it may not exist", with `permissions` in `details`. Authorizer error/timeout → **503**.
-4. **Rate limit.** When rate limiting is enabled and the route has policies, every policy on the route is checked at once (using the root's `rate_limit_tier` override when present) and counted only if all pass ([rate limits](../reference/config/rate-limits.md)). Otherwise **429**.
+4. **Rate limit.** When rate limiting is enabled and the route has policies, every policy on the route is checked at once (using the root's `rate_limit_tier` override when present) and counted only if all pass ([rate limits](../reference/config/plat5-yml.md#rate-limits)). Otherwise **429**.
 5. **Fill.** Substitute the placeholders in `upstream`. A param value of `.` or `..`, or one holding `/`, `?` or `#`, is **400**.
 6. **Audit intent**, on an audited route with audit on (`sync` mode waits on the write → **503** on failure; `async` mode forwards and queues one completed event after the response; [`concepts/audit.md`](audit.md#delivery)). The gateway's own **403**s, **400**s and **500**s after admit are recorded as one background event.
 7. **Forward** with the caller's headers ([`reference/headers.md`](../reference/headers.md)). Slugs never reach a service.

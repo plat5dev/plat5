@@ -59,7 +59,7 @@ func Set(c fiber.Ctx, d Details) {
 	}
 	value, err := Encode(d)
 	if err != nil {
-		httpx.Logger(c.Context()).Warn().Err(err).Msg("audit details not sent")
+		httpx.Logger(c.Context()).WarnContext(c.Context(), "audit details not sent", "error", err)
 		return
 	}
 	c.Set(Header, value)

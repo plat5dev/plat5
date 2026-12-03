@@ -1,8 +1,8 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1.7
 #
 # Build context: services/gateway/.
 
-FROM rust:1-bookworm AS local
+FROM rust:1.88-bookworm AS local
 
 WORKDIR /app
 
@@ -10,13 +10,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential cmake curl \
     && rm -rf /var/lib/apt/lists/*
 
-RUN cargo install cargo-watch
+RUN cargo install cargo-watch --locked
 
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src \
     && echo "" > src/lib.rs \
     && echo "fn main() {}" > src/main.rs \
-    && cargo build \
+    && cargo build --locked \
     && rm -rf src \
     && rm -f target/debug/deps/gateway* target/debug/deps/libgateway* \
     && mkdir -p src \
@@ -27,7 +27,9 @@ COPY src ./src
 
 CMD ["cargo", "watch", "-x", "run"]
 
-FROM lukemathwalker/cargo-chef:latest-rust-1 AS chef
+# ======================================================================
+# Pinned cargo-chef planner & builder (rustls-tls, zero OpenSSL runtime dep)
+FROM lukemathwalker/cargo-chef:0.1.72-rust-1.88-bookworm@sha256:d184d41fd934afd282bf8f04b602aaa952af88341c48b8738b0c0a85ac7a6cec AS chef
 WORKDIR /app
 
 FROM chef AS planner
@@ -35,30 +37,28 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 RUN cargo chef prepare --recipe-path recipe.json
 
-FROM rust:1-bookworm AS builder
-
-WORKDIR /app
+FROM chef AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential cmake \
     && rm -rf /var/lib/apt/lists/*
 
-RUN cargo install cargo-chef --locked
-
 COPY --from=planner /app/recipe.json recipe.json
-RUN cargo chef cook --release --recipe-path recipe.json
+RUN cargo chef cook --locked --release --recipe-path recipe.json
 
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 # The release this binary reports as service.version (option_env!("VERSION")); dev without one.
 ARG VERSION=dev
 RUN find src -name "*.rs" -exec touch {} + \
-    && VERSION="${VERSION}" cargo build --release
+    && VERSION="${VERSION}" cargo build --locked --release
 
-FROM debian:bookworm-slim AS prod
+# ======================================================================
+# Prod Stage (distroless cc nonroot, UID 65532)
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS prod
 
 ARG VERSION=dev
-ARG REVISION=
+ARG REVISION=unknown
 ARG SOURCE=https://github.com/plat5dev/plat5
 
 LABEL org.opencontainers.image.title="gateway" \
@@ -68,17 +68,10 @@ LABEL org.opencontainers.image.title="gateway" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.licenses="Apache-2.0"
 
-WORKDIR /app
+COPY --from=builder /app/target/release/gateway /usr/local/bin/gateway
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libssl3 ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd -r app && useradd -r -g app app
+USER 65532:65532
 
-COPY --from=builder /app/target/release/gateway ./gateway
+EXPOSE 5001 8000
 
-USER app
-
-EXPOSE 5001
-
-CMD ["./gateway"]
+ENTRYPOINT ["/usr/local/bin/gateway"]

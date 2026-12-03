@@ -69,6 +69,9 @@ func (s *Store) AddIdPLink(ctx context.Context, userID, issuer, subject string) 
 	if subject == "" || utf8.RuneCountInString(subject) > maxIdPFieldLen {
 		return nil, op.Expected("invalid", errors.FieldError("subject", "Subject is required."))
 	}
+	if !id.Valid(userID) {
+		return nil, op.Expected("not found", ErrNotFound)
+	}
 
 	w, err := s.begin(ctx)
 	if err != nil {
@@ -76,11 +79,15 @@ func (s *Store) AddIdPLink(ctx context.Context, userID, issuer, subject string) 
 	}
 	defer w.rollback(ctx)
 
-	u, err := s.user(ctx, w.tx, userID)
-	if err != nil {
-		return nil, op.Reject(err, ErrNotFound)
-	}
+	// Lock order: userLockSpace before principals row lock (matches FirstSignIn).
 	if _, err := w.tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, hashtext($2 || ' ' || $3))`, userLockSpace, issuer, subject); err != nil {
+		return nil, op.Fail(err)
+	}
+	u, err := scanUser(w.tx.QueryRow(ctx, userSelect+`user_id = $1 FOR SHARE`, userID))
+	if dbx.IsNoRows(err) {
+		return nil, op.Expected("not found", ErrNotFound)
+	}
+	if err != nil {
 		return nil, op.Fail(err)
 	}
 	link := &IdPLink{
@@ -96,6 +103,9 @@ func (s *Store) AddIdPLink(ctx context.Context, userID, issuer, subject string) 
 		if dbx.IsUniqueViolation(err) {
 			return nil, op.Expected("conflict", errors.ConflictError("That IdP identity is already linked.", "subject", subject))
 		}
+		if dbx.IsForeignKeyViolation(err) {
+			return nil, op.Expected("not found", ErrNotFound)
+		}
 		return nil, op.Fail(err)
 	}
 	w.invalidate(lifecycle.InvalidateUser(u.ID))
@@ -106,12 +116,17 @@ func (s *Store) AddIdPLink(ctx context.Context, userID, issuer, subject string) 
 	return link, nil
 }
 
-// DeleteIdPLink removes one IdP link from userID. Deleting a link that is
-// already absent returns (nil, nil) when the user exists.
+// DeleteIdPLink removes one IdP link from userID. Refuses deleting the user's
+// sole remaining link with 409 LAST_IDP_LINK, and invalidates both the user
+// and all active memberships so cached kind-route gateway sessions drop.
 func (s *Store) DeleteIdPLink(ctx context.Context, userID, linkID string) (*IdPLink, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "delete_idp_link", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
+
+	if !id.Valid(userID) {
+		return nil, op.Expected("not found", ErrNotFound)
+	}
 
 	w, err := s.begin(ctx)
 	if err != nil {
@@ -119,14 +134,35 @@ func (s *Store) DeleteIdPLink(ctx context.Context, userID, linkID string) (*IdPL
 	}
 	defer w.rollback(ctx)
 
-	u, err := s.user(ctx, w.tx, userID)
+	u, err := scanUser(w.tx.QueryRow(ctx, userSelect+`user_id = $1 FOR UPDATE`, userID))
+	if dbx.IsNoRows(err) {
+		return nil, op.Expected("not found", ErrNotFound)
+	}
 	if err != nil {
-		return nil, op.Reject(err, ErrNotFound)
+		return nil, op.Fail(err)
 	}
 	if !id.Valid(linkID) {
 		op.OK("unchanged")
 		return nil, nil
 	}
+
+	var totalLinks int
+	var hasTarget bool
+	if err := w.tx.QueryRow(ctx, `
+		SELECT count(*), COALESCE(bool_or(id = $2), false)
+		FROM idp_links
+		WHERE principal_id = $1
+	`, u.principalID, linkID).Scan(&totalLinks, &hasTarget); err != nil {
+		return nil, op.Fail(err)
+	}
+	if !hasTarget {
+		op.OK("unchanged")
+		return nil, nil
+	}
+	if totalLinks <= 1 {
+		return nil, op.Expected("last idp link", errors.LastIdPLinkError())
+	}
+
 	var link IdPLink
 	err = w.tx.QueryRow(ctx, `
 		DELETE FROM idp_links
@@ -140,7 +176,20 @@ func (s *Store) DeleteIdPLink(ctx context.Context, userID, linkID string) (*IdPL
 	if err != nil {
 		return nil, op.Fail(err)
 	}
+
 	w.invalidate(lifecycle.InvalidateUser(u.ID))
+	mRows, err := w.tx.Query(ctx, `SELECT id FROM members WHERE principal_id = $1 AND removed_at IS NULL`, u.principalID)
+	if err != nil {
+		return nil, op.Fail(err)
+	}
+	memberIDs, err := pgx.CollectRows(mRows, pgx.RowTo[string])
+	if err != nil {
+		return nil, op.Fail(err)
+	}
+	for _, mid := range memberIDs {
+		w.invalidate(lifecycle.InvalidateMember(mid))
+	}
+
 	if err := w.commit(ctx); err != nil {
 		return nil, op.Fail(err)
 	}

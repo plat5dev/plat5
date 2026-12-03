@@ -1,6 +1,6 @@
 # Build a console
 
-A console is a client of the gateway's routes, like a CLI or a script. It holds the user's IdP token and calls routes by slug. The paths below follow identity's [built-in routes](../reference/config/builtin-services.md).
+A console is a client of the gateway's routes, like a CLI or a script. It holds the user's IdP token and calls routes by slug. The paths below follow identity's [built-in routes](../reference/config/plat5-yml.md#built-in-services).
 
 ## Signing in and the user
 
@@ -13,7 +13,7 @@ Send the IdP's access token as `Authorization: Bearer`. There are no Plat5 sessi
 
 ## Navigating the tree
 
-Paths carry slugs: `/orgs/acme/projects/web/…`. Lists return only what the caller can see, so a project-only member sees their projects rather than a 403 ([lists](../concepts/access.md#lists)). A filtered page can return fewer than `limit` items with `has_more: true`; keep walking until `has_more` is `false` ([`reference/lists.md`](../reference/lists.md)).
+Paths carry slugs: `/orgs/acme/projects/web/…`. Lists return only what the caller can see, so a project-only member sees their projects rather than a 403 ([lists](../concepts/access.md#lists)). A filtered page can return fewer than `limit` items with `has_more: true`; keep walking until `has_more` is `false` ([list pagination](../reference/standards.md#list-pagination)).
 
 ## What to show
 
@@ -38,7 +38,7 @@ Both answers are advisory: the gateway still enforces every request when it is m
 
 ## Errors
 
-Display `error.message` ([`reference/errors.md`](../reference/errors.md)). Through the gateway, a missing node and a denied one return the same **403**; on permission-gated routes, `details.permissions` lists which permissions would have admitted the call.
+Display `error.message` ([error responses](../reference/standards.md#error-responses)). Through the gateway, a missing node and a denied one return the same **403**; on permission-gated routes, `details.permissions` lists which permissions would have admitted the call.
 
 ## Nodes with service fields
 

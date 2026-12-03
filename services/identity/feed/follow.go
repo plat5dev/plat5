@@ -5,18 +5,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/rs/zerolog"
 )
 
 const (
-	// pollTimeout is longer than the control plane's long-poll wait, so an idle
-	// poll ends with 204, not a client timeout.
 	pollTimeout    = 40 * time.Second
 	maxRetryDelay  = 10 * time.Second
 	maxBody        = 8 << 20
@@ -31,7 +28,7 @@ type Follower struct {
 	replica       string
 	authorizer    *Authorizer
 	src           *Source
-	log           zerolog.Logger
+	log           *slog.Logger
 	revision      int64
 	loaded        int64
 	refused       int64
@@ -39,9 +36,17 @@ type Follower struct {
 	retryDelay    time.Duration
 }
 
-func NewFollower(baseURL string, src *Source, log zerolog.Logger) *Follower {
+func NewFollower(baseURL string, src *Source, log *slog.Logger) *Follower {
+	if log == nil {
+		log = slog.Default()
+	}
 	return &Follower{
-		client:     &http.Client{Timeout: pollTimeout},
+		client: &http.Client{
+			Timeout: pollTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		url:        strings.TrimRight(baseURL, "/") + "/internal/identity",
 		src:        src,
 		log:        log,
@@ -49,13 +54,11 @@ func NewFollower(baseURL string, src *Source, log zerolog.Logger) *Follower {
 	}
 }
 
-// WithReplica sets the replica id reported on every control-plane poll for GET /status.
 func (f *Follower) WithReplica(replica string) *Follower {
 	f.replica = strings.TrimSpace(replica)
 	return f
 }
 
-// WithAuthorizer supplies the process-environment AuthZEN PDP wiring (AUTHORIZER_*).
 func (f *Follower) WithAuthorizer(a *Authorizer) *Follower {
 	f.authorizer = a
 	return f
@@ -78,7 +81,7 @@ func (f *Follower) markRefused(rev int64, reason string) bool {
 	}
 	f.refused = rev
 	f.refusedReason = reason
-	if rev > f.revision {
+	if rev != f.revision {
 		f.revision = rev
 	}
 	return true
@@ -120,8 +123,6 @@ func (f *Follower) sleep(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// Load waits until the first snapshot is stored, retrying while the control
-// plane is down or has no config.
 func (f *Follower) Load(ctx context.Context) error {
 	base := f.baseDelay()
 	delay := base
@@ -134,16 +135,16 @@ func (f *Follower) Load(ctx context.Context) error {
 		res, err := f.fetch(ctx, after)
 		switch {
 		case err != nil:
-			f.log.Warn().Err(err).Msg("waiting for the control plane's config")
+			f.log.Warn("waiting for the control plane's config", "error_message", err.Error())
 		case res.unchanged:
 			delay = base
 			continue
 		case res.missing:
-			f.log.Warn().Msg("waiting for a config: the control plane has none yet; apply plat5.yml to it")
+			f.log.Warn("waiting for a config: the control plane has none yet; apply plat5.yml to it")
 		case res.snap != nil:
 			f.src.Store(res.snap)
 			f.markLoaded(res.revision)
-			f.log.Info().Int64("revision", res.revision).Int("kinds", len(res.snap.Kinds)).Msg("config loaded")
+			f.log.Info("config loaded", "revision", res.revision, "kinds", len(res.snap.Kinds))
 			return nil
 		case res.revision > 0:
 			if f.markRefused(res.revision, res.refuseReason) {
@@ -158,8 +159,6 @@ func (f *Follower) Load(ctx context.Context) error {
 	}
 }
 
-// Follow long-polls for changes until ctx ends. A snapshot identity can't use
-// is skipped, and the current one stays.
 func (f *Follower) Follow(ctx context.Context) {
 	base := f.baseDelay()
 	delay := base
@@ -177,7 +176,7 @@ func (f *Follower) Follow(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			f.log.Warn().Err(err).Msg("config poll failed; keeping current config")
+			f.log.Warn("config poll failed; keeping current config", "error_message", err.Error())
 			if !backoff() {
 				return
 			}
@@ -190,7 +189,7 @@ func (f *Follower) Follow(ctx context.Context) {
 		switch {
 		case res.missing:
 			f.revision = 0
-			f.log.Error().Msg("the control plane has no config; keeping current config")
+			f.log.Error("the control plane has no config; keeping current config")
 			if !backoff() {
 				return
 			}
@@ -198,7 +197,7 @@ func (f *Follower) Follow(ctx context.Context) {
 			delay = base
 			f.markLoaded(res.revision)
 			f.src.Store(res.snap)
-			f.log.Info().Int64("revision", res.revision).Int("kinds", len(res.snap.Kinds)).Msg("config reloaded")
+			f.log.Info("config reloaded", "revision", res.revision, "kinds", len(res.snap.Kinds))
 		case res.revision == 0:
 			if !backoff() {
 				return
@@ -235,9 +234,12 @@ func (f *Follower) fetch(ctx context.Context, after *int64) (fetched, error) {
 		return fetched{}, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
 		return fetched{}, err
+	}
+	if len(body) > maxBody {
+		return fetched{}, fmt.Errorf("control plane response exceeded %d bytes", maxBody)
 	}
 
 	switch resp.StatusCode {
@@ -252,12 +254,11 @@ func (f *Follower) fetch(ctx context.Context, after *int64) (fetched, error) {
 
 	snap, err := ParseWithAuthorizer(body, f.authorizer)
 	if err != nil {
-		// Move past it: the next change is still picked up.
 		var head struct {
 			Revision int64 `json:"revision"`
 		}
 		_ = json.Unmarshal(body, &head)
-		f.log.Error().Err(err).Int64("revision", head.Revision).Msg("config refused; keeping current config")
+		f.log.Error("config refused; keeping current config", "revision", head.Revision, "error_message", err.Error())
 		return fetched{revision: head.Revision, refuseReason: err.Error()}, nil
 	}
 	return fetched{revision: snap.Revision, snap: snap}, nil

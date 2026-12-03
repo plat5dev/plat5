@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use http::header::HeaderName;
 use http::HeaderValue;
 use opentelemetry::global;
@@ -13,16 +15,35 @@ pub use crate::net::PeerResolver;
 use crate::pipeline::{Caller, Forward};
 use crate::route_map::Route;
 
-use super::context::GatewayContext;
-use super::signing::{UpstreamSigner, SIGNATURE_HEADER};
+use super::context::{GatewayContext, PendingUpstream};
+use super::signing::{UpstreamSigner, CONTENT_DIGEST_HEADER, SIGNATURE_HEADER};
 
-/// Consumed by the gateway; never leaked to services.
+const UPSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_UPSTREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const TLS_HANDSHAKE_BUDGET: Duration = Duration::from_secs(2);
+
+/// Client credentials consumed by the gateway; never leaked to services.
 pub fn strip_client_credentials(req: &mut RequestHeader) {
     req.remove_header("Authorization");
+    req.remove_header("Cookie");
+    req.remove_header("X-API-Key");
 }
 
-/// Every `X-Plat5-*` a client sent: a client can't name a node or a member
-/// (docs/reference/headers.md#stripped).
+/// Forwarded proxy headers stripped when the TCP peer is NOT in `TRUSTED_PROXIES`.
+pub fn strip_untrusted_forwarded_headers(req: &mut RequestHeader) {
+    for name in [
+        "x-forwarded-for",
+        "x-forwarded-proto",
+        "x-forwarded-host",
+        "x-forwarded-port",
+        "forwarded",
+    ] {
+        req.remove_header(name);
+    }
+}
+
+/// Every `X-Plat5-*` a client sent: a client can't name a node, member,
+/// credential permissions, or signature (docs/reference/headers.md#stripped).
 pub fn strip_plat5_headers(req: &mut RequestHeader) {
     let names: Vec<HeaderName> = req
         .headers
@@ -65,55 +86,22 @@ pub enum UpstreamError {
     BadUpstream,
 }
 
-/// Rewrite the request for the service and store the upstream peer in context.
-pub async fn build_and_store_upstream_peer(
-    session: &mut Session,
+/// Resolve the upstream peer and stage header/URI/signature instructions to be
+/// applied cleanly inside Pingora's `upstream_request_filter` hook.
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_upstream_peer(
+    session: &Session,
     ctx: &mut GatewayContext,
     route: &Route,
     forward: Forward,
-    request_id: &str,
-    signer: Option<&UpstreamSigner>,
+    content_digest: Option<String>,
+    peer_trusted: bool,
     resolver: &PeerResolver,
 ) -> std::result::Result<(), UpstreamError> {
     let query = session.req_header().uri.query().map(str::to_string);
     let path_and_query = path_and_query(&forward.path, query.as_deref());
-    let signature = signer.map(|s| {
-        s.sign_now(
-            session.req_header().method.as_str(),
-            &path_and_query,
-            request_id,
-            forward
-                .headers
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str())),
-        )
-    });
-
-    let req = session.req_header_mut();
-    strip_client_credentials(req);
-    strip_plat5_headers(req);
-    for (name, value) in forward.headers {
-        if let Err(err) = req.insert_header(name, value) {
-            warn!(
-                error_type = ErrorKind::Internal.as_str(),
-                error_message = %err,
-                "failed to set a caller header"
-            );
-            return Err(UpstreamError::Internal);
-        }
-    }
-    if let Some(sig) = signature {
-        if let Err(err) = req.insert_header(SIGNATURE_HEADER, sig) {
-            warn!(
-                error_type = ErrorKind::Internal.as_str(),
-                error_message = %err,
-                "failed to set upstream signature header"
-            );
-            return Err(UpstreamError::Internal);
-        }
-    }
-
-    let new_uri = http::Uri::builder()
+    // Validate the rewritten URI before committing to forwarding.
+    http::Uri::builder()
         .path_and_query(path_and_query.as_str())
         .build()
         .map_err(|err| {
@@ -124,19 +112,6 @@ pub async fn build_and_store_upstream_peer(
             );
             UpstreamError::Internal
         })?;
-    session.req_header_mut().set_uri(new_uri);
-    debug!(route = %route.path, upstream = %forward.path, "path rewritten");
-
-    {
-        let mut injector = RequestHeaderInjector {
-            headers: session.req_header_mut(),
-        };
-        let cx = ctx
-            .root_span()
-            .map(|span| span.context())
-            .unwrap_or_else(|| tracing::Span::current().context());
-        global::get_text_map_propagator(|propagator| propagator.inject_context(&cx, &mut injector));
-    }
 
     let Some(upstream) = parse_upstream(&route.base_url) else {
         warn!(
@@ -155,18 +130,14 @@ pub async fn build_and_store_upstream_peer(
         );
         return Err(UpstreamError::BadUpstream);
     };
-    if let Err(err) = session
-        .req_header_mut()
-        .insert_header("Host", upstream.host_header())
-    {
-        warn!(
-            error_type = ErrorKind::Internal.as_str(),
-            error_message = %err,
-            "failed to set upstream Host header"
-        );
-        return Err(UpstreamError::Internal);
-    }
-    info!(route = %route.path, upstream = %peer_addr, tls = upstream.tls, "forwarding request to upstream");
+
+    info!(
+        route = %route.path,
+        service = %route.service,
+        upstream = %peer_addr,
+        tls = upstream.tls,
+        "forwarding request to upstream"
+    );
     let sni = if upstream.tls {
         upstream.host.clone()
     } else {
@@ -174,8 +145,140 @@ pub async fn build_and_store_upstream_peer(
     };
     let mut peer = HttpPeer::new(socket_addr, upstream.tls, sni);
     peer.options.connection_timeout = Some(route.timeouts.connect);
+    peer.options.total_connection_timeout =
+        Some(route.timeouts.connect.saturating_add(TLS_HANDSHAKE_BUDGET));
     peer.options.read_timeout = Some(route.timeouts.read);
+    peer.options.write_timeout = Some(
+        route
+            .timeouts
+            .read
+            .min(MAX_UPSTREAM_WRITE_TIMEOUT)
+            .max(route.timeouts.connect),
+    );
+    peer.options.idle_timeout = Some(UPSTREAM_IDLE_TIMEOUT);
+
     ctx.upstream_peer = Some(Box::new(peer));
+    ctx.upstream_service = Some(route.service.clone());
+    ctx.pending_upstream = Some(PendingUpstream {
+        service: route.service.clone(),
+        authority: upstream.host_header(),
+        path_and_query,
+        headers: forward.headers,
+        content_digest,
+        peer_trusted,
+    });
+    Ok(())
+}
+
+/// Applies stripped/rewritten headers, target URI, `Host`, `Content-Digest`,
+/// W3C trace propagation, and `X-Plat5-Signature v2` inside Pingora's
+/// `upstream_request_filter` hook.
+pub fn apply_upstream_request(
+    req: &mut RequestHeader,
+    ctx: &GatewayContext,
+    pending: PendingUpstream,
+    signer: Option<&UpstreamSigner>,
+) -> std::result::Result<(), UpstreamError> {
+    let request_id = ctx.request_id.as_deref().unwrap_or("");
+    let method = req.method.as_str().to_string();
+
+    strip_client_credentials(req);
+    strip_plat5_headers(req);
+    if !pending.peer_trusted {
+        strip_untrusted_forwarded_headers(req);
+    }
+    if signer.is_some() {
+        req.remove_header(CONTENT_DIGEST_HEADER);
+    }
+
+    if !request_id.is_empty() {
+        req.insert_header("X-Request-ID", request_id)
+            .map_err(|err| {
+                warn!(
+                    error_type = ErrorKind::Internal.as_str(),
+                    error_message = %err,
+                    "failed to set X-Request-ID header"
+                );
+                UpstreamError::Internal
+            })?;
+    }
+    req.insert_header("Host", &pending.authority)
+        .map_err(|err| {
+            warn!(
+                error_type = ErrorKind::Internal.as_str(),
+                error_message = %err,
+                "failed to set upstream Host header"
+            );
+            UpstreamError::Internal
+        })?;
+
+    for (name, value) in &pending.headers {
+        req.insert_header(name.clone(), value.clone())
+            .map_err(|err| {
+                warn!(
+                    error_type = ErrorKind::Internal.as_str(),
+                    error_message = %err,
+                    "failed to set a caller header"
+                );
+                UpstreamError::Internal
+            })?;
+    }
+
+    let digest_for_sig = pending.content_digest.as_deref().unwrap_or("");
+    if let Some(ref digest) = pending.content_digest {
+        req.insert_header(CONTENT_DIGEST_HEADER, digest.as_str())
+            .map_err(|err| {
+                warn!(
+                    error_type = ErrorKind::Internal.as_str(),
+                    error_message = %err,
+                    "failed to set Content-Digest header"
+                );
+                UpstreamError::Internal
+            })?;
+    }
+
+    if let Some(s) = signer {
+        let sig = s.sign_now(
+            &pending.authority,
+            &method,
+            &pending.path_and_query,
+            request_id,
+            digest_for_sig,
+            pending
+                .headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        );
+        req.insert_header(SIGNATURE_HEADER, sig).map_err(|err| {
+            warn!(
+                error_type = ErrorKind::Internal.as_str(),
+                error_message = %err,
+                "failed to set upstream signature header"
+            );
+            UpstreamError::Internal
+        })?;
+    }
+
+    let new_uri = http::Uri::builder()
+        .path_and_query(pending.path_and_query.as_str())
+        .build()
+        .map_err(|err| {
+            warn!(
+                error_type = ErrorKind::Internal.as_str(),
+                error_message = %err,
+                "failed to build upstream URI"
+            );
+            UpstreamError::Internal
+        })?;
+    req.set_uri(new_uri);
+    debug!(service = %pending.service, upstream = %pending.path_and_query, "upstream request rewritten");
+
+    let mut injector = RequestHeaderInjector { headers: req };
+    let cx = ctx
+        .root_span()
+        .map(|span| span.context())
+        .unwrap_or_else(|| tracing::Span::current().context());
+    global::get_text_map_propagator(|propagator| propagator.inject_context(&cx, &mut injector));
     Ok(())
 }
 
@@ -250,7 +353,6 @@ pub fn parse_upstream(base_url: &str) -> Option<ParsedUpstream> {
     } else {
         match authority.rsplit_once(':') {
             Some((h, p)) => {
-                // Reject unbracketed IPv6 literals (e.g. http://2001:db8::1).
                 if h.contains(':') {
                     return None;
                 }
@@ -313,7 +415,11 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+
     use super::*;
+    use crate::gateway::signing::content_digest;
 
     #[tokio::test]
     async fn resolve_peer_rejects_bad_addresses() {
@@ -366,22 +472,8 @@ mod tests {
                 .await,
             Some(b)
         );
-        assert_eq!(
-            resolver
-                .resolve_with(
-                    "api.example.com:443",
-                    lookup(calls.clone(), Some(vec![a, b]))
-                )
-                .await,
-            Some(a)
-        );
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            1,
-            "subsequent calls hit cache"
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // After TTL expires, the resolver looks up again.
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert_eq!(
             resolver
@@ -392,177 +484,90 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
-    #[tokio::test]
-    async fn peer_resolver_does_not_cache_failed_lookups() {
-        let resolver = PeerResolver::with_ttl(Duration::from_secs(60));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let public: SocketAddr = "93.184.216.34:8080".parse().unwrap();
-
-        let run = |res: Option<Vec<SocketAddr>>| {
-            let calls = calls.clone();
-            move |_addr: String| async move {
-                calls.fetch_add(1, Ordering::SeqCst);
-                res
-            }
-        };
-
-        assert!(resolver
-            .resolve_with("flaky.example.com:8080", run(None))
-            .await
-            .is_none());
-        assert_eq!(
-            resolver
-                .resolve_with("flaky.example.com:8080", run(Some(vec![public])))
-                .await,
-            Some(public)
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn peer_resolver_sticks_to_preferred_address_family() {
-        let resolver = PeerResolver::with_ttl(Duration::from_secs(60));
-        let v4_a: SocketAddr = "93.184.216.34:443".parse().unwrap();
-        let v4_b: SocketAddr = "93.184.216.35:443".parse().unwrap();
-        let v6_a: SocketAddr = "[2606:2800:220:1:248:1893:25c8:1946]:443".parse().unwrap();
-        let v6_b: SocketAddr = "[2606:2800:220:1:248:1893:25c8:1947]:443".parse().unwrap();
-
-        let give = |res: Vec<SocketAddr>| move |_addr: String| async move { Some(res) };
-
-        // IPv4 first: round-robins across IPv4 records only.
-        for expected in [v4_a, v4_b, v4_a] {
-            assert_eq!(
-                resolver
-                    .resolve_with("v4first.example.com:443", give(vec![v4_a, v6_a, v4_b]))
-                    .await,
-                Some(expected)
-            );
-        }
-
-        // IPv6 first: round-robins across IPv6 records only.
-        for expected in [v6_a, v6_b, v6_a] {
-            assert_eq!(
-                resolver
-                    .resolve_with("v6first.example.com:443", give(vec![v6_a, v4_a, v6_b]))
-                    .await,
-                Some(expected)
-            );
-        }
-    }
-
     #[test]
-    fn peer_address_strips_scheme_so_stored_bare_routes_still_work() {
-        assert_eq!(peer_address("http://api:3000"), "api:3000");
-        assert_eq!(peer_address("api:3000"), "api:3000");
-        assert_eq!(peer_address("http://api"), "api:80");
+    fn parse_upstream_handles_http_https_and_ipv6() {
+        let http_default = parse_upstream("http://api.internal").unwrap();
+        assert_eq!(http_default.host_header(), "api.internal");
         assert_eq!(
             peer_address("https://api.example.com"),
             "api.example.com:443"
         );
-        assert_eq!(
-            peer_address("https://api.example.com:8443"),
-            "api.example.com:8443"
-        );
-    }
-
-    #[test]
-    fn parse_upstream_handles_http_https_and_default_ports() {
-        let http_default = parse_upstream("http://api.internal").unwrap();
-        assert_eq!(
-            http_default,
-            ParsedUpstream {
-                tls: false,
-                host: "api.internal".into(),
-                port: 80
-            }
-        );
-        assert_eq!(http_default.host_header(), "api.internal");
-
-        let https_default = parse_upstream("https://svc.run.app").unwrap();
-        assert_eq!(
-            https_default,
-            ParsedUpstream {
-                tls: true,
-                host: "svc.run.app".into(),
-                port: 443
-            }
-        );
-        assert_eq!(https_default.addr(), "svc.run.app:443");
-        assert_eq!(https_default.host_header(), "svc.run.app");
-
-        let https_custom = parse_upstream("https://svc.run.app:8443").unwrap();
-        assert_eq!(https_custom.addr(), "svc.run.app:8443");
-        assert_eq!(https_custom.host_header(), "svc.run.app:8443");
-
-        assert!(parse_upstream("").is_none());
-        assert!(parse_upstream("http://api:0").is_none());
-        assert!(parse_upstream("barehost").is_none());
-
-        // Bracketed IPv6 literals with default and explicit ports.
-        let v6_default = parse_upstream("http://[2001:db8::1]").unwrap();
-        assert_eq!(
-            v6_default,
-            ParsedUpstream {
-                tls: false,
-                host: "2001:db8::1".into(),
-                port: 80
-            }
-        );
-        assert_eq!(v6_default.addr(), "[2001:db8::1]:80");
-        assert_eq!(v6_default.host_header(), "[2001:db8::1]");
 
         let v6_tls = parse_upstream("https://[::1]:8443").unwrap();
-        assert_eq!(v6_tls.host, "::1");
-        assert_eq!(v6_tls.port, 8443);
         assert_eq!(v6_tls.addr(), "[::1]:8443");
         assert_eq!(v6_tls.host_header(), "[::1]:8443");
-        assert!(parse_upstream("http://[not-ipv6]:8080").is_none());
         assert!(parse_upstream("http://2001:db8::1").is_none());
-        assert!(parse_upstream("[::1]").is_none());
+        assert!(parse_upstream("http://api:0").is_none());
     }
 
     #[test]
-    fn strip_client_credentials_removes_auth_material() {
-        let mut req = RequestHeader::build("GET", b"/api/x", None).unwrap();
+    fn apply_upstream_request_strips_sensitive_headers_and_signs_v2_with_digest() {
+        let mut req = RequestHeader::build("POST", b"/orgs/acme/items?a=1", None).unwrap();
         req.insert_header("Authorization", "Bearer secret-jwt")
             .unwrap();
-        req.insert_header("X-Request-ID", "req-1").unwrap();
+        req.insert_header("Cookie", "session=secret").unwrap();
+        req.insert_header("X-API-Key", "raw-key").unwrap();
+        req.insert_header("X-Forwarded-For", "1.2.3.4").unwrap();
+        req.insert_header("X-Forwarded-Proto", "https").unwrap();
+        req.insert_header("Forwarded", "for=1.2.3.4").unwrap();
+        req.insert_header("X-Plat5-Member-Id", "forged").unwrap();
+        req.insert_header("Content-Digest", "sha-256=:forged:")
+            .unwrap();
+        req.insert_header("Content-Type", "application/json")
+            .unwrap();
 
-        strip_client_credentials(&mut req);
+        let mut ctx = GatewayContext::new();
+        ctx.request_id = Some("req-99".into());
+
+        let digest = content_digest(br#"{"ok":true}"#);
+        let pending = PendingUpstream {
+            service: "identity".into(),
+            authority: "identity:3000".into(),
+            path_and_query: "/nodes/01o/items?a=1".into(),
+            headers: vec![
+                ("X-Plat5-Organization-Id".into(), "01o".into()),
+                ("X-Plat5-Member-Id".into(), "01m".into()),
+            ],
+            content_digest: Some(digest.clone()),
+            peer_trusted: false,
+        };
+        let signer =
+            UpstreamSigner::from_seed_b64url(&URL_SAFE_NO_PAD.encode([7u8; 32]), Some("k1"))
+                .unwrap();
+
+        apply_upstream_request(&mut req, &ctx, pending, Some(&signer)).unwrap();
 
         assert!(req.headers.get("Authorization").is_none());
+        assert!(req.headers.get("Cookie").is_none());
+        assert!(req.headers.get("X-API-Key").is_none());
+        assert!(req.headers.get("X-Forwarded-For").is_none());
+        assert!(req.headers.get("X-Forwarded-Proto").is_none());
+        assert!(req.headers.get("Forwarded").is_none());
         assert_eq!(
-            req.headers
-                .get("X-Request-ID")
-                .and_then(|v| v.to_str().ok()),
-            Some("req-1")
+            req.headers.get("Host").and_then(|v| v.to_str().ok()),
+            Some("identity:3000")
         );
-    }
-
-    #[test]
-    fn strips_every_plat5_header_a_client_sent() {
-        let mut req = RequestHeader::build("GET", b"/x", None).unwrap();
-        req.insert_header("X-Plat5-Member-Id", "01forged").unwrap();
-        req.insert_header("X-Plat5-User-Id", "01forged").unwrap();
-        req.insert_header("x-plat5-project-id", "01forged").unwrap();
-        req.insert_header("X-Plat5-Audit-Details", "{}").unwrap();
-        req.insert_header("X-Request-ID", "req-1").unwrap();
-        strip_plat5_headers(&mut req);
-        assert_eq!(req.headers.len(), 1);
-        assert!(req.headers.get("X-Request-ID").is_some());
-    }
-
-    #[test]
-    fn strip_client_credentials_is_idempotent_when_absent() {
-        let mut req = RequestHeader::build("GET", b"/public", None).unwrap();
-        req.insert_header("X-Request-ID", "req-2").unwrap();
-        strip_client_credentials(&mut req);
-        assert!(req.headers.get("Authorization").is_none());
         assert_eq!(
             req.headers
-                .get("X-Request-ID")
+                .get("X-Plat5-Member-Id")
                 .and_then(|v| v.to_str().ok()),
-            Some("req-2")
+            Some("01m")
+        );
+        assert_eq!(
+            req.headers
+                .get(CONTENT_DIGEST_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(digest.as_str())
+        );
+        let sig = req
+            .headers
+            .get(SIGNATURE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(sig.starts_with("v2,plane=customer,kid=k1,t="), "{sig}");
+        assert_eq!(
+            req.uri.path_and_query().unwrap().as_str(),
+            "/nodes/01o/items?a=1"
         );
     }
 

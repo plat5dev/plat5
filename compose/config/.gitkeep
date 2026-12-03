@@ -1,0 +1,2 @@
+# Keep this directory so ./config:/etc/plat5:ro mounts cleanly in docker-compose.prod.yml.
+# Place idp.yml, control-plane-auth.yml, or private CA bundles here (do not commit secrets).

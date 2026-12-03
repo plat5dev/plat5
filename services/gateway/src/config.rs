@@ -35,7 +35,9 @@ const SINGLE_ISSUER_ENV_VARS: &[&str] = &[
     "AUTH_EMAIL_VERIFIED_CLAIM",
     "AUTH_TRUST_EMAIL_CLAIM",
     "AUTH_SCOPE_CLAIM",
+    "AUTH_ALLOWED_TYP",
 ];
+const MAX_IDP_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Process configuration loaded from environment (docs/reference/env.md#gateway).
 #[derive(Clone, Debug)]
@@ -152,10 +154,19 @@ impl GatewayConfig {
             env::var("AUTHORIZER_NEGATIVE_CACHE_TTL").ok().as_deref(),
         )?;
 
+        let port = env::var("PORT").unwrap_or_else(|_| DEFAULT_PORT.to_string());
+        let internal_port =
+            env::var("INTERNAL_PORT").unwrap_or_else(|_| DEFAULT_INTERNAL_PORT.to_string());
+        if port.trim() == internal_port.trim() {
+            return Err(GatewayConfigError::Invalid {
+                key: "INTERNAL_PORT",
+                message: format!("must differ from PORT ({port})"),
+            });
+        }
+
         Ok(Self {
-            port: env::var("PORT").unwrap_or_else(|_| DEFAULT_PORT.to_string()),
-            internal_port: env::var("INTERNAL_PORT")
-                .unwrap_or_else(|_| DEFAULT_INTERNAL_PORT.to_string()),
+            port,
+            internal_port,
             control_plane_url,
             valkey_url,
             valkey_key_prefix,
@@ -202,6 +213,16 @@ fn load_issuers_from_env() -> Result<Vec<IssuerConfig>, GatewayConfigError> {
                     });
                 }
             }
+        }
+        let meta = fs::metadata(&path).map_err(|e| GatewayConfigError::Invalid {
+            key: "IDP_CONFIG_FILE",
+            message: format!("stat {path:?}: {e}"),
+        })?;
+        if meta.len() > MAX_IDP_CONFIG_FILE_BYTES {
+            return Err(GatewayConfigError::Invalid {
+                key: "IDP_CONFIG_FILE",
+                message: format!("file exceeds {MAX_IDP_CONFIG_FILE_BYTES} bytes"),
+            });
         }
         let raw = fs::read_to_string(&path).map_err(|e| GatewayConfigError::Invalid {
             key: "IDP_CONFIG_FILE",
@@ -299,6 +320,7 @@ fn load_issuers_from_env() -> Result<Vec<IssuerConfig>, GatewayConfigError> {
         }
     };
     let scope_claim = parse_scope_claim(env::var("AUTH_SCOPE_CLAIM").ok().as_deref())?;
+    let allowed_typ = parse_allowed_typ_env(env::var("AUTH_ALLOWED_TYP").ok().as_deref())?;
 
     Ok(vec![IssuerConfig {
         name: "default".to_string(),
@@ -311,6 +333,7 @@ fn load_issuers_from_env() -> Result<Vec<IssuerConfig>, GatewayConfigError> {
         email_verified_claim,
         trust_email_claim,
         scope_claim,
+        allowed_typ,
         policy_claims: BTreeMap::new(),
     }])
 }
@@ -341,6 +364,8 @@ struct IssuerDoc {
     trust_email_claim: bool,
     #[serde(default)]
     scope_claim: Option<String>,
+    #[serde(default)]
+    allowed_typ: Option<Vec<String>>,
     #[serde(default)]
     policy_claims: BTreeMap<String, String>,
 }
@@ -481,6 +506,13 @@ pub fn parse_idp_config(raw: &str) -> Result<Vec<IssuerConfig>, GatewayConfigErr
             }
         };
 
+        let allowed_typ = match item.allowed_typ {
+            None => None,
+            Some(list) => {
+                Some(validate_allowed_typ(list, &format!("{prefix}.allowed_typ")).map_err(err)?)
+            }
+        };
+
         if item.policy_claims.len() > 32 {
             return Err(err(format!(
                 "{prefix}.policy_claims allows at most 32 mappings"
@@ -505,6 +537,7 @@ pub fn parse_idp_config(raw: &str) -> Result<Vec<IssuerConfig>, GatewayConfigErr
             email_verified_claim,
             trust_email_claim: item.trust_email_claim,
             scope_claim,
+            allowed_typ,
             policy_claims: item.policy_claims,
         });
     }
@@ -591,6 +624,49 @@ fn parse_scope_claim(raw: Option<&str>) -> Result<Option<String>, GatewayConfigE
         });
     }
     Ok(Some(val.to_string()))
+}
+
+fn parse_allowed_typ_env(raw: Option<&str>) -> Result<Option<Vec<String>>, GatewayConfigError> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let items: Vec<String> = val
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    validate_allowed_typ(items, "AUTH_ALLOWED_TYP")
+        .map(Some)
+        .map_err(|message| GatewayConfigError::Invalid {
+            key: "AUTH_ALLOWED_TYP",
+            message,
+        })
+}
+
+fn validate_allowed_typ(items: Vec<String>, label: &str) -> Result<Vec<String>, String> {
+    if items.is_empty() || items.len() > 16 {
+        return Err(format!("{label} must contain between 1 and 16 entries"));
+    }
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for raw in items {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || !trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        {
+            return Err(format!(
+                "{label} entries must be 1..64 visible ASCII characters"
+            ));
+        }
+        let norm = crate::auth::jwt::normalize_typ(trimmed);
+        if !seen.insert(norm.clone()) {
+            return Err(format!("{label} contains duplicate {trimmed:?}"));
+        }
+        out.push(norm);
+    }
+    Ok(out)
 }
 
 fn base_url(raw: String) -> String {
@@ -871,8 +947,10 @@ fn parse_upstream_signer(
     key_raw: Option<&str>,
     kid_raw: Option<&str>,
 ) -> Result<Option<UpstreamSigner>, GatewayConfigError> {
-    let Some(seed) = key_raw else {
-        if kid_raw.is_some() {
+    let key = key_raw.map(str::trim).filter(|s| !s.is_empty());
+    let kid = kid_raw.map(str::trim).filter(|s| !s.is_empty());
+    let Some(seed) = key else {
+        if kid.is_some() {
             return Err(GatewayConfigError::Invalid {
                 key: "UPSTREAM_SIGNING_KEY_ID",
                 message: "cannot be set without UPSTREAM_SIGNING_KEY".to_string(),
@@ -880,21 +958,15 @@ fn parse_upstream_signer(
         }
         return Ok(None);
     };
-    if seed.trim().is_empty() {
-        return Err(GatewayConfigError::Invalid {
-            key: "UPSTREAM_SIGNING_KEY",
-            message: "must not be empty when set".to_string(),
-        });
-    }
-    if let Some(kid) = kid_raw {
-        if let Err(message) = crate::gateway::signing::validate_kid(kid.trim()) {
+    if let Some(kid_val) = kid {
+        if let Err(message) = crate::gateway::signing::validate_kid(kid_val) {
             return Err(GatewayConfigError::Invalid {
                 key: "UPSTREAM_SIGNING_KEY_ID",
                 message,
             });
         }
     }
-    UpstreamSigner::from_seed_b64url(seed, kid_raw)
+    UpstreamSigner::from_seed_b64url(seed, kid)
         .map(Some)
         .map_err(|message| GatewayConfigError::Invalid {
             key: "UPSTREAM_SIGNING_KEY",
@@ -1150,6 +1222,46 @@ issuers:
     audiences: [api]
 "#;
         assert!(parse_idp_config(dup_issuer).is_err());
+
+        let with_typ = r#"
+issuers:
+  - name: okta
+    issuer: https://okta.example.com
+    audiences: [api]
+    allowed_typ: [application/at+jwt, JWT]
+"#;
+        let parsed = parse_idp_config(with_typ).unwrap();
+        assert_eq!(
+            parsed[0].allowed_typ.as_deref(),
+            Some(&["at+jwt".to_string(), "jwt".to_string()][..])
+        );
+
+        let dup_typ = r#"
+issuers:
+  - name: okta
+    issuer: https://okta.example.com
+    audiences: [api]
+    allowed_typ: [at+jwt, application/AT+JWT]
+"#;
+        assert!(parse_idp_config(dup_typ).is_err());
+
+        let empty_typ = r#"
+issuers:
+  - name: okta
+    issuer: https://okta.example.com
+    audiences: [api]
+    allowed_typ: []
+"#;
+        assert!(parse_idp_config(empty_typ).is_err());
+
+        assert_eq!(parse_allowed_typ_env(None).unwrap(), None);
+        assert_eq!(parse_allowed_typ_env(Some("  ")).unwrap(), None);
+        assert_eq!(
+            parse_allowed_typ_env(Some("application/at+jwt, JWT")).unwrap(),
+            Some(vec!["at+jwt".to_string(), "jwt".to_string()])
+        );
+        assert!(parse_allowed_typ_env(Some("at+jwt, at+jwt")).is_err());
+        assert!(parse_allowed_typ_env(Some("bad typ")).is_err());
     }
 
     #[test]
@@ -1269,9 +1381,10 @@ issuers:
 
         let valid_seed = URL_SAFE_NO_PAD.encode([9u8; 32]);
         assert!(parse_upstream_signer(None, None).unwrap().is_none());
+        assert!(parse_upstream_signer(Some(""), Some("")).unwrap().is_none());
+        assert!(parse_upstream_signer(Some("   "), None).unwrap().is_none());
         assert!(parse_upstream_signer(None, Some("k-1")).is_err());
-        assert!(parse_upstream_signer(Some(""), None).is_err());
-        assert!(parse_upstream_signer(Some("   "), None).is_err());
+        assert!(parse_upstream_signer(Some(""), Some("k-1")).is_err());
         assert!(parse_upstream_signer(Some("not-valid"), None).is_err());
         assert!(parse_upstream_signer(Some(&valid_seed), Some("bad kid")).is_err());
 
@@ -1280,7 +1393,7 @@ issuers:
             .unwrap();
         assert_eq!(signer.kid(), "k-2026");
 
-        let default_signer = parse_upstream_signer(Some(&valid_seed), None)
+        let default_signer = parse_upstream_signer(Some(&valid_seed), Some(""))
             .unwrap()
             .unwrap();
         assert_eq!(default_signer.kid().len(), 16);

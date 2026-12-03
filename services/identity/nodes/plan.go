@@ -32,14 +32,15 @@ type PlanCounts struct {
 	Kinds map[string]KindCount `json:"kinds"`
 }
 
-// PlanCounts counts each kind's nodes, in one snapshot.
+// PlanCounts counts each kind's nodes in one repeatable-read snapshot using a
+// bounded sample query (avoiding full-table array_agg materialization).
 func (s *Store) PlanCounts(ctx context.Context, req PlanRequest) (*PlanCounts, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "plan_counts", 4*dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
 
 	if slices.Contains(req.Kinds, "") {
-		return nil, op.Expected("invalid", errors.FieldError("kinds", errors.FallbackValidation))
+		return nil, op.Expected("invalid", errors.FieldError("kinds", "Kind names must not be empty."))
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
@@ -52,8 +53,14 @@ func (s *Store) PlanCounts(ctx context.Context, req PlanRequest) (*PlanCounts, e
 		c := KindCount{Sample: []string{}}
 		var sample []string
 		if err := tx.QueryRow(ctx, `
-			SELECT count(*), COALESCE((array_agg(id ORDER BY status <> 'active', id))[1:$2], '{}')
-			FROM nodes WHERE kind = $1 AND status <> 'purged'
+			SELECT
+				(SELECT count(*) FROM nodes WHERE kind = $1 AND status <> 'purged'),
+				ARRAY(
+					SELECT id FROM nodes
+					WHERE kind = $1 AND status <> 'purged'
+					ORDER BY (status <> 'active'), id
+					LIMIT $2
+				)
 		`, kind, planSample).Scan(&c.Nodes, &sample); err != nil {
 			return nil, op.Fail(err)
 		}
@@ -73,7 +80,7 @@ func (h *Handler) MountInternal(r fiber.Router) {
 
 func (h *Handler) PlanCounts(c fiber.Ctx) error {
 	var req PlanRequest
-	if err := httpx.Body(c, &req); err != nil {
+	if err := httpx.InternalBody(c, &req); err != nil {
 		return err
 	}
 	out, err := h.store.PlanCounts(c.Context(), req)

@@ -3,6 +3,8 @@ package events
 import (
 	"encoding/json"
 	"time"
+
+	"github.com/plat5dev/plat5/internal/svc/feedhead"
 )
 
 // Event origin (Contract 7: two-tier audit).
@@ -37,10 +39,7 @@ const (
 	ActorSupport = "support"
 )
 
-// Actor identifies who performed the audited action. On a kind route Type is
-// "member" and MemberID is set; on a user route Type is "user" and UserID is
-// set; service outbox events may also record "system" or "support" actors with
-// an optional opaque Ref (worker name, job id, sanitized ticket reference).
+// Actor identifies who performed the audited action.
 type Actor struct {
 	Type     string  `json:"type"`
 	MemberID *string `json:"member_id"`
@@ -56,9 +55,7 @@ type Node struct {
 	ID   string `json:"id"`
 }
 
-// Intent is the immutable core of an audit event (what the gateway knew before
-// forwarding, or the event metadata submitted by a service outbox).
-// RootID is Nodes[0].ID, nil on a user route or a nodeless service event.
+// Intent is the immutable core of an audit event.
 type Intent struct {
 	Source         string
 	RequestID      *string
@@ -76,16 +73,8 @@ type Intent struct {
 	UserAgent      *string
 }
 
-// Outcome is how the request ended. Status is nil when the client was gone
-// before an answer or for service outbox events (outcome = "recorded").
-// Details is nil for null.
-//
-// CreatedID is the id a create produced. NamedNodeIDs and NamedMemberID are the
-// chain a user route changed and the member in it: they add the event to
-// each named node's log.
+// Outcome is how the request ended.
 type Outcome struct {
-	// EventOccurredAt is an optional hint matching the intent's occurred_at,
-	// used to prune ApplyOutcome to a single monthly partition.
 	EventOccurredAt *time.Time
 	Outcome         string
 	Status          *int
@@ -97,15 +86,19 @@ type Outcome struct {
 
 type Event struct {
 	ID           string
-	FinalizedSeq *int64
+	ExportCursor feedhead.Cursor
 	Intent
 	Outcome
 }
 
-// Filter is one log's list query. Log is the log's key: a node id, or
-// UserLog(user id). NodeRead is a node's log, where a user route's event
-// shows its named member as the actor and no user id. Empty strings and nil
-// pointers do not filter.
+// ExportStatus captures the current visible export head and pruning watermark.
+type ExportStatus struct {
+	Head          feedhead.Cursor
+	PrunedCursor  feedhead.Cursor
+	PrunedThrough *time.Time
+}
+
+// Filter is one log's list query.
 type Filter struct {
 	Log            string
 	NodeRead       bool

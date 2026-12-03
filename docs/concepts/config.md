@@ -21,12 +21,12 @@ The control plane holds the deployment's typed, deployment-wide state that chang
 
 | Document | Read by | Contract |
 |----------|---------|----------|
-| Settings: `deletion_grace`, `reserved_slugs`, `policy_claims`, `permission_separator`, `defaults` | identity, gateway | [settings](../reference/config/settings.md) |
-| `kinds` | gateway, identity | [kinds](../reference/config/kinds.md) |
-| `roles`, `creator_role`, `custom_roles` | identity | [roles](../reference/config/roles.md) |
-| `authorizer` | gateway, identity | [authorizer](../reference/config/authorizer.md) |
-| `rate_limits` | gateway | [rate limits](../reference/config/rate-limits.md) |
-| Built-in `identity` and `audit` | gateway | [built-in services](../reference/config/builtin-services.md) |
+| Settings: `deletion_grace`, `reserved_slugs`, `policy_claims`, `permission_separator`, `defaults` | identity, gateway | [settings](../reference/config/plat5-yml.md#settings) |
+| `kinds` | gateway, identity | [kinds](../reference/config/plat5-yml.md#kinds) |
+| `roles`, `creator_role`, `custom_roles` | identity | [roles](../reference/config/plat5-yml.md#roles) |
+| `authorizer` | gateway, identity | [authorizer](../reference/config/plat5-yml.md#authorizer) |
+| `rate_limits` | gateway | [rate limits](../reference/config/plat5-yml.md#rate-limits) |
+| Built-in `identity` and `audit` | gateway | [built-in services](../reference/config/plat5-yml.md#built-in-services) |
 | `services` | gateway, operator (`GET /internal/services`) | [services](../reference/config/services.md) |
 
 Each document has a published schema ([below](#schema)), and the [rules at apply](#validation-at-apply) check them together. There is no free-form key. `kinds` is required, and the config must specify at least one of `roles` + `creator_role` or `authorizer` (`roles` only for built-in RBAC, `authorizer` + `roles` for an external AuthZEN PDP with Plat5-stored role bindings, or `authorizer` without `roles` for a standalone external AuthZEN PDP). Everything else is optional.
@@ -67,7 +67,7 @@ services:
 
 The config is parsed strictly at apply and dry run: any unknown key is **422**. Historical revisions returned by `GET /config` and `GET /revisions/{rev}` are returned as stored so operators can still inspect or roll back revisions written by an older version.
 
-Identity's and audit's public routes are declared via top-level `identity:` and `audit:` (`true`, `false`, or an options object with `url`, `timeouts`, `max_body_bytes`, `exclude`, and `overrides`) and expanded natively by the control plane at plan/apply time. Any `(method, path)` declared in your own `services:` automatically takes precedence over the matching built-in route ([built-in services](../reference/config/builtin-services.md)).
+Identity's and audit's public routes are declared via top-level `identity:` and `audit:` (`true`, `false`, or an options object with `url`, `timeouts`, `max_body_bytes`, `exclude`, and `overrides`) and expanded natively by the control plane at plan/apply time. Any `(method, path)` declared in your own `services:` automatically takes precedence over the matching built-in route ([built-in services](../reference/config/plat5-yml.md#built-in-services)).
 
 ## Validation at apply
 
@@ -199,10 +199,10 @@ The gateway and identity long-poll the control plane's feeds ([`reference/api/in
 | Control plane down | Keeps serving the last snapshot | Keeps serving the last snapshot |
 | A snapshot it can't parse or build | Keeps the current one, logs, counts it, and reports the refusal and its reason on its next poll | Keeps the current one, logs, moves its cursor past it, and reports the refusal and its reason on its next poll |
 
-Each gateway and identity replica reports the revision it loaded, or the one it refused and why, on every long poll, so the control plane knows where each replica stands ([`reference/api/control-plane.md`](../reference/api/control-plane.md#status)).
+Each gateway and identity replica reports the revision it loaded, or the one it refused and why, on every long poll, so the control plane knows where each replica stands ([`reference/api/control-plane.md`](../reference/api/control-plane.md#reader-status)).
 
 A reader never treats "nothing loaded" as an empty state: no routes would answer **404** for everything, and no roles would grant nothing to everyone.
 
 ## Upgrading
 
-Upgrade the gateway with or before the control plane, then plan and apply. A new control plane serves the stored bodies as they are, so nothing changes for readers until then. A plan on unchanged config shows what the new version expands differently; an empty plan writes nothing. A body a newer control plane writes can be one an older gateway can't build: that gateway refuses it, keeps its last snapshot, and reports why, until it's upgraded. Steps: [deploy](../guides/deploy.md#pins).
+Upgrade the gateway with or before the control plane, then plan and apply. A new control plane serves the stored bodies as they are, so nothing changes for readers until then. A plan on unchanged config shows what the new version expands differently; an empty plan writes nothing. A body a newer control plane writes can be one an older gateway can't build: that gateway refuses it, keeps its last snapshot, and reports why, until it's upgraded. Steps: [rolling upgrades and rollbacks](../guides/deploy.md#rolling-upgrades-and-rollbacks).

@@ -12,14 +12,13 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 
-	"github.com/plat5dev/plat5/audit/errors"
+	"github.com/plat5dev/plat5/audit/internal/httpx"
+	"github.com/plat5dev/plat5/internal/svc/apierr/fibererr"
 )
 
 // Audit's expanded routes, as the control plane feeds them to the gateway,
 // against audit: every upstream is served with the ids the gateway fills,
-// and each read returns its log. The fixture's tree is organization, project,
-// environment, one parent each (control-plane/fixtures/catalog). Permissions
-// are decided by admit and the gateway, and tested there.
+// and each read returns its log.
 
 const gatewayFeed = "../../control-plane/fixtures/catalog/gateway-feed.json"
 
@@ -55,12 +54,11 @@ func auditRoutes(t *testing.T) []feedRoute {
 
 func TestFeedEveryAuditUpstreamIsServed(t *testing.T) {
 	s, _ := newTestStore(t)
-	h := &Handler{store: s}
-	app := fiber.New(fiber.Config{ErrorHandler: errors.FiberErrorHandler})
+	h := NewHandler(s, LongPollWait)
+	app := fiber.New(fiber.Config{ErrorHandler: fibererr.Handler(httpx.MaxBodyBytes)})
 	h.MountPublic(app)
 	h.MountInternal(app.Group("/internal"))
 
-	// The ids the gateway fills: each chain node's, and the caller's user id.
 	ids := map[string]string{
 		"organization": "01jbw0rg000000000000000000",
 		"project":      "01jbx0pr000000000000000000",
@@ -71,7 +69,7 @@ func TestFeedEveryAuditUpstreamIsServed(t *testing.T) {
 	org := Node{"organization", ids["organization"]}
 	project := Node{"project", ids["project"]}
 	env := Node{"environment", ids["environment"]}
-	at := time.Now().Format(time.RFC3339Nano)
+	at := time.Now().UTC().Format(time.RFC3339Nano)
 
 	put := func(requestID, body string) {
 		t.Helper()
@@ -93,14 +91,12 @@ func TestFeedEveryAuditUpstreamIsServed(t *testing.T) {
 			at, nodes, member, extra)
 	}
 
-	// The person creates the org on a user route; the service names it.
 	put("create-org", fmt.Sprintf(`{"occurred_at": %q, "nodes": [],
 		"actor": {"type": "user", "member_id": null, "user_id": %q, "auth_type": "jwt", "key_id": null},
 		"service": "identity", "method": "POST", "route": "/orgs", "params": {}, "ip": "203.0.113.7", "user_agent": null}`,
 		at, ids["user"]))
 	patch("create-org", fmt.Sprintf(`{"outcome": "responded", "status": 201, "details": null, "created_id": %q,
 		"named_node_ids": [%q], "named_member_id": %q}`, org.ID, org.ID, member))
-	// A project created on the org, then events on each node, and a refusal.
 	put("create-project", treeIntent([]Node{org}, ""))
 	patch("create-project", fmt.Sprintf(`{"outcome": "responded", "status": 201, "details": null, "created_id": %q}`, project.ID))
 	put("on-org", treeIntent([]Node{org}, ""))
@@ -138,8 +134,6 @@ func TestFeedEveryAuditUpstreamIsServed(t *testing.T) {
 		var got []string
 		for _, e := range resp.AuditEvents {
 			got = append(got, e.RequestID)
-			// In a node's read the actor is the member; a user id stays in
-			// the person's own log.
 			mine := r.Scope == "user"
 			if (e.Actor.UserID != nil) != mine || (e.Actor.MemberID != nil) == mine {
 				t.Fatalf("%s: %s's actor is %+v", r.Path, e.RequestID, e.Actor)

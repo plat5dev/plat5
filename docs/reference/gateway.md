@@ -57,7 +57,7 @@ Controlled by `RATE_LIMIT_ENABLED` (default `true`). When enabled, counters live
 
 When `RATE_LIMIT_ENABLED=false`, `VALKEY_URL` is ignored, Valkey need not run, and configured rate limits (including the failed-auth IP limiter) are skipped. The gateway logs the mode at boot.
 
-Policies and buckets: [rate limits](config/rate-limits.md).
+Policies and buckets: [rate limits](config/plat5-yml.md#rate-limits).
 
 | | |
 |--|--|
@@ -135,7 +135,7 @@ TLS terminates at the edge or load balancer, not the gateway. Services behind th
 
 ## Outbound authorizer
 
-When top-level `authorizer` is configured (standalone or combined with Plat5-stored `roles`; [`reference/config/authorizer.md`](config/authorizer.md)), every permission-gated kind route consults that external OpenID AuthZEN 1.0 PDP (using the route's `resource: { type, id }` template when set, or the route's target node). Decisions fail closed (**503** on timeout/error), respect credential scope narrowing, and batch into one `/access/v1/evaluations` call during `POST /access/routes`. `AUTHORIZER_CACHE_TTL` and `AUTHORIZER_NEGATIVE_CACHE_TTL` control response caching (`0s` by default for immediate consistency).
+When top-level `authorizer` is configured (standalone or combined with Plat5-stored `roles`; [`plat5.yml` authorizer](config/plat5-yml.md#authorizer)), every permission-gated kind route consults that external OpenID AuthZEN 1.0 PDP (using the route's `resource: { type, id }` template when set, or the route's target node). Decisions fail closed (**503** on timeout/error), respect credential scope narrowing, and batch into one `/access/v1/evaluations` call during `POST /access/routes`. `AUTHORIZER_CACHE_TTL` and `AUTHORIZER_NEGATIVE_CACHE_TTL` control response caching (`0s` by default for immediate consistency).
 
 ## CORS
 
@@ -179,4 +179,4 @@ The gateway binds its internal health/metrics port immediately at boot so orches
 | Upstream unreachable, timed out, or failing mid-proxy | **502** `SERVICE_UNAVAILABLE` |
 | Path param `.` / `..` or containing `/` / `?` / `#` | `INVALID_REQUEST` (400) |
 
-All use the Plat5 error envelope ([`reference/errors.md`](errors.md)).
+All use the Plat5 error envelope ([error responses](standards.md#error-responses)).

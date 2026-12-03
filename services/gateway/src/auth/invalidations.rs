@@ -2,16 +2,19 @@
 //! (`GET /internal/admit-invalidations`, docs/reference/api/internal.md#admit-invalidations).
 //!
 //! Instead of reverse-indexing `AdmitCache`'s blake3 keys, each cached positive
-//! admit entry records `(global_gen, seq, config_revision)` and is checked in
+//! admit entry records `(global_gen, cursor, config_revision)` and is checked in
 //! O(1) against TTL-bounded epoch maps (`key`, `user`, `member`, `root`) plus
-//! `global_gen` (for resets / DB wipes) and `min_config_revision` (for role or
-//! kind applies).
+//! `global_gen` (for resets, DB wipes, timeline forks, config changes, and epoch
+//! evictions) and exact `config_revision` equality (so PITR revision rewinds
+//! invalidate cleanly without spin-loops or cache death).
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::cmp::Ordering as CmpOrdering;
+use std::fmt;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use moka::future::Cache;
+use moka::notification::RemovalCause;
 use moka::ops::compute::Op;
 use serde::Deserialize;
 use tokio::sync::watch;
@@ -21,6 +24,9 @@ use crate::auth::admit::{AdmitAnswer, AdmitCredential, AdmitRequest};
 use crate::metrics;
 
 const EPOCH_CACHE_CAPACITY: u64 = 100_000;
+/// Extra buffer added on top of `ADMIT_CACHE_TTL` so an epoch entry never
+/// expires before an admit entry cached just prior to the invalidation.
+const EPOCH_TTL_BUFFER: Duration = Duration::from_secs(60);
 const POLL_TIMEOUT: Duration = Duration::from_secs(40);
 const RETRY_BACKOFF: &[Duration] = &[
     Duration::from_secs(1),
@@ -29,23 +35,81 @@ const RETRY_BACKOFF: &[Duration] = &[
     Duration::from_secs(10),
 ];
 
+/// Opaque Postgres 17 commit-visibility cursor: `"<timeline>:<xid8>:<seq>"` (`P4-1`, `B-2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvalidationCursor {
+    pub timeline: String,
+    pub xid: u64,
+    pub seq: i64,
+}
+
+impl InvalidationCursor {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut parts = trimmed.split(':');
+        let timeline = parts.next()?;
+        let xid_s = parts.next()?;
+        let seq_s = parts.next()?;
+        if parts.next().is_some() || timeline.is_empty() {
+            return None;
+        }
+        let xid: u64 = xid_s.parse().ok()?;
+        let seq: i64 = seq_s.parse().ok()?;
+        if seq < 0 {
+            return None;
+        }
+        Some(Self {
+            timeline: timeline.to_string(),
+            xid,
+            seq,
+        })
+    }
+
+    #[inline]
+    pub fn pos(&self) -> (u64, i64) {
+        (self.xid, self.seq)
+    }
+
+    pub fn same_timeline(&self, other: &Self) -> bool {
+        self.timeline == other.timeline
+    }
+
+    pub fn cmp_same_timeline(&self, other: &Self) -> Option<CmpOrdering> {
+        if self.timeline == other.timeline {
+            Some(self.pos().cmp(&other.pos()))
+        } else {
+            None
+        }
+    }
+}
+
+impl fmt::Display for InvalidationCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}:{}", self.timeline, self.xid, self.seq)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct InvalidationEvent {
-    pub id: i64,
+    pub id: String,
     pub scope: String,
     pub target: String,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct FeedPage {
-    pub head: i64,
+    pub head: String,
     pub config_revision: i64,
     pub reset: bool,
     pub events: Vec<InvalidationEvent>,
 }
 
 /// Shared invalidation state consulted by [`crate::auth::admit::AdmitCache`]
-/// on every lookup and updated by the background feed follower.
+/// and [`crate::authorizer::AuthorizerCache`] on every lookup and updated by
+/// both the invalidation feed follower and the control-plane follower.
 #[derive(Clone)]
 pub struct InvalidationTracker {
     inner: Arc<Inner>,
@@ -80,79 +144,188 @@ impl EpochScope {
     }
 }
 
-struct Inner {
-    global_gen: AtomicU64,
-    cursor: AtomicI64,
-    user_seq: AtomicI64,
-    synced: AtomicBool,
-    min_config_revision: AtomicI64,
-    epochs: Cache<(EpochScope, String), i64>,
+struct TrackerState {
+    synced: bool,
+    global_gen: u64,
+    cursor: Option<InvalidationCursor>,
+    user_cursor: Option<InvalidationCursor>,
+    /// Last `config_revision` reported by identity's invalidation feed (echoed
+    /// back as `?config_revision=` on long-polls so PITR rewinds and rolling
+    /// updates never spin-loop).
+    feed_config_revision: Option<i64>,
+    /// Current `revision` of the gateway's loaded control-plane snapshot.
+    snapshot_config_revision: Option<i64>,
 }
 
-/// Snapshot taken right before calling `/internal/admit` so an invalidation
-/// arriving while admit is in flight can never be hidden behind a newer cursor.
-#[derive(Clone, Copy, Debug)]
+impl TrackerState {
+    /// Expected `config_revision` that cached admit entries must match.
+    /// When both gateway's snapshot and identity's feed have reported a
+    /// revision, cached entries must match the active revision (and when the
+    /// two temporarily diverge during a rolling apply, admit answers are
+    /// served uncached until both converge).
+    fn matches_expected_revision(&self, rev: i64) -> bool {
+        if let Some(snap) = self.snapshot_config_revision {
+            if rev != snap {
+                return false;
+            }
+        }
+        if let Some(feed) = self.feed_config_revision {
+            if rev != feed {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct Inner {
+    state: Arc<RwLock<TrackerState>>,
+    epochs: Cache<(EpochScope, String), InvalidationCursor>,
+}
+
+/// Atomic snapshot taken right before calling `/internal/admit` so an
+/// invalidation arriving while admit is in flight can never be hidden behind a
+/// newer cursor.
+#[derive(Clone, Debug)]
 pub struct AdmitStamp {
     pub global_gen: u64,
-    pub cursor: i64,
+    pub cursor: Option<InvalidationCursor>,
     pub synced: bool,
 }
 
+/// Returned when an admit answer's invalidation cursor cannot be safely compared
+/// against the tracker's stamp (malformed or from a different Postgres timeline).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UncacheableCursor;
+
 impl InvalidationTracker {
     pub fn new(ttl: Duration) -> Self {
-        let cap_ttl = ttl.max(Duration::from_secs(1));
+        Self::with_capacity(ttl, EPOCH_CACHE_CAPACITY)
+    }
+
+    fn with_capacity(ttl: Duration, capacity: u64) -> Self {
+        let cap_ttl = ttl
+            .max(Duration::from_secs(1))
+            .saturating_add(EPOCH_TTL_BUFFER);
+        let state = Arc::new(RwLock::new(TrackerState {
+            synced: false,
+            global_gen: 0,
+            cursor: None,
+            user_cursor: None,
+            feed_config_revision: None,
+            snapshot_config_revision: None,
+        }));
+        let evict_state = Arc::clone(&state);
         let epochs = Cache::builder()
-            .max_capacity(EPOCH_CACHE_CAPACITY)
+            .max_capacity(capacity)
             .time_to_live(cap_ttl)
+            .eviction_listener(move |_key, _val, cause| {
+                if cause == RemovalCause::Size {
+                    let mut st = evict_state.write().unwrap_or_else(|e| e.into_inner());
+                    st.global_gen = st.global_gen.wrapping_add(1);
+                    drop(st);
+                    metrics::record_admit_invalidation("epoch_eviction");
+                }
+            })
             .build();
         Self {
-            inner: Arc::new(Inner {
-                global_gen: AtomicU64::new(0),
-                cursor: AtomicI64::new(0),
-                user_seq: AtomicI64::new(0),
-                synced: AtomicBool::new(false),
-                min_config_revision: AtomicI64::new(0),
-                epochs,
-            }),
+            inner: Arc::new(Inner { state, epochs }),
         }
     }
 
     pub fn snapshot_before_admit(&self) -> AdmitStamp {
-        let synced = self.inner.synced.load(Ordering::Acquire);
-        let global_gen = self.inner.global_gen.load(Ordering::Acquire);
-        let cursor = self.inner.cursor.load(Ordering::Acquire);
+        let st = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
         AdmitStamp {
-            global_gen,
-            cursor,
-            synced,
+            global_gen: st.global_gen,
+            cursor: st.cursor.clone(),
+            synced: st.synced,
         }
     }
 
-    /// Monotonically advances `min_config_revision` and returns the current floor.
-    pub fn observe_config_revision(&self, rev: i64) -> i64 {
-        let prev = self
-            .inner
-            .min_config_revision
-            .fetch_max(rev, Ordering::AcqRel);
-        prev.max(rev)
+    pub fn global_gen(&self) -> u64 {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .global_gen
     }
 
-    pub fn min_config_revision(&self) -> i64 {
-        self.inner.min_config_revision.load(Ordering::Acquire)
+    /// Updates the gateway's active control-plane snapshot revision. Any change
+    /// (forward OR PITR rewind) bumps `global_gen` so stale admit and authorizer
+    /// cache entries invalidate immediately.
+    pub fn observe_snapshot_revision(&self, rev: i64) {
+        let mut st = self.inner.state.write().unwrap_or_else(|e| e.into_inner());
+        let changed = st.snapshot_config_revision.is_some_and(|prev| prev != rev);
+        st.snapshot_config_revision = Some(rev);
+        if changed {
+            st.global_gen = st.global_gen.wrapping_add(1);
+        }
     }
 
-    pub fn cursor(&self) -> i64 {
-        self.inner.cursor.load(Ordering::Acquire)
+    /// Returns whether an admit answer's `config_revision` matches the active
+    /// gateway snapshot and identity feed revisions (exact equality, never
+    /// monotonic floor).
+    pub fn accepts_config_revision(&self, rev: i64) -> bool {
+        let st = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
+        st.matches_expected_revision(rev)
     }
 
-    /// Computes the sequence stamped onto a newly cached admit answer.
-    /// Uses `min(stamp.cursor, answer_seq)` once synced so an in-flight
-    /// invalidation can never be skipped.
-    pub fn entry_seq(&self, stamp: AdmitStamp, answer_seq: i64) -> i64 {
-        if stamp.synced {
-            stamp.cursor.min(answer_seq)
-        } else {
-            0
+    pub fn snapshot_config_revision(&self) -> Option<i64> {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot_config_revision
+    }
+
+    pub fn feed_config_revision(&self) -> i64 {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .feed_config_revision
+            .unwrap_or(0)
+    }
+
+    pub fn cursor(&self) -> Option<InvalidationCursor> {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .cursor
+            .clone()
+    }
+
+    /// Computes the cursor stamped onto a newly cached admit answer.
+    ///
+    /// - Before initial sync: returns `Ok(None)` (entries stay valid until
+    ///   initial sync bumps `global_gen`).
+    /// - Once synced: parses `answer_cursor`. If empty (e.g. unknown API key),
+    ///   stamps `stamp.cursor`. If present and on the same timeline as
+    ///   `stamp.cursor`, takes `min(stamp.cursor, answer_cursor)` so an
+    ///   in-flight invalidation can never be hidden. If the timeline forked
+    ///   mid-flight, returns `Err(UncacheableCursor)` so the caller serves the answer uncached.
+    pub fn entry_cursor(
+        &self,
+        stamp: &AdmitStamp,
+        answer_cursor_raw: &str,
+    ) -> Result<Option<InvalidationCursor>, UncacheableCursor> {
+        if !stamp.synced {
+            return Ok(None);
+        }
+        let Some(ref stamp_cur) = stamp.cursor else {
+            return Ok(None);
+        };
+        if answer_cursor_raw.trim().is_empty() {
+            return Ok(Some(stamp_cur.clone()));
+        }
+        let Some(ans_cur) = InvalidationCursor::parse(answer_cursor_raw) else {
+            return Err(UncacheableCursor);
+        };
+        match stamp_cur.cmp_same_timeline(&ans_cur) {
+            Some(CmpOrdering::Less | CmpOrdering::Equal) => Ok(Some(stamp_cur.clone())),
+            Some(CmpOrdering::Greater) => Ok(Some(ans_cur)),
+            None => Err(UncacheableCursor),
         }
     }
 
@@ -161,15 +334,24 @@ impl InvalidationTracker {
         &self,
         answer: &AdmitAnswer,
         global_gen: u64,
-        seq: i64,
+        entry_cursor: Option<&InvalidationCursor>,
         config_revision: i64,
     ) -> bool {
-        if global_gen != self.inner.global_gen.load(Ordering::Acquire) {
-            return false;
+        {
+            let st = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
+            if global_gen != st.global_gen {
+                return false;
+            }
+            if !st.matches_expected_revision(config_revision) {
+                return false;
+            }
+            if st.synced && entry_cursor.is_none() {
+                return false;
+            }
         }
-        if config_revision < self.inner.min_config_revision.load(Ordering::Acquire) {
-            return false;
-        }
+        let Some(cur) = entry_cursor else {
+            return true;
+        };
         let targets = [
             answer.key_id.as_deref().map(|t| (EpochScope::Key, t)),
             answer.user_id.as_deref().map(|t| (EpochScope::User, t)),
@@ -180,104 +362,153 @@ impl InvalidationTracker {
                 .map(|r| (EpochScope::Root, r.id.as_str())),
         ];
         for (scope, target) in targets.into_iter().flatten() {
-            if self
-                .inner
-                .epochs
-                .get(&(scope, target.to_string()))
-                .await
-                .is_some_and(|e| e > seq)
-            {
-                return false;
+            if let Some(epoch) = self.inner.epochs.get(&(scope, target.to_string())).await {
+                if !epoch.same_timeline(cur) || epoch.pos() > cur.pos() {
+                    return false;
+                }
             }
         }
         true
     }
 
     /// Whether a cached negative entry is still valid.
-    ///
-    /// - Valid credentials refused on a tree route (`valid: true`, `member_id: None`,
-    ///   e.g. outside the tree, suspended member, or org security policy) are invalidated
-    ///   when any commit-ordered invalidation event or config revision arrives past the
-    ///   entry's stamp, so invite redeem, member reactivation, and policy updates take
-    ///   effect without waiting for `ADMIT_NEGATIVE_CACHE_TTL`.
-    /// - Invalid JWTs (`valid: false`, e.g. a platform-suspended person) are invalidated
-    ///   on `user` events or DB resets.
-    /// - Invalid API keys (`valid: false`, e.g. unknown or revoked keys) are only
-    ///   invalidated on DB resets (`global_gen`), preserving negative-cache protection
-    ///   against bad-key floods.
     pub fn is_negative_fresh(
         &self,
         answer: &AdmitAnswer,
         req: &AdmitRequest,
         global_gen: u64,
-        seq: i64,
+        entry_cursor: Option<&InvalidationCursor>,
         config_revision: i64,
     ) -> bool {
-        if global_gen != self.inner.global_gen.load(Ordering::Acquire) {
+        let st = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
+        if global_gen != st.global_gen {
             return false;
         }
         if answer.valid {
-            if config_revision < self.inner.min_config_revision.load(Ordering::Acquire) {
+            if !st.matches_expected_revision(config_revision) {
                 return false;
             }
-            return self.inner.cursor.load(Ordering::Acquire) <= seq;
+            return cursor_not_advanced(st.cursor.as_ref(), entry_cursor);
         }
         if matches!(req.credential, AdmitCredential::Idp { .. }) {
-            return self.inner.user_seq.load(Ordering::Acquire) <= seq;
+            return cursor_not_advanced(st.user_cursor.as_ref(), entry_cursor);
         }
         true
     }
 
     /// Applies one page from `GET /internal/admit-invalidations`.
     pub async fn apply_page(&self, page: FeedPage, initial_sync: bool) {
-        let prev_rev = self
-            .inner
-            .min_config_revision
-            .fetch_max(page.config_revision, Ordering::AcqRel);
-        if !initial_sync && page.config_revision > prev_rev {
-            metrics::record_admit_invalidation("config_revision");
-        }
+        let Some(head_cursor) = InvalidationCursor::parse(&page.head) else {
+            warn!(head = %page.head, "ignoring invalidation page with unparseable head cursor");
+            return;
+        };
 
         if initial_sync {
-            self.inner.cursor.store(page.head, Ordering::Release);
-            self.inner.user_seq.store(page.head, Ordering::Release);
-            self.inner.synced.store(true, Ordering::Release);
+            self.inner.epochs.invalidate_all();
+            let mut st = self.inner.state.write().unwrap_or_else(|e| e.into_inner());
+            st.cursor = Some(head_cursor.clone());
+            st.user_cursor = Some(head_cursor);
+            st.feed_config_revision = Some(page.config_revision);
+            st.synced = true;
             // Flush anything cached before initial sync connected.
-            self.inner.global_gen.fetch_add(1, Ordering::AcqRel);
+            st.global_gen = st.global_gen.wrapping_add(1);
             return;
         }
 
-        if page.reset {
-            self.inner.global_gen.fetch_add(1, Ordering::AcqRel);
-            self.inner.cursor.store(page.head, Ordering::Release);
-            self.inner.user_seq.store(page.head, Ordering::Release);
+        let timeline_changed = {
+            let st = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
+            st.cursor
+                .as_ref()
+                .is_some_and(|cur| !cur.same_timeline(&head_cursor))
+        };
+
+        if page.reset || timeline_changed {
+            self.inner.epochs.invalidate_all();
+            let mut st = self.inner.state.write().unwrap_or_else(|e| e.into_inner());
+            let rev_changed = st
+                .feed_config_revision
+                .is_some_and(|prev| prev != page.config_revision);
+            st.feed_config_revision = Some(page.config_revision);
+            st.cursor = Some(head_cursor.clone());
+            st.user_cursor = Some(head_cursor);
+            st.global_gen = st.global_gen.wrapping_add(1);
+            drop(st);
+            if rev_changed {
+                metrics::record_admit_invalidation("config_revision");
+            }
             metrics::record_admit_invalidation("reset");
             return;
         }
 
-        let mut max_seen = self.inner.cursor.load(Ordering::Acquire);
+        // Apply per-target epochs BEFORE advancing `cursor` so concurrent
+        // lookups never observe the new cursor without the new epochs.
+        let mut max_seen = self.cursor().unwrap_or_else(|| head_cursor.clone());
+        let mut max_user: Option<InvalidationCursor> = None;
+
         for ev in page.events {
-            if ev.id > max_seen {
-                max_seen = ev.id;
+            let Some(ev_cursor) = InvalidationCursor::parse(&ev.id) else {
+                warn!(id = %ev.id, scope = %ev.scope, "ignoring invalidation event with bad cursor");
+                continue;
+            };
+            if !ev_cursor.same_timeline(&max_seen) {
+                // Unexpected timeline switch mid-page: trigger full reset.
+                self.inner.epochs.invalidate_all();
+                let mut st = self.inner.state.write().unwrap_or_else(|e| e.into_inner());
+                st.feed_config_revision = Some(page.config_revision);
+                st.cursor = Some(head_cursor.clone());
+                st.user_cursor = Some(head_cursor);
+                st.global_gen = st.global_gen.wrapping_add(1);
+                drop(st);
+                metrics::record_admit_invalidation("reset");
+                return;
+            }
+            if ev_cursor.pos() > max_seen.pos() {
+                max_seen = ev_cursor.clone();
             }
             match EpochScope::from_wire(&ev.scope) {
                 Some(scope) => {
-                    if scope == EpochScope::User {
-                        self.inner.user_seq.fetch_max(ev.id, Ordering::AcqRel);
+                    if scope == EpochScope::User
+                        && max_user
+                            .as_ref()
+                            .is_none_or(|prev| ev_cursor.pos() > prev.pos())
+                    {
+                        max_user = Some(ev_cursor.clone());
                     }
-                    bump_epoch(&self.inner.epochs, (scope, ev.target), ev.id).await;
+                    bump_epoch(&self.inner.epochs, (scope, ev.target), ev_cursor).await;
                     metrics::record_admit_invalidation(scope.as_str());
                 }
                 None => {
                     warn!(
                         scope = %ev.scope,
-                        id = ev.id,
+                        id = %ev.id,
                         "ignoring unknown admit invalidation scope"
                     );
                 }
             }
         }
-        self.inner.cursor.store(max_seen, Ordering::Release);
+
+        let mut st = self.inner.state.write().unwrap_or_else(|e| e.into_inner());
+        let rev_changed = st
+            .feed_config_revision
+            .is_some_and(|prev| prev != page.config_revision);
+        st.feed_config_revision = Some(page.config_revision);
+        if rev_changed {
+            st.global_gen = st.global_gen.wrapping_add(1);
+        }
+        st.cursor = Some(max_seen);
+        if let Some(u) = max_user {
+            let should_advance = st
+                .user_cursor
+                .as_ref()
+                .is_none_or(|prev| !prev.same_timeline(&u) || u.pos() > prev.pos());
+            if should_advance {
+                st.user_cursor = Some(u);
+            }
+        }
+        drop(st);
+        if rev_changed {
+            metrics::record_admit_invalidation("config_revision");
+        }
     }
 
     /// Spawns the background long-poll follower against identity's internal port.
@@ -287,6 +518,7 @@ impl InvalidationTracker {
         runtime: &tokio::runtime::Handle,
         shutdown: watch::Receiver<bool>,
     ) {
+        crate::net::install_rustls_provider();
         let tracker = self.clone();
         let base_url = format!(
             "{}/internal/admit-invalidations",
@@ -294,11 +526,23 @@ impl InvalidationTracker {
         );
         let client = reqwest::Client::builder()
             .timeout(POLL_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("admit invalidation http client");
         runtime.spawn(async move {
             follow_loop(tracker, client, base_url, shutdown).await;
         });
+    }
+}
+
+fn cursor_not_advanced(
+    current: Option<&InvalidationCursor>,
+    entry: Option<&InvalidationCursor>,
+) -> bool {
+    match (current, entry) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(cur), Some(ent)) => cur.same_timeline(ent) && cur.pos() <= ent.pos(),
     }
 }
 
@@ -317,19 +561,28 @@ async fn sleep_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>
     }
 }
 
-async fn bump_epoch(cache: &Cache<(EpochScope, String), i64>, key: (EpochScope, String), seq: i64) {
+async fn bump_epoch(
+    cache: &Cache<(EpochScope, String), InvalidationCursor>,
+    key: (EpochScope, String),
+    cursor: InvalidationCursor,
+) {
     cache
         .entry(key)
         .and_compute_with(|existing| async move {
             match existing {
-                Some(entry) if *entry.value() >= seq => Op::Nop,
-                _ => Op::Put(seq),
+                Some(entry)
+                    if entry.value().same_timeline(&cursor)
+                        && entry.value().pos() >= cursor.pos() =>
+                {
+                    Op::Nop
+                }
+                _ => Op::Put(cursor),
             }
         })
         .await;
 }
 
-async fn follow_loop(
+pub(crate) async fn follow_loop(
     tracker: InvalidationTracker,
     client: reqwest::Client,
     base_url: String,
@@ -343,15 +596,15 @@ async fn follow_loop(
         let fetched = tokio::select! {
             biased;
             _ = wait_shutdown(&mut shutdown) => return,
-            res = fetch_page(&client, &base_url) => res,
+            res = fetch_page(&client, &base_url, None) => res,
         };
         match fetched {
             Ok(Some(page)) => {
-                let head = page.head;
+                let head = page.head.clone();
                 let rev = page.config_revision;
                 tracker.apply_page(page, true).await;
                 info!(
-                    head,
+                    head = %head,
                     config_revision = rev,
                     "admit invalidation feed synced"
                 );
@@ -376,19 +629,22 @@ async fn follow_loop(
 
     // 2. Steady-state long-poll loop.
     loop {
-        let after = tracker.cursor();
-        let rev = tracker.min_config_revision();
-        let url = format!("{base_url}?after={after}&config_revision={rev}");
+        let after = tracker.cursor().map(|c| c.to_string()).unwrap_or_default();
+        let rev = tracker.feed_config_revision();
+        let query = [
+            ("after", after.as_str()),
+            ("config_revision", &rev.to_string()),
+        ];
         let fetched = tokio::select! {
             biased;
             _ = wait_shutdown(&mut shutdown) => return,
-            res = fetch_page(&client, &url) => res,
+            res = fetch_page(&client, &base_url, Some(&query)) => res,
         };
         match fetched {
             Ok(Some(page)) => {
                 if disconnected_logged {
                     info!(
-                        head = page.head,
+                        head = %page.head,
                         config_revision = page.config_revision,
                         "admit invalidation feed reconnected"
                     );
@@ -419,8 +675,16 @@ async fn follow_loop(
     }
 }
 
-async fn fetch_page(client: &reqwest::Client, url: &str) -> Result<Option<FeedPage>, String> {
-    let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
+async fn fetch_page(
+    client: &reqwest::Client,
+    base_url: &str,
+    query: Option<&[(&str, &str)]>,
+) -> Result<Option<FeedPage>, String> {
+    let mut req = client.get(base_url);
+    if let Some(q) = query {
+        req = req.query(q);
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
     let status = resp.status();
     if status == reqwest::StatusCode::NO_CONTENT {
         return Ok(None);
@@ -440,13 +704,32 @@ mod tests {
     use super::*;
     use crate::auth::admit::tests::{admitted, user, KEY_ID, MEMBER, USER};
 
+    fn cur(seq: i64) -> String {
+        format!("tl1:100:{seq}")
+    }
+
+    #[test]
+    fn parses_opaque_composite_cursors() {
+        let c = InvalidationCursor::parse("tl-abc:9999999999:42").unwrap();
+        assert_eq!(c.timeline, "tl-abc");
+        assert_eq!(c.xid, 9_999_999_999);
+        assert_eq!(c.seq, 42);
+        assert_eq!(c.to_string(), "tl-abc:9999999999:42");
+
+        for bad in [
+            "", "10", "tl:10", "tl:10:-1", ":10:1", "tl:abc:1", "tl:1:2:3",
+        ] {
+            assert!(InvalidationCursor::parse(bad).is_none(), "{bad:?}");
+        }
+    }
+
     #[tokio::test]
     async fn targeted_epochs_invalidate_matching_answers_only() {
         let tracker = InvalidationTracker::new(Duration::from_secs(300));
         tracker
             .apply_page(
                 FeedPage {
-                    head: 10,
+                    head: cur(10),
                     config_revision: 1,
                     reset: false,
                     events: vec![],
@@ -463,24 +746,32 @@ mod tests {
         let other_tree = admitted(&[("organization", "01org2")], &["organization:read"]);
         let user_ans = user();
 
-        let seq = tracker.entry_seq(stamp, 10);
-        assert!(tracker.is_fresh(&tree_ans, stamp.global_gen, seq, 1).await);
+        let c = tracker.entry_cursor(&stamp, &cur(10)).unwrap();
         assert!(
             tracker
-                .is_fresh(&other_tree, stamp.global_gen, seq, 1)
+                .is_fresh(&tree_ans, stamp.global_gen, c.as_ref(), 1)
                 .await
         );
-        assert!(tracker.is_fresh(&user_ans, stamp.global_gen, seq, 1).await);
+        assert!(
+            tracker
+                .is_fresh(&other_tree, stamp.global_gen, c.as_ref(), 1)
+                .await
+        );
+        assert!(
+            tracker
+                .is_fresh(&user_ans, stamp.global_gen, c.as_ref(), 1)
+                .await
+        );
 
         // Root invalidation on 01org1 only invalidates 01org1.
         tracker
             .apply_page(
                 FeedPage {
-                    head: 11,
+                    head: cur(11),
                     config_revision: 1,
                     reset: false,
                     events: vec![InvalidationEvent {
-                        id: 11,
+                        id: cur(11),
                         scope: "root".into(),
                         target: "01org1".into(),
                     }],
@@ -488,23 +779,31 @@ mod tests {
                 false,
             )
             .await;
-        assert!(!tracker.is_fresh(&tree_ans, stamp.global_gen, seq, 1).await);
         assert!(
-            tracker
-                .is_fresh(&other_tree, stamp.global_gen, seq, 1)
+            !tracker
+                .is_fresh(&tree_ans, stamp.global_gen, c.as_ref(), 1)
                 .await
         );
-        assert!(tracker.is_fresh(&user_ans, stamp.global_gen, seq, 1).await);
+        assert!(
+            tracker
+                .is_fresh(&other_tree, stamp.global_gen, c.as_ref(), 1)
+                .await
+        );
+        assert!(
+            tracker
+                .is_fresh(&user_ans, stamp.global_gen, c.as_ref(), 1)
+                .await
+        );
 
         // Key invalidation hits answers with KEY_ID, not user_ans (JWT, key_id = None).
         tracker
             .apply_page(
                 FeedPage {
-                    head: 12,
+                    head: cur(12),
                     config_revision: 1,
                     reset: false,
                     events: vec![InvalidationEvent {
-                        id: 12,
+                        id: cur(12),
                         scope: "key".into(),
                         target: KEY_ID.into(),
                     }],
@@ -514,20 +813,24 @@ mod tests {
             .await;
         assert!(
             !tracker
-                .is_fresh(&other_tree, stamp.global_gen, seq, 1)
+                .is_fresh(&other_tree, stamp.global_gen, c.as_ref(), 1)
                 .await
         );
-        assert!(tracker.is_fresh(&user_ans, stamp.global_gen, seq, 1).await);
+        assert!(
+            tracker
+                .is_fresh(&user_ans, stamp.global_gen, c.as_ref(), 1)
+                .await
+        );
 
         // User invalidation hits user_ans.
         tracker
             .apply_page(
                 FeedPage {
-                    head: 13,
+                    head: cur(13),
                     config_revision: 1,
                     reset: false,
                     events: vec![InvalidationEvent {
-                        id: 13,
+                        id: cur(13),
                         scope: "user".into(),
                         target: USER.into(),
                     }],
@@ -535,24 +838,28 @@ mod tests {
                 false,
             )
             .await;
-        assert!(!tracker.is_fresh(&user_ans, stamp.global_gen, seq, 1).await);
+        assert!(
+            !tracker
+                .is_fresh(&user_ans, stamp.global_gen, c.as_ref(), 1)
+                .await
+        );
 
         // Member invalidation hits MEMBER at seq 13.
         let stamp2 = tracker.snapshot_before_admit();
-        let seq2 = tracker.entry_seq(stamp2, 13);
+        let c2 = tracker.entry_cursor(&stamp2, &cur(13)).unwrap();
         assert!(
             tracker
-                .is_fresh(&tree_ans, stamp2.global_gen, seq2, 1)
+                .is_fresh(&tree_ans, stamp2.global_gen, c2.as_ref(), 1)
                 .await
         );
         tracker
             .apply_page(
                 FeedPage {
-                    head: 14,
+                    head: cur(14),
                     config_revision: 1,
                     reset: false,
                     events: vec![InvalidationEvent {
-                        id: 14,
+                        id: cur(14),
                         scope: "member".into(),
                         target: MEMBER.into(),
                     }],
@@ -562,19 +869,20 @@ mod tests {
             .await;
         assert!(
             !tracker
-                .is_fresh(&tree_ans, stamp2.global_gen, seq2, 1)
+                .is_fresh(&tree_ans, stamp2.global_gen, c2.as_ref(), 1)
                 .await
         );
     }
 
     #[tokio::test]
-    async fn reset_and_config_revision_invalidate_all_entries() {
+    async fn pitr_revision_rewind_and_timeline_fork_invalidate_without_cache_death() {
         let tracker = InvalidationTracker::new(Duration::from_secs(300));
+        tracker.observe_snapshot_revision(41);
         tracker
             .apply_page(
                 FeedPage {
-                    head: 50,
-                    config_revision: 3,
+                    head: "tl1:500:50".into(),
+                    config_revision: 41,
                     reset: false,
                     events: vec![],
                 },
@@ -584,37 +892,175 @@ mod tests {
 
         let stamp = tracker.snapshot_before_admit();
         let ans = user();
-        let seq = tracker.entry_seq(stamp, 50);
-        assert!(tracker.is_fresh(&ans, stamp.global_gen, seq, 3).await);
+        let c = tracker.entry_cursor(&stamp, "tl1:500:50").unwrap();
+        assert!(
+            tracker
+                .is_fresh(&ans, stamp.global_gen, c.as_ref(), 41)
+                .await
+        );
 
-        // Config revision bump invalidates cached rev 3 entries.
+        // PITR rewind: control-plane & identity rewind 41 -> 3 on a new timeline `tl2`.
+        tracker.observe_snapshot_revision(3);
         tracker
             .apply_page(
                 FeedPage {
-                    head: 50,
-                    config_revision: 4,
-                    reset: false,
-                    events: vec![],
-                },
-                false,
-            )
-            .await;
-        assert!(!tracker.is_fresh(&ans, stamp.global_gen, seq, 3).await);
-        assert!(tracker.is_fresh(&ans, stamp.global_gen, seq, 4).await);
-
-        // Reset (e.g. DB wipe where head goes back to 0) invalidates via global_gen.
-        tracker
-            .apply_page(
-                FeedPage {
-                    head: 0,
-                    config_revision: 4,
+                    head: "tl2:120:0".into(),
+                    config_revision: 3,
                     reset: true,
                     events: vec![],
                 },
                 false,
             )
             .await;
-        assert!(!tracker.is_fresh(&ans, stamp.global_gen, seq, 4).await);
-        assert_eq!(tracker.cursor(), 0);
+
+        // Prior rev 41 entry is immediately invalidated.
+        assert!(
+            !tracker
+                .is_fresh(&ans, stamp.global_gen, c.as_ref(), 41)
+                .await
+        );
+        assert_eq!(tracker.feed_config_revision(), 3);
+        assert_eq!(tracker.cursor().unwrap().to_string(), "tl2:120:0");
+
+        // New rev 3 entries on `tl2` are accepted and cached normally (no cache death!).
+        assert!(tracker.accepts_config_revision(3));
+        assert!(!tracker.accepts_config_revision(41));
+        let stamp_after = tracker.snapshot_before_admit();
+        let c_after = tracker.entry_cursor(&stamp_after, "tl2:120:0").unwrap();
+        assert!(
+            tracker
+                .is_fresh(&ans, stamp_after.global_gen, c_after.as_ref(), 3)
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn epoch_capacity_eviction_bumps_global_gen() {
+        let tracker = InvalidationTracker::with_capacity(Duration::from_secs(300), 2);
+        tracker
+            .apply_page(
+                FeedPage {
+                    head: cur(1),
+                    config_revision: 1,
+                    reset: false,
+                    events: vec![],
+                },
+                true,
+            )
+            .await;
+        let gen_before = tracker.global_gen();
+        for i in 2..=10 {
+            tracker
+                .apply_page(
+                    FeedPage {
+                        head: cur(i),
+                        config_revision: 1,
+                        reset: false,
+                        events: vec![InvalidationEvent {
+                            id: cur(i),
+                            scope: "member".into(),
+                            target: format!("m-{i}"),
+                        }],
+                    },
+                    false,
+                )
+                .await;
+        }
+        tracker.inner.epochs.run_pending_tasks().await;
+        assert!(
+            tracker.global_gen() > gen_before,
+            "evicting epochs under capacity pressure must bump global_gen"
+        );
+    }
+
+    #[tokio::test]
+    async fn follow_loop_handles_pitr_revision_rewind_without_spinning() {
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let queries_ref = seen_queries.clone();
+        let (done_tx, mut done_rx) = watch::channel(false);
+
+        tokio::spawn(async move {
+            let mut step = 0usize;
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                queries_ref.lock().unwrap().push(req_line);
+                step += 1;
+                let resp = match step {
+                    // 1. Initial sync at rev 41 on tl1.
+                    1 => {
+                        let body = r#"{"head":"tl1:500:10","config_revision":41,"reset":false,"events":[]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    // 2. PITR rewind to rev 3 on tl2!
+                    2 => {
+                        let body =
+                            r#"{"head":"tl2:100:0","config_revision":3,"reset":true,"events":[]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    // 3. Follower now polls with after=tl2:100:0&config_revision=3; answer 204 and signal done.
+                    _ => {
+                        let _ = done_tx.send(true);
+                        "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let tracker = InvalidationTracker::new(Duration::from_secs(300));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let handle = tokio::spawn(follow_loop(
+            tracker.clone(),
+            client,
+            format!("http://{addr}/internal/admit-invalidations"),
+            shutdown_rx,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), done_rx.wait_for(|&d| d))
+            .await
+            .expect("follow_loop reached post-rewind steady-state poll")
+            .unwrap();
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+
+        let qs = seen_queries.lock().unwrap().clone();
+        assert!(qs.len() >= 3, "expected at least 3 polls: {qs:?}");
+        assert!(qs[1].contains("config_revision=41"), "poll 2: {}", qs[1]);
+        assert!(
+            qs[2].contains("config_revision=3") && qs[2].contains("tl2"),
+            "poll 3 must rewind to config_revision=3 & tl2 (no spin loop!): {}",
+            qs[2]
+        );
+        assert_eq!(tracker.feed_config_revision(), 3);
+        assert_eq!(tracker.cursor().unwrap().to_string(), "tl2:100:0");
     }
 }

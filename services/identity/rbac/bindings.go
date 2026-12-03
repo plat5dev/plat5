@@ -134,6 +134,9 @@ func (s *Store) createBinding(
 	if err := CheckRoleTx(ctx, w.tx, snap, n.RootID, role, n.Kind, "role"); err != nil {
 		return nil, op.Expected("invalid", err)
 	}
+	if err := access.CheckRoleCeilingTx(ctx, w.tx, snap, n.RootID, n.ID, role, access.CallerFromContext(ctx), s.now().UTC()); err != nil {
+		return nil, op.Expected("forbidden", err)
+	}
 	b, err := insert(ctx, w, n)
 	if err != nil {
 		return nil, op.Reject(err)
@@ -196,10 +199,10 @@ func (s *Store) ListBindings(ctx context.Context, snap *feed.Snapshot, nodeID st
 		return nil, false, op.Expected("invalid", errors.FieldError("group_id", "Send either member_id or group_id, not both."))
 	}
 	if filter.MemberID != "" && !id.Valid(filter.MemberID) {
-		return nil, false, op.Expected("invalid", errors.FieldError("member_id", errors.FallbackValidation))
+		return nil, false, op.Expected("invalid", errors.FieldError("member_id", "member_id must be a valid ULID."))
 	}
 	if filter.GroupID != "" && !id.Valid(filter.GroupID) {
-		return nil, false, op.Expected("invalid", errors.FieldError("group_id", errors.FallbackValidation))
+		return nil, false, op.Expected("invalid", errors.FieldError("group_id", "group_id must be a valid ULID."))
 	}
 	if _, err := s.nodes.Get(ctx, nodeID); err != nil {
 		return nil, false, op.Reject(err, nodes.ErrNotFound)
@@ -266,6 +269,9 @@ func (s *Store) PatchBinding(ctx context.Context, snap *feed.Snapshot, nodeID, b
 		expiresAt = patch.ExpiresAt
 	}
 	now := s.now().UTC()
+	if err := access.CheckRoleCeilingTx(ctx, w.tx, snap, n.RootID, n.ID, role, access.CallerFromContext(ctx), now); err != nil {
+		return nil, nil, op.Expected("forbidden", err)
+	}
 	changed := before.Role != role || !timesEqual(before.ExpiresAt, expiresAt)
 	if before.Role != role {
 		var col, subject string
@@ -418,10 +424,26 @@ func (s *Store) Membership(ctx context.Context, snap *feed.Snapshot, nodeID, mem
 	}
 
 	now := s.now().UTC()
-	rows, err := tx.Query(ctx, bindingSelect(`(
-		b.member_id = $2
-		OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = b.group_id AND gm.member_id = $2)
-	) AND (b.expires_at IS NULL OR b.expires_at > $3) ORDER BY b.id`), n.ID, m.ID, now)
+	rows, err := tx.Query(ctx, `
+		WITH anc AS (
+			SELECT ancestor_id FROM node_ancestors WHERE node_id = $1
+		),
+		matched AS (
+			SELECT b.id, b.member_id, b.group_id, b.node_id, b.role, b.expires_at, b.created_at, b.updated_at
+			FROM bindings b
+			JOIN anc ON anc.ancestor_id = b.node_id
+			WHERE b.member_id = $2 AND (b.expires_at IS NULL OR b.expires_at > $3)
+			UNION ALL
+			SELECT b.id, b.member_id, b.group_id, b.node_id, b.role, b.expires_at, b.created_at, b.updated_at
+			FROM group_members gm
+			JOIN bindings b ON b.group_id = gm.group_id
+			JOIN anc ON anc.ancestor_id = b.node_id
+			WHERE gm.member_id = $2 AND (b.expires_at IS NULL OR b.expires_at > $3)
+		)
+		SELECT id, member_id, group_id, node_id, role, node_id <> $1, expires_at, created_at, updated_at
+		FROM matched
+		ORDER BY id
+	`, n.ID, m.ID, now)
 	if err != nil {
 		return nil, op.Fail(err)
 	}

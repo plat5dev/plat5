@@ -109,7 +109,7 @@ func (s *Store) SetStatus(ctx context.Context, userID, status string) (string, *
 	defer cancel()
 	defer op.End()
 	if status != StatusActive && status != StatusSuspended {
-		return "", nil, op.Expected("invalid", errors.FieldError("status", errors.FallbackValidation))
+		return "", nil, op.Expected("invalid", errors.FieldError("status", "status must be active or suspended."))
 	}
 	if !id.Valid(userID) {
 		return "", nil, op.Expected("not found", ErrNotFound)

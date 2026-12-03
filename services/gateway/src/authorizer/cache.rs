@@ -13,6 +13,7 @@ use moka::ops::compute::{CompResult, Op};
 use serde_json::Value;
 
 use crate::auth::admit::hash_part;
+use crate::auth::invalidations::InvalidationTracker;
 use crate::metrics;
 
 use super::client::{
@@ -27,6 +28,7 @@ const CACHE_CAPACITY: u64 = 50_000;
 struct CachedDecision {
     decision: bool,
     ttl: Duration,
+    global_gen: u64,
 }
 
 struct DecisionExpiry;
@@ -58,15 +60,24 @@ impl moka::Expiry<String, CachedDecision> for DecisionExpiry {
 pub struct AuthorizerCache<P> {
     pdp: P,
     entries: Cache<String, CachedDecision>,
+    tracker: InvalidationTracker,
 }
 
 impl<P: Authorizer> AuthorizerCache<P> {
     pub fn new(pdp: P) -> Self {
+        Self::with_tracker(pdp, InvalidationTracker::new(Duration::from_secs(300)))
+    }
+
+    pub fn with_tracker(pdp: P, tracker: InvalidationTracker) -> Self {
         let entries = Cache::builder()
             .max_capacity(CACHE_CAPACITY)
             .expire_after(DecisionExpiry)
             .build();
-        Self { pdp, entries }
+        Self {
+            pdp,
+            entries,
+            tracker,
+        }
     }
 
     fn cache_key(spec: &AuthorizerSpec, req: &AuthzenRequest) -> String {
@@ -104,9 +115,12 @@ impl<P: Authorizer> AuthorizerCache<P> {
             return self.pdp.evaluate(spec, req, request_id).await;
         }
         let key = Self::cache_key(spec, req);
+        let current_gen = self.tracker.global_gen();
         if let Some(entry) = self.entries.get(&key).await {
-            metrics::record_authorizer_cache(AUTHORIZER_METRIC_LABEL, "hit");
-            return Ok(entry.decision);
+            if entry.global_gen == current_gen {
+                metrics::record_authorizer_cache(AUTHORIZER_METRIC_LABEL, "hit");
+                return Ok(entry.decision);
+            }
         }
         metrics::record_authorizer_cache(AUTHORIZER_METRIC_LABEL, "miss");
 
@@ -119,8 +133,11 @@ impl<P: Authorizer> AuthorizerCache<P> {
             .entries
             .entry(key)
             .and_try_compute_with(|maybe| async move {
-                if maybe.is_some() {
-                    return Ok(Op::Nop);
+                let gen_before = self.tracker.global_gen();
+                if let Some(existing) = maybe {
+                    if existing.value().global_gen == gen_before {
+                        return Ok(Op::Nop);
+                    }
                 }
                 let decision = self
                     .pdp
@@ -128,10 +145,14 @@ impl<P: Authorizer> AuthorizerCache<P> {
                     .await
                     .map_err(EvalErr::Unavailable)?;
                 let ttl = Self::ttl_for(spec, decision);
-                if ttl.is_zero() {
+                if ttl.is_zero() || self.tracker.global_gen() != gen_before {
                     return Err(EvalErr::Uncached(decision));
                 }
-                Ok(Op::Put(CachedDecision { decision, ttl }))
+                Ok(Op::Put(CachedDecision {
+                    decision,
+                    ttl,
+                    global_gen: gen_before,
+                }))
             })
             .await;
 
@@ -189,16 +210,19 @@ impl<P: Authorizer> AuthorizerCache<P> {
         let caching = !spec.cache_ttl.is_zero() || !spec.negative_cache_ttl.is_zero();
         let mut results: Vec<Option<bool>> = vec![None; reqs.len()];
         let mut misses: Vec<usize> = Vec::new();
+        let current_gen = self.tracker.global_gen();
         if caching {
             for (i, req) in reqs.iter().enumerate() {
                 let key = Self::cache_key(spec, req);
                 if let Some(entry) = self.entries.get(&key).await {
-                    metrics::record_authorizer_cache(AUTHORIZER_METRIC_LABEL, "hit");
-                    results[i] = Some(entry.decision);
-                    if semantic == BatchSemantic::PermitOnFirstPermit && entry.decision {
-                        return Ok(vec![true]);
+                    if entry.global_gen == current_gen {
+                        metrics::record_authorizer_cache(AUTHORIZER_METRIC_LABEL, "hit");
+                        results[i] = Some(entry.decision);
+                        if semantic == BatchSemantic::PermitOnFirstPermit && entry.decision {
+                            return Ok(vec![true]);
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 metrics::record_authorizer_cache(AUTHORIZER_METRIC_LABEL, "miss");
                 misses.push(i);
@@ -209,20 +233,29 @@ impl<P: Authorizer> AuthorizerCache<P> {
 
         if !misses.is_empty() {
             for chunk in misses.chunks(MAX_BATCH_EVALUATIONS) {
+                let gen_before = self.tracker.global_gen();
                 let batch_reqs: Vec<AuthzenRequest> =
                     chunk.iter().map(|&idx| reqs[idx].clone()).collect();
                 let decisions = self
                     .pdp
                     .evaluate_batch(spec, &batch_reqs, semantic, request_id)
                     .await?;
+                let can_cache = caching && self.tracker.global_gen() == gen_before;
                 for (&idx, &decision) in chunk.iter().zip(decisions.iter()) {
                     results[idx] = Some(decision);
-                    if caching {
+                    if can_cache {
                         let ttl = Self::ttl_for(spec, decision);
                         if !ttl.is_zero() {
                             let key = Self::cache_key(spec, &reqs[idx]);
                             self.entries
-                                .insert(key, CachedDecision { decision, ttl })
+                                .insert(
+                                    key,
+                                    CachedDecision {
+                                        decision,
+                                        ttl,
+                                        global_gen: gen_before,
+                                    },
+                                )
                                 .await;
                         }
                     }
@@ -373,6 +406,31 @@ mod tests {
         let req = sample_req("01m1", "01proj-a", "doc-1");
         assert!(cache.evaluate(&spec, &req, "r1").await.unwrap());
         assert!(cache.evaluate(&spec, &req, "r2").await.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn invalidates_cached_decisions_when_global_gen_or_revision_changes() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tracker = InvalidationTracker::new(Duration::from_secs(300));
+        tracker.observe_snapshot_revision(1);
+        let cache = AuthorizerCache::with_tracker(
+            StubPdp {
+                calls: calls.clone(),
+                decision: Arc::new(std::sync::Mutex::new(true)),
+            },
+            tracker.clone(),
+        );
+        let spec = sample_spec(60);
+        let req = sample_req("01m1", "01proj-a", "doc-1");
+
+        assert!(cache.evaluate(&spec, &req, "r1").await.unwrap());
+        assert!(cache.evaluate(&spec, &req, "r2").await.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Config revision change (forward or rewind) bumps global_gen and invalidates immediately.
+        tracker.observe_snapshot_revision(2);
+        assert!(cache.evaluate(&spec, &req, "r3").await.unwrap());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

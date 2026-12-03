@@ -116,8 +116,8 @@ Set `node_param` to the path parameter holding the customer node ULID whenever t
 - **Propagate `traceparent`** (via any OpenTelemetry SDK) → get one distributed trace from the edge through the gateway into your handlers and database ([`reference/telemetry.md`](../reference/telemetry.md)).
 
 ### Consistent client errors and pagination
-- **Follow the [error envelope](../reference/errors.md)** (`error: { type, code, message, request_id, details }`, using whatever `code` values fit your domain) → clients need only one error parser across gateway, identity, audit, and your APIs.
-- **Follow [cursor pagination](../reference/lists.md)** (`limit`, `starting_after`, `has_more`) → one list pagination pattern across your whole API.
+- **Follow the [error envelope](../reference/standards.md#error-responses)** (`error: { type, code, message, request_id, details }`, using whatever `code` values fit your domain) → clients need only one error parser across gateway, identity, audit, and your APIs.
+- **Follow [cursor pagination](../reference/standards.md#list-pagination)** (`limit`, `starting_after`, `has_more`) → one list pagination pattern across your whole API.
 
 ### Automatic cleanup via the lifecycle log
 Follow identity's transactional lifecycle log (`GET /internal/events`, [`reference/api/internal.md`](../reference/api/internal.md#lifecycle-events)) to clean up your own tables when data ends ([`concepts/lifecycle.md`](../concepts/lifecycle.md#following-the-log)):
@@ -161,7 +161,7 @@ POST {IDENTITY_INTERNAL_URL}/access/v1/search/resource
 By default, `POST /access/v1/search/resource` returns strict AuthZEN 1.0 paginated concrete `results`. Callers that want the built-in RBAC ancestor-grant wildcard short-circuit (`{ "all": true, "results": [] }`) can opt in explicitly by passing `"options": { "allow_wildcard": true }`.
 
 ### Record-level auth with an external PDP
-If your deployment configures a top-level external AuthZEN 1.0 `authorizer` and your routes add `resource: { type, id }` ([authorizer](../reference/config/authorizer.md)), the gateway enforces single-record decisions before requests reach your handler. **Collection list endpoints** (such as `GET /projects/{project}/documents`) cannot be filtered per-record by the gateway alone: your service should query the external PDP (batch `POST /access/v1/evaluations` or PDP resource search) to filter returned records to those the caller (`X-Plat5-Member-Id`) may read, and write/delete relationship tuples when records are created, shared, or deleted. Leave `AUTHORIZER_CACHE_TTL` and `AUTHORIZER_NEGATIVE_CACHE_TTL` at `0s` (the default) when share/unshare writes must take effect immediately, or use short TTLs (`2s`–`5s`) for high-traffic read routes. See the [Topaz playbook](../playbooks/record-level-auth-topaz.md).
+If your deployment configures a top-level external AuthZEN 1.0 `authorizer` and your routes add `resource: { type, id }` ([authorizer](../reference/config/plat5-yml.md#authorizer)), the gateway enforces single-record decisions before requests reach your handler. **Collection list endpoints** (such as `GET /projects/{project}/documents`) cannot be filtered per-record by the gateway alone: your service should query the external PDP (batch `POST /access/v1/evaluations` or PDP resource search) to filter returned records to those the caller (`X-Plat5-Member-Id`) may read, and write/delete relationship tuples when records are created, shared, or deleted. Leave `AUTHORIZER_CACHE_TTL` and `AUTHORIZER_NEGATIVE_CACHE_TTL` at `0s` (the default) when share/unshare writes must take effect immediately, or use short TTLs (`2s`–`5s`) for high-traffic read routes. See the [Topaz playbook](../playbooks/record-level-auth-topaz.md).
 
 ## Nodes with service fields
 

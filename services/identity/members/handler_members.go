@@ -6,6 +6,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 
+	"github.com/plat5dev/plat5/identity/access"
 	"github.com/plat5dev/plat5/identity/feed"
 	"github.com/plat5dev/plat5/identity/internal/auditx"
 	"github.com/plat5dev/plat5/identity/internal/httpx"
@@ -46,7 +47,7 @@ func (h *Handler) AddMember(c fiber.Ctx) error {
 	if req.IdP != nil {
 		in.Issuer, in.Subject = req.IdP.Issuer, req.IdP.Subject
 	}
-	m, b, err := h.store.AddMember(c.Context(), h.src.Current(), httpx.PathParam(c, "node_id"), in)
+	m, b, err := h.store.AddMember(access.WithFiberCaller(c), h.src.Current(), httpx.PathParam(c, "node_id"), in)
 	if err != nil {
 		return mapErr(c, err, "failed to add member", "member", "")
 	}
@@ -190,7 +191,7 @@ func (h *Handler) CreateInvite(c fiber.Ctx) error {
 		return err
 	}
 	snap := h.src.Current()
-	inv, err := h.store.CreateInvite(c.Context(), snap, httpx.PathParam(c, "node_id"), in)
+	inv, err := h.store.CreateInvite(access.WithFiberCaller(c), snap, httpx.PathParam(c, "node_id"), in)
 	if err != nil {
 		return mapErr(c, err, "failed to create invite", "invite", "")
 	}

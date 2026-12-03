@@ -76,6 +76,11 @@ impl TrustedProxies {
         self.0.iter().any(|c| c.contains(ip))
     }
 
+    /// Whether `peer` is a configured trusted proxy (`TRUSTED_PROXIES`).
+    pub fn trusts_peer(&self, peer: Option<IpAddr>) -> bool {
+        peer.is_some_and(|p| self.trusts(p.to_canonical()))
+    }
+
     /// The client IP for a request from `peer` carrying these `X-Forwarded-For`
     /// values, in header order.
     pub fn client_ip<'a>(

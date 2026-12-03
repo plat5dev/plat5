@@ -6,50 +6,6 @@
   "type": "object",
   "additionalProperties": false,
   "required": ["kinds"],
-  "allOf": [
-    {
-      "if": { "required": ["authorizer"] },
-      "then": {
-        "properties": {
-          "custom_roles": false
-        },
-        "if": { "required": ["roles"] },
-        "then": {
-          "required": ["creator_role"],
-          "properties": {
-            "roles": {
-              "additionalProperties": {
-                "properties": {
-                  "permissions": false
-                }
-              }
-            }
-          }
-        },
-        "else": {
-          "properties": {
-            "creator_role": false,
-            "authorizer": {
-              "properties": {
-                "roles_property": false,
-                "require_roles": false
-              }
-            },
-            "kinds": {
-              "additionalProperties": {
-                "properties": {
-                  "bind_creator": false
-                }
-              }
-            }
-          }
-        }
-      },
-      "else": {
-        "required": ["roles", "creator_role"]
-      }
-    }
-  ],
   "properties": {
     "deletion_grace": { "$ref": "settings.json#/properties/deletion_grace" },
     "permission_separator": { "$ref": "settings.json#/properties/permission_separator" },

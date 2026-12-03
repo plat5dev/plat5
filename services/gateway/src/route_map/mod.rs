@@ -16,7 +16,7 @@ use crate::kinds::Kinds;
 
 mod upstream;
 
-pub use upstream::{BadParam, Upstream, Values};
+pub use upstream::{canonicalize_path, decode_and_validate_segment, BadParam, Upstream, Values};
 
 /// A service in the gateway feed: its settings with defaults filled in, and its
 /// expanded routes.
@@ -188,6 +188,10 @@ pub struct Route {
     pub audit: bool,
     pub allow_deleted: bool,
     pub require_jwt: bool,
+    /// When set on a built-in member-directory `any_member` route (`/members/lookup`,
+    /// `/members/{member_id}`), narrowed credentials must explicitly hold this read
+    /// permission (`S-3`).
+    pub member_directory_read_perm: Option<String>,
     pub resource: Option<RouteResource>,
     pub timeouts: Timeouts,
     pub max_body_bytes: u64,
@@ -292,11 +296,15 @@ impl RouteMap {
     }
 
     pub fn find_route(&self, path: &str, method: &str) -> Option<Matched> {
-        let request: Vec<&str> = path.split('/').collect();
+        let segments = canonicalize_path(path).ok()?;
+        self.find_route_segments(&segments, method)
+    }
+
+    pub fn find_route_segments(&self, segments: &[String], method: &str) -> Option<Matched> {
         self.by_method
             .get(method)?
             .iter()
-            .find_map(|compiled| match_segments(compiled, &request))
+            .find_map(|compiled| match_segments(compiled, segments))
     }
 
     pub fn route_count(&self) -> usize {
@@ -366,7 +374,7 @@ pub fn compile_policies(
         .collect()
 }
 
-fn match_segments(compiled: &CompiledRoute, request: &[&str]) -> Option<Matched> {
+fn match_segments(compiled: &CompiledRoute, request: &[String]) -> Option<Matched> {
     if compiled.segments.len() != request.len() {
         return None;
     }
@@ -383,9 +391,9 @@ fn match_segments(compiled: &CompiledRoute, request: &[&str]) -> Option<Matched>
     let mut params = BTreeMap::new();
     for (segment, value) in compiled.segments.iter().zip(request) {
         match segment {
-            Segment::Chain(i) => refs[*i] = (*value).to_string(),
+            Segment::Chain(i) => refs[*i] = value.clone(),
             Segment::Param(name) => {
-                params.insert(name.clone(), (*value).to_string());
+                params.insert(name.clone(), value.clone());
             }
             Segment::Literal(_) => {}
         }
@@ -466,6 +474,18 @@ fn build_route(
         }
     };
 
+    let member_directory_read_perm =
+        if matches!(required, Required::AnyMember) && is_member_directory_route(doc) {
+            chain.first().map(|root_kind| {
+                kinds
+                    .list_permission(root_kind)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("{root_kind}:read"))
+            })
+        } else {
+            None
+        };
+
     Ok(CompiledRoute {
         segments,
         route: Arc::new(Route {
@@ -481,11 +501,21 @@ fn build_route(
             audit: doc.audit,
             allow_deleted: doc.allow_deleted,
             require_jwt: doc.require_jwt,
+            member_directory_read_perm,
             resource,
             timeouts,
             max_body_bytes: service.max_body_bytes,
         }),
     })
+}
+
+fn is_member_directory_route(doc: &RouteDoc) -> bool {
+    let lookup = doc.method == "POST"
+        && (doc.upstream.ends_with("/members/lookup") || doc.path.ends_with("/members/lookup"));
+    let get_by_id = doc.method == "GET"
+        && (doc.upstream.ends_with("/members/{member_id}")
+            || doc.path.ends_with("/members/{member_id}"));
+    lookup || get_by_id
 }
 
 /// A path's segments. Each `{param}` is a whole segment; one named for a chain
@@ -588,6 +618,19 @@ mod tests {
             map.find_route("/a/b/c", "GET").unwrap().route.path,
             "/a/b/{y}"
         );
+        // Percent-encoded literal segments canonicalize BEFORE matching (closes %73ettings smuggling).
+        assert_eq!(
+            map.find_route("/api/%68ealth", "GET")
+                .unwrap()
+                .route
+                .service,
+            "a"
+        );
+        assert!(map.find_route("/api/%2e%2e", "GET").is_none());
+        assert!(map.find_route("/api/a%2fb", "GET").is_none());
+        assert!(map.find_route("/api/a%5cb", "GET").is_none());
+        assert!(map.find_route("/api/a\\b", "GET").is_none());
+        assert!(map.find_route("/api/%2568ealth", "GET").is_none());
         assert!(map.find_route("/api/x", "POST").is_none());
         assert!(map.find_route("/api/", "GET").is_none());
         assert!(map.find_route("/api/x/", "GET").is_none());

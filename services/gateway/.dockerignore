@@ -1,5 +1,11 @@
 .git
 .github
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.jwk
 *.md
 target/
 tmp/

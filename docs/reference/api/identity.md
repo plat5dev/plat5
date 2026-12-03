@@ -1,6 +1,6 @@
 # Identity service API
 
-What identity's [built-in routes](../config/builtin-services.md) point at, and what any other front door calls. Every path is ids; nothing here resolves slugs. Concepts: [access](../../concepts/access.md), [lifecycle](../../concepts/lifecycle.md).
+What identity's [built-in routes](../config/plat5-yml.md#built-in-services) point at, and what any other front door calls. Every path is ids; nothing here resolves slugs. Concepts: [access](../../concepts/access.md), [lifecycle](../../concepts/lifecycle.md).
 
 The service is a function of the URL. Its own API addresses everything by id: `/nodes/{node_id}/…`, `/users/{user_id}/…`. Slugs exist only at the gateway; declarative `identity: true` in `plat5.yml` maps public paths onto these.
 
@@ -75,7 +75,7 @@ Available whenever `roles` is configured (`roles` only or `authorizer` + `roles`
 
 ## Users
 
-End users, by user id. Not behind any built-in public route except the caller's own ([built-in services](../config/builtin-services.md)); for an operator plane and other front doors.
+End users, by user id. Not behind any built-in public route except the caller's own ([built-in services](../config/plat5-yml.md#built-in-services)); for an operator plane and other front doors.
 
 | Method | Path | Notes |
 |--------|------|--------|
@@ -112,7 +112,7 @@ A service account gets a member in its tree: its bindings can sit anywhere in it
 
 | Method | Path | Notes |
 |--------|------|--------|
-| `GET`, `POST` | `/nodes/{root_id}/invites` | [Invites](#invite). Post: `{ email?, role?, grants?, max_uses?, expires_in? }`, **201** with `token`, shown once. When `roles` is configured (`roles` only or `authorizer` + `roles`), `role` (bound at the root) and `grants` (bound on child nodes) are both optional; when `authorizer` is used without `roles`, both `role` and `grants` must be omitted (**422** if passed). Optional `email` (lowercased) restricts redemption to a user with that verified IdP email |
+| `GET`, `POST` | `/nodes/{root_id}/invites` | [Invites](#invite). Post: `{ email?, role?, grants?, max_uses?, expires_in? }`, **201** with `token`, shown once. An empty `{}` body is valid as a Layer A membership-only invite in every authorization mode (including authorizer-only mode when no built-in `roles` are configured). When `roles` is configured (`roles` only or `authorizer` + `roles`), `role` (bound at the root) and `grants` (bound on child nodes) are both optional; when `authorizer` is used without `roles`, both `role` and `grants` must be omitted (**422** if passed). Optional `email` (lowercased) restricts redemption to a user with that verified IdP email |
 | `DELETE` | `/nodes/{root_id}/invites/{invite_id}` | Revoke. **204**, again **204** |
 
 `expires_in` is how long the token works, a duration (`7d`, `8h`: a whole number and `s`, `m`, `h` or `d`), default `7d`, from `60s` to `30d`. `max_uses` omitted is 1, a number is that many, and `null` is unlimited. `grants` are `[{ node_id, role }]`: live nodes below the root, each once, each role bindable at that node's kind.
@@ -159,11 +159,11 @@ Predefined roles appear first (sorted by `id`), followed by custom roles (sorted
 
 ## Shapes
 
-Lists are [paginated](../lists.md) under the plural key. Times are RFC 3339, UTC. Every field holding an id ends in `_id`, except a resource's own `id`.
+Lists are [paginated](../standards.md#list-pagination) under the plural key. Times are RFC 3339, UTC. Every field holding an id ends in `_id`, except a resource's own `id`.
 
 #### Node
 
-`{ id, kind, parent_id, root_id, slug, display_name, status, deleted_at, purge_after, created_at, updated_at, ancestors }`, on every response that returns a node (`POST /roots/{kind}` also includes `creator_member_id`). `status` is `active`, `deleted` or `purged`. `purge_after` is when a deleted node is purged, `null` while live. `slug` is `null` once it's freed: on a purged node below a root, and on a root whose slug was [released](#slug-release), here and in `ancestors`. `ancestors` is `[{ id, kind, slug, display_name }]`, root first, without the node itself; `[]` on a root. A console builds its own URLs from it.
+`{ id, kind, parent_id, root_id, slug, display_name, status, deleted_at, purge_after, created_at, updated_at, ancestors }`, on every response that returns a node (`POST /roots/{kind}` also includes `creator_member_id`). `status` is `active`, `deleted` or `purged`. `purge_after` is when a deleted node is purged, `null` while live. `slug` is `null` once it's freed: on a purged node below a root, and on a root whose slug was [released](#nodes), here and in `ancestors`. `ancestors` is `[{ id, kind, slug, display_name }]`, root first, without the node itself; `[]` on a root. A console builds its own URLs from it.
 
 #### Binding
 
@@ -248,7 +248,7 @@ On create (**201**), the response includes the one-time invite secret in `"token
 
 ## Errors
 
-All responses use the [Plat5 error envelope](../errors.md).
+All responses use the [Plat5 error envelope](../standards.md#error-responses).
 
 | Case | Status |
 |------|--------|
@@ -261,7 +261,7 @@ All responses use the [Plat5 error envelope](../errors.md).
 | `required_idp_claims` key not listed in control-plane `policy_claims` | **422** |
 | Child kind, on a list or a create, that isn't a kind whose parent is this node's kind | **422** |
 | `X-Plat5-Member-Id` naming no active member of the node's tree, or `X-Plat5-User-Id` naming no active user | **400** |
-| An invite missing both `role` and `grants` when `roles` is configured, or `GET /nodes/{child_id}/roles?all=true` | **422** |
+| `GET /nodes/{child_id}/roles?all=true` on a non-root node | **422** |
 | Restore with a deleted parent; create under a deleted node | **409** `PARENT_DELETED` (`{ parent_id }`) |
 | Restore past `deletion_grace` | **409** `GRACE_EXPIRED` |
 | Release the slug of a node that isn't a purged root | **409** `SLUG_NOT_RELEASABLE` |

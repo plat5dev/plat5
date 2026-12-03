@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/ed25519"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -10,6 +12,7 @@ import (
 	"unicode"
 
 	"github.com/plat5dev/plat5/identity/feed"
+	"github.com/plat5dev/plat5/internal/svc/signing"
 )
 
 const (
@@ -21,30 +24,48 @@ const (
 )
 
 // Config is process-level identity service configuration.
-// OTEL_* stays in the telemetry package (standard env contract).
+// OTEL_* and LOG_LEVEL stay in the shared telemetry package.
 // There is no SMTP configuration: identity does not send invite (or any) email.
 type Config struct {
-	Port         string
-	InternalPort string
-	// DatabaseURL is DATABASE_URL: Postgres connection string. Required.
-	DatabaseURL string
-	// AppRole is APP_ROLE: the least-privilege runtime role granted by
-	// `identity migrate` (default: identity_app).
-	AppRole string
-	// SecretBrand starts every secret identity mints, API keys and invite
-	// tokens (docs/reference/api/identity.md#secrets).
-	SecretBrand string
-	// ControlPlaneURL is CONTROL_PLANE_URL: the control plane's internal base
-	// URL, where identity reads the config. Required for `serve`.
-	ControlPlaneURL string
-	// Authorizer is optional external AuthZEN 1.0 PDP wiring (AUTHORIZER_*),
-	// activated whenever the loaded control-plane snapshot enables authorizer.
-	Authorizer *feed.Authorizer
+	Port                     string
+	InternalPort             string
+	DatabaseURL              string
+	AppRole                  string
+	SecretBrand              string
+	ControlPlaneURL          string
+	Authorizer               *feed.Authorizer
+	GatewaySigningKeys       map[string]ed25519.PublicKey
+	OperatorSigningKeys      map[string]ed25519.PublicKey
+	RequireUpstreamSignature bool
 }
 
-// Load reads configuration for the given subcommand (`serve` or `migrate`).
+// Load reads configuration for the given subcommand (`serve`, `migrate`, `healthcheck`).
 func Load(cmd string) (Config, error) {
-	databaseURL, err := parseDatabaseURL(os.Getenv("DATABASE_URL"))
+	return LoadFrom(cmd, os.LookupEnv)
+}
+
+// LoadFrom reads configuration using lookupEnv, for deterministic unit tests.
+func LoadFrom(cmd string, lookupEnv func(string) (string, bool)) (Config, error) {
+	getenv := func(k string) string {
+		v, _ := lookupEnv(k)
+		return v
+	}
+	envOr := func(key, fallback string) string {
+		if v := strings.TrimSpace(getenv(key)); v != "" {
+			return v
+		}
+		return fallback
+	}
+
+	if cmd == "healthcheck" {
+		intPort := envOr("INTERNAL_PORT", defaultInternalPort)
+		if p, err := strconv.Atoi(intPort); err != nil || p < 1 || p > 65535 {
+			return Config{}, fmt.Errorf("INTERNAL_PORT must be a valid port number")
+		}
+		return Config{InternalPort: intPort}, nil
+	}
+
+	databaseURL, err := parseDatabaseURL(getenv("DATABASE_URL"))
 	if err != nil {
 		return Config{}, err
 	}
@@ -54,37 +75,84 @@ func Load(cmd string) (Config, error) {
 			DatabaseURL: databaseURL,
 			AppRole:     envOr("APP_ROLE", "identity_app"),
 		}, nil
-	case "serve":
-		brand, err := secretBrandFromEnv()
-		if err != nil {
-			return Config{}, err
-		}
-		controlPlane, err := parseControlPlaneURL(os.Getenv("CONTROL_PLANE_URL"))
-		if err != nil {
-			return Config{}, err
-		}
-		authorizer, err := authorizerFromEnv()
-		if err != nil {
-			return Config{}, err
-		}
-		return Config{
-			Port:            envOr("PORT", defaultPort),
-			InternalPort:    envOr("INTERNAL_PORT", defaultInternalPort),
-			DatabaseURL:     databaseURL,
-			SecretBrand:     brand,
-			ControlPlaneURL: controlPlane,
-			Authorizer:      authorizer,
-		}, nil
-	default:
-		return Config{}, fmt.Errorf("usage: identity migrate|serve")
-	}
-}
 
-func authorizerFromEnv() (*feed.Authorizer, error) {
-	urlRaw, urlSet := os.LookupEnv("AUTHORIZER_URL")
-	tokRaw, tokSet := os.LookupEnv("AUTHORIZER_TOKEN")
-	timeoutRaw, timeoutSet := os.LookupEnv("AUTHORIZER_TIMEOUT")
-	return parseAuthorizerEnv(urlRaw, urlSet, tokRaw, tokSet, timeoutRaw, timeoutSet)
+	case "serve":
+		port := envOr("PORT", defaultPort)
+		intPort := envOr("INTERNAL_PORT", defaultInternalPort)
+		pPub, errPub := strconv.Atoi(port)
+		if errPub != nil || pPub < 1 || pPub > 65535 {
+			return Config{}, fmt.Errorf("PORT must be a valid port number")
+		}
+		pInt, errInt := strconv.Atoi(intPort)
+		if errInt != nil || pInt < 1 || pInt > 65535 {
+			return Config{}, fmt.Errorf("INTERNAL_PORT must be a valid port number")
+		}
+		if pPub == pInt {
+			return Config{}, fmt.Errorf("PORT (%d) and INTERNAL_PORT (%d) must differ", pPub, pInt)
+		}
+
+		brand := defaultSecretBrand
+		if raw, ok := lookupEnv("SECRET_BRAND"); ok {
+			brand, err = parseSecretBrand(raw)
+			if err != nil {
+				return Config{}, err
+			}
+		}
+		controlPlane, err := parseControlPlaneURL(getenv("CONTROL_PLANE_URL"))
+		if err != nil {
+			return Config{}, err
+		}
+		urlRaw, urlSet := lookupEnv("AUTHORIZER_URL")
+		tokRaw, tokSet := lookupEnv("AUTHORIZER_TOKEN")
+		timeoutRaw, timeoutSet := lookupEnv("AUTHORIZER_TIMEOUT")
+		authorizer, err := parseAuthorizerEnv(urlRaw, urlSet, tokRaw, tokSet, timeoutRaw, timeoutSet)
+		if err != nil {
+			return Config{}, err
+		}
+
+		var gwKeys, opKeys map[string]ed25519.PublicKey
+		if raw := strings.TrimSpace(getenv("UPSTREAM_SIGNING_PUBLIC_KEYS")); raw != "" {
+			gwKeys, err = signing.ParsePublicKeys(raw)
+			if err != nil {
+				return Config{}, fmt.Errorf("UPSTREAM_SIGNING_PUBLIC_KEYS: %w", err)
+			}
+		}
+		if raw := strings.TrimSpace(getenv("OPERATOR_SIGNING_PUBLIC_KEYS")); raw != "" {
+			opKeys, err = signing.ParsePublicKeys(raw)
+			if err != nil {
+				return Config{}, fmt.Errorf("OPERATOR_SIGNING_PUBLIC_KEYS: %w", err)
+			}
+		}
+		requireSig := false
+		if raw := strings.ToLower(strings.TrimSpace(getenv("REQUIRE_UPSTREAM_SIGNATURE"))); raw != "" {
+			switch raw {
+			case "true", "1":
+				requireSig = true
+			case "false", "0":
+				requireSig = false
+			default:
+				return Config{}, fmt.Errorf("REQUIRE_UPSTREAM_SIGNATURE=%q: want true or false", raw)
+			}
+		}
+		if requireSig && len(gwKeys) == 0 && len(opKeys) == 0 {
+			return Config{}, errors.New("REQUIRE_UPSTREAM_SIGNATURE=true requires UPSTREAM_SIGNING_PUBLIC_KEYS or OPERATOR_SIGNING_PUBLIC_KEYS")
+		}
+
+		return Config{
+			Port:                     port,
+			InternalPort:             intPort,
+			DatabaseURL:              databaseURL,
+			SecretBrand:              brand,
+			ControlPlaneURL:          controlPlane,
+			Authorizer:               authorizer,
+			GatewaySigningKeys:       gwKeys,
+			OperatorSigningKeys:      opKeys,
+			RequireUpstreamSignature: requireSig,
+		}, nil
+
+	default:
+		return Config{}, fmt.Errorf("usage: identity migrate|serve|healthcheck")
+	}
 }
 
 func hasControlChar(s string) bool {
@@ -180,22 +248,12 @@ func parseDatabaseURL(raw string) (string, error) {
 	return u, nil
 }
 
-// parseControlPlaneURL: identity doesn't listen until it has the control
-// plane's config, so a missing URL fails boot.
 func parseControlPlaneURL(raw string) (string, error) {
 	u := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if u == "" {
 		return "", fmt.Errorf("CONTROL_PLANE_URL is required")
 	}
 	return u, nil
-}
-
-func secretBrandFromEnv() (string, error) {
-	raw, ok := os.LookupEnv("SECRET_BRAND")
-	if !ok {
-		return defaultSecretBrand, nil
-	}
-	return parseSecretBrand(raw)
 }
 
 func parseSecretBrand(raw string) (string, error) {
@@ -214,11 +272,4 @@ func parseSecretBrand(raw string) (string, error) {
 		}
 	}
 	return s, nil
-}
-
-func envOr(key, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
-	}
-	return fallback
 }

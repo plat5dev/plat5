@@ -12,7 +12,7 @@ On every request the gateway answers three questions: who is calling (the creden
 
 | Concept | What it is |
 |---|---|
-| **Root kind** | A top-level kind with no parent (`organization`, `workspace`, …). Each root node is a **tenant / isolation boundary** owning members, groups, invites, custom roles, security policy, rate-limit tier, and a deployment-wide slug namespace (with tombstones on purge). Deployments may declare `1..N` root kinds ([`reference/config/kinds.md`](../reference/config/kinds.md)) |
+| **Root kind** | A top-level kind with no parent (`organization`, `workspace`, …). Each root node is a **tenant / isolation boundary** owning members, groups, invites, custom roles, security policy, rate-limit tier, and a deployment-wide slug namespace (with tombstones on purge). Deployments may declare `1..N` root kinds ([`plat5.yml` kinds](../reference/config/plat5-yml.md#kinds)) |
 | **Child kind** | A nested kind with one parent kind (`project`, `environment`, …). Child nodes form **nested scopes** inside their root's tree, inherit access downward, and release their slug per `(parent_id, kind)` on purge |
 | **Node** | One instance of a kind: `id`, `kind`, `parent_id`, `root_id`, `slug`, `display_name`, `status`. Everything else about a node is service data keyed by its id (roots also have optional `security-policy` and `rate-limit-tier` sub-resources) |
 | **Chain** | A node and its ancestors, root first. Each kind has one chain of kinds, so each node has one canonical chain |
@@ -23,7 +23,7 @@ On every request the gateway answers three questions: who is calling (the creden
 | **Binding** | A role for a member or a group on one node of its tree, optionally expiring (`expires_at`), when `roles` is configured. A subject can hold multiple distinct roles on the same node |
 | **Role** | A named role bindable at some kinds: predefined in `roles` (mapping to permissions in built-in RBAC, or forwarded as role slugs when paired with an external `authorizer`), or (when `custom_roles` is enabled in built-in RBAC) defined per root via identity's API ([`concepts/access.md`](access.md)). Plat5 names no roles |
 | **Permission** | What a route can require, and what a service asks identity about outside a request |
-| **Authorizer** | An optional external OpenID AuthZEN 1.0 PDP configured at the top level in place of built-in RBAC, optionally paired with Plat5-managed `roles` (`authorizer.roles_property`, optional `authorizer.require_roles`) and record-level `resource` templates on routes ([`reference/config/authorizer.md`](../reference/config/authorizer.md)) |
+| **Authorizer** | An optional external OpenID AuthZEN 1.0 PDP configured at the top level in place of built-in RBAC, optionally paired with Plat5-managed `roles` (`authorizer.roles_property`, optional `authorizer.require_roles`) and record-level `resource` templates on routes ([`plat5.yml` authorizer](../reference/config/plat5-yml.md#authorizer)) |
 | **Security policy** | Optional per-root guardrails enforced at admit: `allow_personal_keys`, `allow_member_keys`, `allow_service_account_keys`, root-wide `allowed_cidrs`, and `required_idp_claims` ([`concepts/access.md`](access.md#roles-and-bindings)) |
 | **Route scope** | `scope: <kind>` addresses a node of that kind; `scope: user` is the caller as a user, with no node; `scope: public` has no caller ([`reference/config/services.md`](../reference/config/services.md)) |
 | **Credential** | A verified IdP JWT (from `1..N` trusted issuers) or one of three non-overlapping API key classes: personal `user_key` (`{brand}-uk-1-…`), single-tree human `member_key` (`{brand}-mk-1-…`), or node-owned `service_account_key` (`{brand}-sa-1-…`). Keys may be narrowed with `allowed_permissions`, `allowed_roots` (`user_key`), `allowed_cidrs`, and `expires_at` |
@@ -41,7 +41,7 @@ Every node has a slug, fixed at creation. Fixed rules, not config:
 |------|--|
 | Shape | Lowercase letters, digits and hyphens; starts with a letter, doesn't end with a hyphen; 3 to 63 characters. Never an id: ids start with a digit |
 | Uniqueness | Per `(parent_id, kind)`. Roots have `parent_id = NULL` and share one global root namespace per kind |
-| Reuse | A child node's slug is free again once the node is purged. A root's slug never is: a purged root keeps its row as a tombstone (slug, id, kind) so an external config holding an old org slug can't silently route to a stranger's org. An operator can release a purged root's slug ([slug release](../reference/api/identity.md#slug-release)) |
+| Reuse | A child node's slug is free again once the node is purged. A root's slug never is: a purged root keeps its row as a tombstone (slug, id, kind) so an external config holding an old org slug can't silently route to a stranger's org. An operator can release a purged root's slug ([slug release](../reference/api/identity.md#nodes)) |
 | Generation | Omitted on create: generated from the display name, lowercased, with each run of other characters as `-`, trimmed. Prefixed with the kind name when it would start with a digit or be too short (`project-42`). `-2`, `-3` on collision; reserved slugs and root tombstones count as taken |
 | Reserved | `reserved_slugs` in config. **422** |
 

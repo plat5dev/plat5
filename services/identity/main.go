@@ -1,16 +1,21 @@
 // Command identity serves Plat5's tenancy, principal, credential, and RBAC store.
 //
-//	identity migrate   as the schema owner: migrations, then the app role's grants
-//	identity serve     as the app role: public service API and internal decision/event feeds
+//	identity migrate     as the schema owner: migrations, then the app role's grants
+//	identity serve       as the app role: public service API and internal decision/event feeds
+//	identity healthcheck probe http://127.0.0.1:$INTERNAL_PORT/health/live
 package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
-	"log"
+	"io"
+	"log/slog"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,14 +30,22 @@ import (
 	"github.com/plat5dev/plat5/identity/db"
 	apierrors "github.com/plat5dev/plat5/identity/errors"
 	"github.com/plat5dev/plat5/identity/feed"
+	"github.com/plat5dev/plat5/identity/internal/httpx"
 	"github.com/plat5dev/plat5/identity/lifecycle"
 	"github.com/plat5dev/plat5/identity/members"
 	"github.com/plat5dev/plat5/identity/metrics"
 	"github.com/plat5dev/plat5/identity/middleware"
 	"github.com/plat5dev/plat5/identity/nodes"
 	"github.com/plat5dev/plat5/identity/rbac"
-	"github.com/plat5dev/plat5/identity/telemetry"
+	"github.com/plat5dev/plat5/internal/svc/healthcheck"
+	"github.com/plat5dev/plat5/internal/svc/redact"
+	"github.com/plat5dev/plat5/internal/svc/signing"
+	"github.com/plat5dev/plat5/internal/svc/signing/fibersig"
+	svctelem "github.com/plat5dev/plat5/internal/svc/telemetry"
 )
+
+// Version is injected at build time via -ldflags "-X main.Version=...".
+var Version = "dev"
 
 func main() {
 	cmd := ""
@@ -42,14 +55,12 @@ func main() {
 		args = os.Args[2:]
 	}
 	if err := run(cmd, args); err != nil {
-		log.Fatalf("identity %s: %v", cmd, err)
+		fmt.Fprintf(os.Stderr, "identity %s: %v\n", cmd, err)
+		os.Exit(1)
 	}
 }
 
 func run(cmd string, args []string) error {
-	if len(args) > 0 {
-		return fmt.Errorf("unexpected arguments: %v", args)
-	}
 	cfg, err := config.Load(cmd)
 	if err != nil {
 		return err
@@ -58,23 +69,49 @@ func run(cmd string, args []string) error {
 	defer stop()
 
 	switch cmd {
+	case "healthcheck":
+		path := "/health/ready"
+		if len(args) == 1 && (args[0] == "--live" || args[0] == "/health/live") {
+			path = "/health/live"
+		} else if len(args) > 0 && !(len(args) == 1 && (args[0] == "--ready" || args[0] == "/health/ready")) {
+			return fmt.Errorf("unexpected arguments: %v", args)
+		}
+		port, err := strconv.Atoi(cfg.InternalPort)
+		if err != nil {
+			return fmt.Errorf("invalid INTERNAL_PORT %q: %w", cfg.InternalPort, err)
+		}
+		return healthcheck.Run(port, path)
+
 	case "migrate":
+		fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		strict := fs.Bool("strict", false, "fail if database schema is newer than this binary")
+		if err := fs.Parse(args); err != nil {
+			return err
+		}
+		if fs.NArg() > 0 {
+			return fmt.Errorf("unexpected arguments: %v", fs.Args())
+		}
+		logger := svctelem.NewLogger(os.Stdout, slog.LevelInfo)
 		pool, err := db.Connect(ctx, cfg.DatabaseURL)
 		if err != nil {
 			return fmt.Errorf("failed to connect to postgres: %w", err)
 		}
 		defer pool.Close()
-		if err := db.Migrate(ctx, pool, cfg.AppRole); err != nil {
+		if err := db.MigrateWithOptions(ctx, pool, cfg.AppRole, *strict, logger); err != nil {
 			return fmt.Errorf("failed to migrate database: %w", err)
 		}
-		log.Printf("migrated identity schema version=%s app_role=%s", db.LatestVersion(), cfg.AppRole)
+		logger.Info("migrated identity schema", "version", db.LatestVersion(), "app_role", cfg.AppRole)
 		return nil
 
 	case "serve":
+		if len(args) > 0 {
+			return fmt.Errorf("unexpected arguments: %v", args)
+		}
 		return serve(ctx, stop, cfg)
 
 	default:
-		return fmt.Errorf("usage: identity migrate|serve")
+		return fmt.Errorf("usage: identity migrate|serve|healthcheck")
 	}
 }
 
@@ -82,26 +119,29 @@ func serve(runCtx context.Context, stop context.CancelFunc, cfg config.Config) e
 	// Register prometheus metrics before OTLP bridge so the first export sees them.
 	metrics.Init()
 
-	telem, err := telemetry.Init(runCtx)
+	telem, err := svctelem.Init(runCtx, svctelem.Config{
+		ServiceName: "identity",
+		Version:     Version,
+	})
 	if err != nil {
 		return fmt.Errorf("failed to initialize telemetry: %w", err)
 	}
+	baseLogger := telem.Logger()
 
 	pool, err := db.Connect(runCtx, cfg.DatabaseURL)
 	if err != nil {
 		return fmt.Errorf("failed to connect to postgres: %w", err)
 	}
 	defer pool.Close()
+	metrics.RegisterPoolMetrics(pool)
 
 	if err := db.CheckAppRole(runCtx, pool); err != nil {
 		return err
 	}
 
-	baseLogger := telem.Logger()
-
 	src := &feed.Source{}
 	follower := feed.NewFollower(cfg.ControlPlaneURL, src, baseLogger).
-		WithReplica(telemetry.ServiceInstanceID()).
+		WithReplica(svctelem.ServiceInstanceID("identity")).
 		WithAuthorizer(cfg.Authorizer)
 
 	pdp := access.NewHTTPPDP()
@@ -111,9 +151,14 @@ func serve(runCtx context.Context, stop context.CancelFunc, cfg config.Config) e
 	accessStore := access.NewStore(pool, cfg.SecretBrand, memberStore).WithPDP(pdp)
 	invalidationStore := lifecycle.NewInvalidationStore(pool)
 	invalidationHandler := lifecycle.NewInvalidationHandler(invalidationStore, src, lifecycle.LongPollWait)
+	lifecycleHandler := lifecycle.NewHandler(lifecycle.NewStore(pool), lifecycle.LongPollWait)
+
 	nodeStore.WithInvalidationNotifier(invalidationHandler.Notify)
+	nodeStore.WithEventNotifier(lifecycleHandler.Notify)
 	memberStore.WithInvalidationNotifier(invalidationHandler.Notify)
+	memberStore.WithEventNotifier(lifecycleHandler.Notify)
 	rbacStore.WithInvalidationNotifier(invalidationHandler.Notify)
+
 	sweeper := nodes.NewSweeper(nodeStore, baseLogger)
 	sweeper.Also("expire invites", memberStore.ExpireInvites)
 	sweeper.Also("prune admit invalidations", invalidationStore.Prune)
@@ -122,17 +167,26 @@ func serve(runCtx context.Context, stop context.CancelFunc, cfg config.Config) e
 	memberHandler := members.NewHandler(memberStore, src)
 	rbacHandler := rbac.NewHandler(rbacStore, src)
 	accessHandler := access.NewHandler(accessStore, src)
-	lifecycleHandler := lifecycle.NewHandler(lifecycle.NewStore(pool), lifecycle.LongPollWait)
 
-	app := newPublicApp(telem, nodeHandler, memberHandler, rbacHandler)
-	internalApp := newInternalApp(telem, pool, src, lifecycleHandler, invalidationHandler, nodeHandler, accessHandler)
+	var verifier *signing.Verifier
+	if len(cfg.GatewaySigningKeys) > 0 || len(cfg.OperatorSigningKeys) > 0 {
+		verifier = signing.NewVerifier(signing.VerifierConfig{
+			CustomerKeys:      cfg.GatewaySigningKeys,
+			OperatorKeys:      cfg.OperatorSigningKeys,
+			RequireBodyDigest: true,
+		})
+	}
+
+	var draining atomic.Bool
+	app := newPublicApp(telem, nodeHandler, memberHandler, rbacHandler, verifier)
+	internalApp := newInternalApp(telem, pool, src, lifecycleHandler, invalidationHandler, nodeHandler, accessHandler, &draining)
 
 	// Bind the internal listener first so /health/live (200), /health/ready
 	// (503 until the first snapshot loads), /metrics, and /internal/routes
 	// answer while waiting for the control plane.
 	errCh := make(chan error, 2)
 	go func() {
-		errCh <- internalApp.Listen(":" + cfg.InternalPort)
+		errCh <- internalApp.Listen(":"+cfg.InternalPort, fiber.ListenConfig{DisableStartupMessage: true})
 	}()
 
 	var wg sync.WaitGroup
@@ -147,13 +201,13 @@ func serve(runCtx context.Context, stop context.CancelFunc, cfg config.Config) e
 	select {
 	case err := <-loadDone:
 		if err != nil {
-			baseLogger.Info().Err(err).Msg("stopped before config loaded")
+			baseLogger.Info("stopped before config loaded", "error_message", err.Error())
 		} else {
 			loaded = true
 		}
 	case err := <-errCh:
 		if err != nil {
-			baseLogger.Error().Err(err).Msg("internal server exited unexpectedly")
+			baseLogger.Error("internal server exited unexpectedly", "error_message", err.Error())
 			listenErr = err
 		}
 		stop()
@@ -182,63 +236,97 @@ func serve(runCtx context.Context, stop context.CancelFunc, cfg config.Config) e
 			invalidationHandler.Follow(runCtx, lifecycle.PollInterval, baseLogger)
 		}()
 
-		baseLogger.Info().
-			Str("port", cfg.Port).
-			Str("internal_port", cfg.InternalPort).
-			Str("secret_brand", cfg.SecretBrand).
-			Int64("revision", src.Current().Revision).
-			Msg("starting identity server")
+		baseLogger.Info("starting identity server",
+			"port", cfg.Port,
+			"internal_port", cfg.InternalPort,
+			"secret_brand", cfg.SecretBrand,
+			"revision", src.Current().Revision,
+			"version", Version,
+			"upstream_signature_verification", verifier != nil && verifier.Enabled(),
+		)
 
 		go func() {
-			errCh <- app.Listen(":" + cfg.Port)
+			errCh <- app.Listen(":"+cfg.Port, fiber.ListenConfig{DisableStartupMessage: true})
 		}()
 
 		select {
 		case <-runCtx.Done():
-			baseLogger.Info().Msg("shutdown signal received")
+			baseLogger.Info("shutdown signal received")
 		case err := <-errCh:
 			if err != nil {
-				baseLogger.Error().Err(err).Msg("server exited unexpectedly")
+				baseLogger.Error("server exited unexpectedly", "error_message", err.Error())
 				listenErr = err
 			}
 			stop()
 		}
 	}
 
+	draining.Store(true)
 	stop()
+	lifecycleHandler.Close()
+	invalidationHandler.Close()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	var sdWG sync.WaitGroup
 	if loaded {
-		if err := app.ShutdownWithContext(shutdownCtx); err != nil {
-			baseLogger.Error().Err(err).Msg("public server shutdown")
+		sdWG.Add(1)
+		go func() {
+			defer sdWG.Done()
+			if err := app.ShutdownWithContext(shutdownCtx); err != nil {
+				baseLogger.Error("public server shutdown", "error_message", err.Error())
+			}
+		}()
+	}
+	sdWG.Add(1)
+	go func() {
+		defer sdWG.Done()
+		if err := internalApp.ShutdownWithContext(shutdownCtx); err != nil {
+			baseLogger.Error("internal server shutdown", "error_message", err.Error())
 		}
-	}
-	if err := internalApp.ShutdownWithContext(shutdownCtx); err != nil {
-		baseLogger.Error().Err(err).Msg("internal server shutdown")
-	}
+	}()
+	sdWG.Wait()
 	wg.Wait()
-	if err := telem.Shutdown(shutdownCtx); err != nil {
-		baseLogger.Error().Err(err).Msg("telemetry shutdown")
+
+	telemCtx, telemCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer telemCancel()
+	if err := telem.Shutdown(telemCtx); err != nil {
+		baseLogger.Error("telemetry shutdown", "error_message", err.Error())
 	}
-	baseLogger.Info().Msg("shutdown complete")
+	baseLogger.Info("shutdown complete")
 	return listenErr
 }
 
-func newPublicApp(telem *telemetry.Telemetry, nodeHandler *nodes.Handler, memberHandler *members.Handler, rbacHandler *rbac.Handler) *fiber.App {
+func newPublicApp(
+	telem *svctelem.Telemetry,
+	nodeHandler *nodes.Handler,
+	memberHandler *members.Handler,
+	rbacHandler *rbac.Handler,
+	verifier *signing.Verifier,
+) *fiber.App {
 	app := fiber.New(fiber.Config{
 		AppName:      "identity",
+		BodyLimit:    httpx.MaxBodyBytes,
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 30 * time.Second,
+		IdleTimeout:  120 * time.Second,
 		ErrorHandler: apierrors.FiberErrorHandler,
 	})
-	app.Use(recover.New())
-	app.Use(otel.Middleware(
-		otel.WithTracerProvider(middleware.HTTPServerTracerProvider(telem.TracerProvider())),
-		otel.WithPropagators(telem.Propagator()),
-		otel.WithoutMetrics(true),
-		otel.WithSpanNameFormatter(middleware.HTTPSpanName),
-	))
-	app.Use(middleware.RequestLogger(telem))
+	app.Use(recover.New(recover.Config{EnableStackTrace: true}))
+	app.Use(middleware.SecurityHeaders())
+	if telem != nil {
+		app.Use(otel.Middleware(
+			otel.WithTracerProvider(redact.HTTPServerTracerProvider(telem.TracerProvider())),
+			otel.WithPropagators(telem.Propagator()),
+			otel.WithoutMetrics(true),
+			otel.WithSpanNameFormatter(middleware.HTTPSpanName),
+		))
+		app.Use(middleware.RequestLogger(telem))
+	}
+	if verifier != nil && verifier.Enabled() {
+		app.Use(fibersig.Middleware(verifier, nil))
+	}
 
 	nodeHandler.Mount(app)
 	memberHandler.Mount(app)
@@ -247,30 +335,53 @@ func newPublicApp(telem *telemetry.Telemetry, nodeHandler *nodes.Handler, member
 }
 
 func newInternalApp(
-	telem *telemetry.Telemetry,
+	telem *svctelem.Telemetry,
 	pool *pgxpool.Pool,
 	src *feed.Source,
 	lifecycleHandler *lifecycle.Handler,
 	invalidationHandler *lifecycle.InvalidationHandler,
 	nodeHandler *nodes.Handler,
 	accessHandler *access.Handler,
+	draining *atomic.Bool,
 ) *fiber.App {
 	app := fiber.New(fiber.Config{
 		AppName:      "identity-internal",
+		BodyLimit:    httpx.MaxBodyBytes,
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 60 * time.Second, // long-poll /internal/events & /internal/admit-invalidations wait up to 25s
+		IdleTimeout:  120 * time.Second,
 		ErrorHandler: apierrors.FiberErrorHandler,
 	})
-	app.Use(recover.New())
+	app.Use(recover.New(recover.Config{EnableStackTrace: true}))
+	app.Use(middleware.SecurityHeaders())
 
 	app.Get("/health/live", func(c fiber.Ctx) error {
 		return c.JSON(fiber.Map{"status": "healthy"})
 	})
 	app.Get("/health/ready", func(c fiber.Ctx) error {
-		pingCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		if err := pool.Ping(pingCtx); err != nil || !src.Loaded() {
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"status": "unhealthy"})
+		isDraining := draining != nil && draining.Load()
+		cfgLoaded := src != nil && src.Loaded()
+		pgOK := false
+		if pool != nil && !isDraining {
+			pingCtx, cancel := context.WithTimeout(c.Context(), 2*time.Second)
+			pgOK = pool.Ping(pingCtx) == nil
+			cancel()
 		}
-		return c.JSON(fiber.Map{"status": "healthy"})
+		checks := fiber.Map{
+			"postgres_ready": pgOK,
+			"config_loaded":  cfgLoaded,
+			"draining":       isDraining,
+		}
+		if !pgOK || !cfgLoaded || isDraining {
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+				"status": "unhealthy",
+				"checks": checks,
+			})
+		}
+		return c.JSON(fiber.Map{
+			"status": "healthy",
+			"checks": checks,
+		})
 	})
 	app.Get("/metrics", adaptor.HTTPHandler(metrics.Handler()))
 	app.Get("/internal/routes", serveRouteManifest)
@@ -287,26 +398,25 @@ func newInternalApp(
 	app.Get(lifecycle.Path, middleware.FailureLogger(telem), lifecycleHandler.List)
 	app.Get(lifecycle.InvalidationsPath, middleware.FailureLogger(telem), requireConfig, invalidationHandler.List)
 
-	// Health and /metrics stay off traces and HTTP RED (docs/reference/health.md).
-	// No token: internal ports are reachable only inside the deployment's
-	// network (docs/reference/api/internal.md).
 	traced := func(prefix string) fiber.Router {
-		return app.Group(prefix,
-			otel.Middleware(
-				otel.WithTracerProvider(middleware.HTTPServerTracerProvider(telem.TracerProvider())),
-				otel.WithPropagators(telem.Propagator()),
-				otel.WithoutMetrics(true),
-				otel.WithSpanNameFormatter(middleware.HTTPSpanName),
-			),
-			middleware.RequestLogger(telem),
-			requireConfig,
-		)
+		var middlewares []any
+		if telem != nil {
+			middlewares = append(middlewares,
+				otel.Middleware(
+					otel.WithTracerProvider(redact.HTTPServerTracerProvider(telem.TracerProvider())),
+					otel.WithPropagators(telem.Propagator()),
+					otel.WithoutMetrics(true),
+					otel.WithSpanNameFormatter(middleware.HTTPSpanName),
+				),
+				middleware.RequestLogger(telem),
+			)
+		}
+		middlewares = append(middlewares, requireConfig)
+		return app.Group(prefix, middlewares...)
 	}
 	internalAPI := traced("/internal")
 	accessHandler.MountInternal(internalAPI)
 	nodeHandler.MountInternal(internalAPI)
-	// AuthZEN's access evaluation and resource search APIs, for services, at
-	// AuthZEN's paths (docs/reference/api/internal.md#access-evaluation).
 	accessHandler.MountAccess(traced("/access/v1"))
 	return app
 }

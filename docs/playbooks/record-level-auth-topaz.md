@@ -2,7 +2,7 @@
 
 How to pair Plat5's multi-tenant runtime with [Topaz](https://www.topaz.sh/) (or any OpenID AuthZEN 1.0 PDP such as Cerbos or OpenFGA with an AuthZEN adapter) for ReBAC/ABAC — **without** losing zero-auth services, uniform edge **403**s, node list filtering, or `POST /access/routes`.
 
-This playbook uses **full-external `authorizer` mode** (top-level `authorizer` without `roles`), because Topaz stores both relationships and policy. (Policy engines without their own role store, such as Cerbos or OPA, can alternatively combine `authorizer` with Plat5-stored `roles` — see [`reference/config/authorizer.md`](../reference/config/authorizer.md).) Whenever `authorizer` is set, the PDP decides every permission-gated route, node list filter (`list_permission`), and identity `/access/v1/*` check across all kinds, while Plat5 still handles authentication, tree membership, org security policies, suspension, credential scope narrowing, rate limits, and audit.
+This playbook uses **full-external `authorizer` mode** (top-level `authorizer` without `roles`), because Topaz stores both relationships and policy. (Policy engines without their own role store, such as Cerbos or OPA, can alternatively combine `authorizer` with Plat5-stored `roles` — see [`plat5.yml` authorizer](../reference/config/plat5-yml.md#authorizer).) Whenever `authorizer` is set, the PDP decides every permission-gated route, node list filter (`list_permission`), and identity `/access/v1/*` check across all kinds, while Plat5 still handles authentication, tree membership, org security policies, suspension, credential scope narrowing, rate limits, and audit.
 
 ## 1. Topaz manifest (`topaz/manifest.yaml`)
 
@@ -65,7 +65,7 @@ AUTHORIZER_NEGATIVE_CACHE_TTL=2s
 
 ## 2. Plat5 config (`plat5.yml` & `services/docs.yml`)
 
-Declare top-level `authorizer:` in `plat5.yml` instead of `roles` / `creator_role` ([authorizer reference](../reference/config/authorizer.md)):
+Declare top-level `authorizer:` in `plat5.yml` instead of `roles` / `creator_role` ([authorizer reference](../reference/config/plat5-yml.md#authorizer)):
 
 ```yaml
 permission_separator: "_"
@@ -167,4 +167,4 @@ With one root kind and an external AuthZEN PDP:
 - **Your service and PDP own the inner graph:** folder trees, reparenting/moves, inheritance, and per-item shares live in your database and Topaz/OpenFGA, enforced at the gateway through route `resource: { type, id }` templates (for example `resource: { type: page, id: "{workspace.id}:{page_id}" }`).
 - **Public links and cross-workspace views:** unauthenticated "anyone with the link" endpoints use `scope: public`, and cross-workspace views (such as "shared with me") use `scope: user` (which receives `X-Plat5-User-Id`).
 
-If you instead combine `authorizer` with Plat5-stored `roles` (for example with Cerbos using `roles_property: cerbos.roles`), Plat5 forwards `[]` by default when a member holds zero roles so the PDP can still evaluate attribute-based rules; set `authorizer.require_roles: true` if you want Plat5 to short-circuit zero-role members to deny before calling the PDP ([authorizer reference](../reference/config/authorizer.md#wire-contract)).
+If you instead combine `authorizer` with Plat5-stored `roles` (for example with Cerbos using `roles_property: cerbos.roles`), Plat5 forwards `[]` by default when a member holds zero roles so the PDP can still evaluate attribute-based rules; set `authorizer.require_roles: true` if you want Plat5 to short-circuit zero-role members to deny before calling the PDP ([authorizer wire contract](../reference/config/plat5-yml.md#wire-contract)).

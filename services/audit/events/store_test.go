@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,34 +18,68 @@ import (
 	"github.com/plat5dev/plat5/audit/db"
 	"github.com/plat5dev/plat5/audit/internal/id"
 	"github.com/plat5dev/plat5/audit/metrics"
+	"github.com/plat5dev/plat5/internal/svc/dbmigrate"
+	"github.com/plat5dev/plat5/internal/svc/feedhead"
 )
 
-// newTestStore migrates a fresh schema on AUDIT_TEST_DATABASE_URL, or skips.
-// The append-only rules live in SQL, so these run against Postgres.
+var (
+	sharedTestPool   *pgxpool.Pool
+	sharedTestSchema string
+)
+
+func TestMain(m *testing.M) {
+	dsn := dbmigrate.TestDatabaseURL("AUDIT_TEST_DATABASE_URL")
+	if dsn != "" {
+		ctx := context.Background()
+		sharedTestSchema = fmt.Sprintf("audit_events_test_%d", time.Now().UnixNano())
+		pool, err := db.ConnectSchema(ctx, dsn, sharedTestSchema)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "audit events TestMain connect: %v\n", err)
+			os.Exit(1)
+		}
+		if err := db.MigrateSchema(ctx, pool, sharedTestSchema); err != nil {
+			pool.Close()
+			fmt.Fprintf(os.Stderr, "audit events TestMain migrate: %v\n", err)
+			os.Exit(1)
+		}
+		if err := NewStore(pool).EnsureAround(ctx, time.Now()); err != nil {
+			pool.Close()
+			fmt.Fprintf(os.Stderr, "audit events TestMain ensure partitions: %v\n", err)
+			os.Exit(1)
+		}
+		sharedTestPool = pool
+	}
+
+	code := m.Run()
+
+	if sharedTestPool != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, _ = sharedTestPool.Exec(ctx, "DROP SCHEMA "+pgx.Identifier{sharedTestSchema}.Sanitize()+" CASCADE")
+		cancel()
+		sharedTestPool.Close()
+	}
+	os.Exit(code)
+}
+
+// newTestStore resets the shared TestMain schema via TRUNCATE (Q-2) instead of
+// migrating a brand-new schema per test, or skips if no test Postgres URL is set.
 func newTestStore(t *testing.T) (*Store, *pgxpool.Pool) {
 	t.Helper()
-	url := os.Getenv("AUDIT_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("AUDIT_TEST_DATABASE_URL is unset")
+	if sharedTestPool == nil {
+		t.Skip("AUDIT_TEST_DATABASE_URL / TEST_DATABASE_URL is unset")
 	}
 	ctx := context.Background()
-	schema := fmt.Sprintf("audit_test_%d", time.Now().UnixNano())
-	pool, err := db.ConnectSchema(ctx, url, schema)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := sharedTestPool.Exec(ctx, `TRUNCATE audit_events, audit_log_keys, audit_export_index RESTART IDENTITY CASCADE`); err != nil {
+		t.Fatalf("truncate test tables: %v", err)
 	}
-	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), "DROP SCHEMA "+pgx.Identifier{schema}.Sanitize()+" CASCADE")
-		pool.Close()
-	})
-	if err := db.MigrateSchema(ctx, pool, schema); err != nil {
-		t.Fatal(err)
+	if _, err := sharedTestPool.Exec(ctx, `UPDATE audit_export_state SET pruned_through = NULL, pruned_xid = NULL, pruned_seq = NULL WHERE id = true`); err != nil {
+		t.Fatalf("reset audit_export_state: %v", err)
 	}
-	s := NewStore(pool)
+	s := NewStore(sharedTestPool)
 	if err := s.EnsureAround(ctx, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	return s, pool
+	return s, sharedTestPool
 }
 
 // testIntent is a member key's event on project 01p of org 01o.
@@ -81,10 +116,8 @@ func userEvent(requestID string, at time.Time) *Intent {
 	}
 }
 
-func intPtr(i int) *int { return &i }
-
-func strPtr(s string) *string { return &s }
-
+func intPtr(i int) *int            { return &i }
+func strPtr(s string) *string      { return &s }
 func ptrTime(t time.Time) *time.Time { return &t }
 
 func requestIDs(list []*Event) []string {
@@ -104,8 +137,6 @@ func TestCreateIntentCompletedSingleWrite(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 
-	// User route completed single write (async mode): stores details, created_id,
-	// named_node_ids, named_member_id and indexes created + named node logs.
 	uOut := &Outcome{
 		Outcome:       "responded",
 		Status:        intPtr(201),
@@ -127,7 +158,6 @@ func TestCreateIntentCompletedSingleWrite(t *testing.T) {
 		t.Fatalf("unexpected stored event: %+v", e)
 	}
 
-	// Tree route completed single write: stores details & created_id, ignores named_*.
 	tOut := &Outcome{
 		Outcome:       "responded",
 		Status:        intPtr(201),
@@ -163,7 +193,6 @@ func TestIntentIsIdempotentOnRequestID(t *testing.T) {
 	if err != nil || created {
 		t.Fatalf("a retry makes no second event: %v %v", created, err)
 	}
-	// Even a retry that disagrees on occurred_at is the same request.
 	created, err = s.CreateIntent(ctx, testIntent("req-1", now.Add(time.Second)), nil)
 	if err != nil || created {
 		t.Fatalf("request_id alone is the dedupe: %v %v", created, err)
@@ -217,7 +246,6 @@ func TestOutcomeAppliesOnce(t *testing.T) {
 	}
 }
 
-// A gateway refusal is one write, final: no outcome changes it.
 func TestRejectedIntentIsFinal(t *testing.T) {
 	s, _ := newTestStore(t)
 	ctx := context.Background()
@@ -254,6 +282,8 @@ func TestEventsAreAppendOnly(t *testing.T) {
 		"change the key":             `UPDATE audit_events SET actor_key_id = '01x', outcome = 'rejected', status = 403 WHERE request_id = 'pending'`,
 		"change the chain":           `UPDATE audit_events SET nodes = '[]', outcome = 'rejected', status = 403 WHERE request_id = 'pending'`,
 		"set pending without result": `UPDATE audit_events SET status = 200 WHERE request_id = 'pending'`,
+		"forge finalized_seq":        `UPDATE audit_events SET outcome = 'responded', finalized_seq = 999 WHERE request_id = 'pending'`,
+		"forge finalized_xid":        `UPDATE audit_events SET outcome = 'responded', finalized_xid = '999'::xid8 WHERE request_id = 'pending'`,
 		"delete":                     `DELETE FROM audit_events WHERE request_id = 'final'`,
 		"move a log key":             `UPDATE audit_log_keys SET log = '01x'`,
 		"delete a log key":           `DELETE FROM audit_log_keys`,
@@ -332,11 +362,48 @@ func TestListNewestFirstWithFilters(t *testing.T) {
 	}
 }
 
+// Regression test for ListNode actor_member_id filter/projection parity when
+// root_id IS NULL and named_member_id IS NULL (COALESCE fallback to actor_member_id).
+func TestListNodeActorFilterParityWhenNamedMemberNil(t *testing.T) {
+	s, _ := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	in := &Intent{
+		Source:     SourceGateway,
+		RequestID:  strPtr("req-rootless-member"),
+		OccurredAt: now,
+		RootID:     nil,
+		Nodes:      []Node{},
+		Actor:      Actor{Type: ActorMember, MemberID: strPtr("01m-fallback"), AuthType: strPtr(AuthMemberKey)},
+		Service:    "identity",
+		Params:     map[string]string{},
+	}
+	out := &Outcome{
+		Outcome:      OutcomeResponded,
+		Status:       intPtr(200),
+		NamedNodeIDs: []string{"01n-parity"},
+		// NamedMemberID intentionally nil
+	}
+	if created, err := s.CreateIntent(ctx, in, out); err != nil || !created {
+		t.Fatalf("create intent: %v %v", created, err)
+	}
+
+	unfiltered, _, err := s.List(ctx, Filter{Log: "01n-parity", NodeRead: true, Limit: 10})
+	if err != nil || len(unfiltered) != 1 || unfiltered[0].Actor.MemberID == nil || *unfiltered[0].Actor.MemberID != "01m-fallback" {
+		t.Fatalf("unfiltered projection: %v %+v", err, unfiltered)
+	}
+	filtered, _, err := s.List(ctx, Filter{Log: "01n-parity", NodeRead: true, ActorMemberID: "01m-fallback", Limit: 10})
+	if err != nil || len(filtered) != 1 || *filtered[0].RequestID != "req-rootless-member" {
+		t.Fatalf("filtered query must match projected actor_member_id: %v %+v", err, filtered)
+	}
+}
+
 func TestIntentCreatesMissingPartition(t *testing.T) {
 	s, pool := newTestStore(t)
 	ctx := context.Background()
-	// Maintenance covers last month through two ahead. Three ahead is missing.
-	far := monthStart(time.Now()).AddDate(0, 3, 1)
+	// Maintenance covers current month through two ahead. Four ahead is missing.
+	far := monthStart(time.Now()).AddDate(0, 4, 1)
 	if _, err := s.CreateIntent(ctx, testIntent("req-far", far), nil); err != nil {
 		t.Fatalf("intent outside the maintained months: %v", err)
 	}
@@ -349,24 +416,43 @@ func TestIntentCreatesMissingPartition(t *testing.T) {
 	}
 }
 
-func TestEnsurePartitionsAcrossMonthEnds(t *testing.T) {
+func TestEnsurePartitionsAcrossMonthEndsAndDoesNotRecreatePastMonth(t *testing.T) {
 	s, pool := newTestStore(t)
 	ctx := context.Background()
-	// From March 31, last month is February: AddDate on the 31st would skip it.
-	if err := s.EnsureAround(ctx, time.Date(2027, 3, 31, 12, 0, 0, 0, time.UTC)); err != nil {
+	// From Jan 31 of next year, EnsureAround covers Jan, Feb, Mar (AddDate on the 31st must not skip Feb).
+	nextYear := time.Now().UTC().Year() + 1
+	jan31 := time.Date(nextYear, 1, 31, 12, 0, 0, 0, time.UTC)
+	if err := s.EnsureAround(ctx, jan31); err != nil {
 		t.Fatal(err)
 	}
-	for _, table := range []string{"audit_events_y2027m02", "audit_log_keys_y2027m02"} {
+	for _, table := range []string{
+		fmt.Sprintf("audit_events_y%04dm01", nextYear),
+		fmt.Sprintf("audit_events_y%04dm02", nextYear),
+		fmt.Sprintf("audit_log_keys_y%04dm02", nextYear),
+		fmt.Sprintf("audit_events_y%04dm03", nextYear),
+	} {
 		var exists bool
 		if err := pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, table).Scan(&exists); err != nil || !exists {
-			t.Fatalf("%s: %v %v", table, exists, err)
+			t.Fatalf("%s: exists=%v err=%v", table, exists, err)
 		}
+	}
+	// EnsureAround for a later month must NOT create/recreate the preceding month.
+	later := monthStart(time.Now()).AddDate(0, 8, 14)
+	prev := monthStart(later).AddDate(0, -1, 0)
+	prevTable := fmt.Sprintf("audit_events_y%04dm%02d", prev.Year(), prev.Month())
+	_, _ = pool.Exec(ctx, "DROP TABLE IF EXISTS "+pgx.Identifier{prevTable}.Sanitize())
+	if err := s.EnsureAround(ctx, later); err != nil {
+		t.Fatal(err)
+	}
+	var pastExists bool
+	if err := pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, prevTable).Scan(&pastExists); err != nil {
+		t.Fatal(err)
+	}
+	if pastExists {
+		t.Fatalf("EnsureAround must not recreate previous month's partition %s", prevTable)
 	}
 }
 
-// A node's read is its events and everything below it, and the event that
-// created it; a person's is their user routes' events. Neither sees another
-// tree's.
 func TestReadsByNode(t *testing.T) {
 	s, _ := newTestStore(t)
 	ctx := context.Background()
@@ -420,9 +506,6 @@ func TestReadsByNode(t *testing.T) {
 	}
 }
 
-// A user route that changed a tree is in each named node's log, with the
-// named member as its actor there and no user id. The person's log keeps the
-// user id.
 func TestUserRouteEventIsInTheNamedNodeIDsLogs(t *testing.T) {
 	s, pool := newTestStore(t)
 	ctx := context.Background()
@@ -438,7 +521,6 @@ func TestUserRouteEventIsInTheNamedNodeIDsLogs(t *testing.T) {
 	if _, err := s.ApplyOutcome(ctx, "redeem", named); err != nil {
 		t.Fatal(err)
 	}
-	// A tree route's event is in its chain's logs; named nodes are ignored.
 	if _, err := s.ApplyOutcome(ctx, "tree", named); err != nil {
 		t.Fatal(err)
 	}
@@ -470,8 +552,6 @@ func TestUserRouteEventIsInTheNamedNodeIDsLogs(t *testing.T) {
 	}
 }
 
-// The table has no checks between fields: what the gateway sends is stored
-// and read back as sent.
 func TestStoresWhatItsSent(t *testing.T) {
 	s, _ := newTestStore(t)
 	ctx := context.Background()
@@ -502,31 +582,29 @@ func TestStoresWhatItsSent(t *testing.T) {
 	}
 }
 
-// Export returns finalized events in commit (finalized_seq) order, never pending
-// events, even when an older intent finalizes after a newer one.
-func TestExportCommitOrderAndCursorAhead(t *testing.T) {
+// Export returns universally visible finalized events in commit-visibility
+// (finalized_xid, finalized_seq) order with opaque "<timeline>:<xid8>:<seq>" cursors.
+func TestExportCommitVisibilityOrder(t *testing.T) {
 	s, _ := newTestStore(t)
 	ctx := context.Background()
 	base := time.Now().Add(-time.Minute).UTC().Truncate(time.Millisecond)
 
-	// Two pending intents: req-slow starts first, req-fast starts second.
 	if _, err := s.CreateIntent(ctx, testIntent("req-slow", base), nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.CreateIntent(ctx, testIntent("req-fast", base.Add(time.Second)), nil); err != nil {
 		t.Fatal(err)
 	}
-	// While both are pending, export is empty and head stays 0.
+	// While both are pending, export is empty and head has Xid=0, Seq=0.
 	head, err := s.ExportHead(ctx)
-	if err != nil || head != 0 {
-		t.Fatalf("pending head: %v head=%d", err, head)
+	if err != nil || head.Timeline == "" || head.Xid != 0 || head.Seq != 0 {
+		t.Fatalf("pending head: err=%v head=%+v", err, head)
 	}
-	list, more, err := s.Export(ctx, 0, 10)
+	list, more, err := s.Export(ctx, feedhead.Cursor{}, 10)
 	if err != nil || len(list) != 0 || more {
 		t.Fatalf("pending only: %v len=%d more=%v", err, len(list), more)
 	}
 
-	// req-fast finalizes first, then a single-write refusal, then req-slow.
 	if _, err := s.ApplyOutcome(ctx, "req-fast", &Outcome{Outcome: OutcomeResponded, Status: intPtr(200)}); err != nil {
 		t.Fatal(err)
 	}
@@ -537,39 +615,67 @@ func TestExportCommitOrderAndCursorAhead(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Page 1 (limit 2): req-fast, req-refused.
-	p1, more1, err := s.Export(ctx, 0, 2)
+	p1, more1, err := s.Export(ctx, feedhead.Cursor{}, 2)
 	if err != nil || !more1 || !slices.Equal(requestIDs(p1), []string{"req-fast", "req-refused"}) {
 		t.Fatalf("page 1: %v more=%v ids=%v", err, more1, requestIDs(p1))
 	}
-	c1 := *p1[len(p1)-1].FinalizedSeq
-	// Page 2 from c1: req-slow (not missed despite older occurred_at / id).
+	c1 := p1[len(p1)-1].ExportCursor
+	if c1.Timeline != head.Timeline || c1.Xid == 0 || c1.Seq == 0 {
+		t.Fatalf("invalid opaque cursor c1: %+v", c1)
+	}
+
 	p2, more2, err := s.Export(ctx, c1, 10)
 	if err != nil || more2 || !slices.Equal(requestIDs(p2), []string{"req-slow"}) {
 		t.Fatalf("page 2: %v more=%v ids=%v", err, more2, requestIDs(p2))
 	}
-	c2 := *p2[len(p2)-1].FinalizedSeq
-	if c2 <= c1 {
-		t.Fatalf("seq did not advance: c1=%d c2=%d", c1, c2)
+	c2 := p2[len(p2)-1].ExportCursor
+	if c2.Compare(c1) <= 0 {
+		t.Fatalf("cursor did not advance: c1=%+v c2=%+v", c1, c2)
 	}
-	// Caught up.
 	p3, more3, err := s.Export(ctx, c2, 10)
 	if err != nil || len(p3) != 0 || more3 {
 		t.Fatalf("caught up: %v len=%d more=%v", err, len(p3), more3)
 	}
 	head, err = s.ExportHead(ctx)
 	if err != nil || head != c2 {
-		t.Fatalf("head = %d, want %d (err=%v)", head, c2, err)
+		t.Fatalf("head = %+v, want %+v (err=%v)", head, c2, err)
 	}
 }
 
-func TestRecordServiceEventOutboxAndDedupe(t *testing.T) {
+// SweepStalePending finalizes abandoned pending intents to no_response so WORM
+// export receives them without touching fresh pending intents (P4-2).
+func TestSweepStalePending(t *testing.T) {
+	s, _ := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	if _, err := s.CreateIntent(ctx, testIntent("req-stale", now.Add(-30*time.Minute)), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateIntent(ctx, testIntent("req-fresh", now.Add(-1*time.Minute)), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	swept, err := s.SweepStalePending(ctx, 15*time.Minute, 100)
+	if err != nil || swept != 1 {
+		t.Fatalf("SweepStalePending: swept=%d err=%v", swept, err)
+	}
+
+	exported, _, err := s.Export(ctx, feedhead.Cursor{}, 10)
+	if err != nil || len(exported) != 1 || *exported[0].RequestID != "req-stale" || exported[0].Outcome.Outcome != OutcomeNoResponse || exported[0].Status != nil {
+		t.Fatalf("exported after sweep: err=%v list=%+v", err, exported)
+	}
+	fresh, _, err := s.List(ctx, Filter{Log: "01o", NodeRead: true, RequestID: "req-fresh", Limit: 10})
+	if err != nil || len(fresh) != 1 || fresh[0].Outcome.Outcome != OutcomePending {
+		t.Fatalf("fresh intent must remain pending: err=%v list=%+v", err, fresh)
+	}
+}
+
+func TestRecordServiceEventOutboxAndConcurrentDedupe(t *testing.T) {
 	s, pool := newTestStore(t)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 
-	// A gateway event and a service outbox event sharing the same request_id
-	// and timestamp must NOT collide.
 	if created, err := s.CreateIntent(ctx, testIntent("req-shared", now), &Outcome{Outcome: OutcomeResponded, Status: intPtr(200)}); err != nil || !created {
 		t.Fatalf("gateway intent: %v %v", created, err)
 	}
@@ -590,16 +696,45 @@ func TestRecordServiceEventOutboxAndDedupe(t *testing.T) {
 		Details:   json.RawMessage(`{"amount_cents":4200}`),
 		CreatedID: strPtr("01inv1"),
 	}
-	id1, created, err := s.RecordServiceEvent(ctx, svcIn, svcOut)
-	if err != nil || !created || id1 == "" {
-		t.Fatalf("first service write: id=%q created=%v err=%v", id1, created, err)
+
+	// Race 8 concurrent goroutines on the same idempotency_key: every caller
+	// must receive a non-empty, identical event ID, with exactly 1 created=true.
+	const racers = 8
+	ids := make([]string, racers)
+	createdFlags := make([]bool, racers)
+	errs := make([]error, racers)
+	var wg sync.WaitGroup
+	for i := range racers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ids[idx], createdFlags[idx], errs[idx] = s.RecordServiceEvent(ctx, svcIn, svcOut)
+		}(i)
 	}
-	id2, created, err := s.RecordServiceEvent(ctx, svcIn, svcOut)
-	if err != nil || created || id2 != id1 {
-		t.Fatalf("duplicate service write: id=%q want=%q created=%v err=%v", id2, id1, created, err)
+	wg.Wait()
+
+	createdCount := 0
+	var canonicalID string
+	for i := range racers {
+		if errs[i] != nil {
+			t.Fatalf("racer %d error: %v", i, errs[i])
+		}
+		if ids[i] == "" {
+			t.Fatalf("racer %d returned empty event ID", i)
+		}
+		if canonicalID == "" {
+			canonicalID = ids[i]
+		} else if ids[i] != canonicalID {
+			t.Fatalf("racer %d got id %q, want %q", i, ids[i], canonicalID)
+		}
+		if createdFlags[i] {
+			createdCount++
+		}
+	}
+	if createdCount != 1 {
+		t.Fatalf("want exactly 1 created=true, got %d", createdCount)
 	}
 
-	// Queryable by node, created_id, source=service, action=invoice.finalized.
 	svcList, _, err := s.List(ctx, Filter{Log: "01inv1", NodeRead: true, Source: SourceService, Action: "invoice.finalized", Limit: 10})
 	if err != nil || len(svcList) != 1 {
 		t.Fatalf("service event list: %v %+v", err, svcList)
@@ -608,13 +743,11 @@ func TestRecordServiceEventOutboxAndDedupe(t *testing.T) {
 		t.Fatalf("service event shape: %+v", e)
 	}
 
-	// Service events arrive finalized and are immutable under audit_events_guard.
-	if _, err := pool.Exec(ctx, `UPDATE audit_events SET details = '{}' WHERE id = $1`, id1); err == nil {
+	if _, err := pool.Exec(ctx, `UPDATE audit_events SET details = '{}' WHERE id = $1`, canonicalID); err == nil {
 		t.Fatal("guard trigger allowed mutating a service event")
 	}
 
-	// Both gateway and service events stream on GET /internal/events in commit order.
-	exported, _, err := s.Export(ctx, 0, 10)
+	exported, _, err := s.Export(ctx, feedhead.Cursor{}, 10)
 	if err != nil || len(exported) != 2 || exported[0].Source != SourceGateway || exported[1].Source != SourceService {
 		t.Fatalf("export: %v %+v", err, exported)
 	}

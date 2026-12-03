@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/plat5dev/plat5/identity/access"
 	"github.com/plat5dev/plat5/identity/errors"
 	"github.com/plat5dev/plat5/identity/feed"
 	"github.com/plat5dev/plat5/identity/internal/dbx"
@@ -14,6 +15,7 @@ import (
 	"github.com/plat5dev/plat5/identity/lifecycle"
 	"github.com/plat5dev/plat5/identity/nodes"
 	"github.com/plat5dev/plat5/identity/rbac"
+	"github.com/plat5dev/plat5/internal/svc/feedhead"
 )
 
 // Member is one user's or service account's presence in one root tree.
@@ -100,18 +102,20 @@ func (s *Store) ensureUser(ctx context.Context, w *write, issuer, subject string
 
 // FirstSignIn creates the user behind a new IdP subject, seeding their name
 // from the claim if present and not already set, and recording a verified IdP
-// email if supplied. It implements access.UserRegistrar.
-func (s *Store) FirstSignIn(ctx context.Context, issuer, subject, name, email string) (principalID, userID, status string, err error) {
+// email if supplied. Returns the visible invalidation cursor from the same
+// transaction so admit needs no extra round-trip. Implements access.UserRegistrar.
+func (s *Store) FirstSignIn(ctx context.Context, issuer, subject, name, email string) (principalID, userID, status string, invCursor feedhead.Cursor, err error) {
 	w, err := s.begin(ctx)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", feedhead.Cursor{}, err
 	}
 	defer w.rollback(ctx)
 	principalID, _, err = s.ensureUser(ctx, w, issuer, subject)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", feedhead.Cursor{}, err
 	}
 	normEmail := strings.ToLower(strings.TrimSpace(email))
+	var invRaw string
 	if err := w.tx.QueryRow(ctx, `
 		UPDATE principals
 		SET name = CASE
@@ -126,11 +130,19 @@ func (s *Store) FirstSignIn(ctx context.Context, issuer, subject, name, email st
 				WHEN ($2 = '' OR name IS NOT NULL) AND ($3 = '' OR email IS NOT DISTINCT FROM $3) THEN updated_at
 				ELSE $4
 			END
-		WHERE id = $1 RETURNING user_id, status
-	`, principalID, name, normEmail, s.now().UTC()).Scan(&userID, &status); err != nil {
-		return "", "", "", err
+		WHERE id = $1
+		RETURNING user_id, status, `+lifecycle.InvalidationHeadExpr,
+		principalID, name, normEmail, s.now().UTC()).Scan(&userID, &status, &invRaw); err != nil {
+		return "", "", "", feedhead.Cursor{}, err
 	}
-	return principalID, userID, status, w.commit(ctx)
+	invCursor, err = lifecycle.ParseInvalidationCursor(invRaw)
+	if err != nil {
+		return "", "", "", feedhead.Cursor{}, err
+	}
+	if err := w.commit(ctx); err != nil {
+		return "", "", "", feedhead.Cursor{}, err
+	}
+	return principalID, userID, status, invCursor, nil
 }
 
 // lockedRoot locks a root's tree and checks it's a root: the only nodes with
@@ -206,6 +218,9 @@ func (s *Store) addMember(ctx context.Context, snap *feed.Snapshot, rootID strin
 		if err := rbac.CheckRoleTx(ctx, w.tx, snap, root.ID, role, root.Kind, "role"); err != nil {
 			return nil, nil, op.Expected("invalid", err)
 		}
+		if err := access.CheckRoleCeilingTx(ctx, w.tx, snap, root.ID, root.ID, role, access.CallerFromContext(ctx), s.now().UTC()); err != nil {
+			return nil, nil, op.Expected("forbidden", err)
+		}
 	}
 	principalID, userID, err := s.ensureUser(ctx, w, issuer, subject)
 	if err != nil {
@@ -254,7 +269,7 @@ func (s *Store) ListMembers(ctx context.Context, rootID, memberType string, limi
 	switch memberType {
 	case "", MemberTypeUser, MemberTypeServiceAccount:
 	default:
-		return nil, false, op.Expected("invalid", errors.FieldError("type", errors.FallbackValidation))
+		return nil, false, op.Expected("invalid", errors.FieldError("type", "type must be user or service_account."))
 	}
 	if err := s.checkRoot(ctx, rootID); err != nil {
 		return nil, false, op.Reject(err, nodes.ErrNotFound)
@@ -383,7 +398,7 @@ func (s *Store) SetMemberStatus(ctx context.Context, rootID, memberID, status st
 	defer op.End()
 
 	if status != StatusActive && status != StatusSuspended {
-		return "", nil, op.Expected("invalid", errors.FieldError("status", errors.FallbackValidation))
+		return "", nil, op.Expected("invalid", errors.FieldError("status", "status must be active or suspended."))
 	}
 	w, err := s.begin(ctx)
 	if err != nil {

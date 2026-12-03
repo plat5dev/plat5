@@ -2,6 +2,8 @@ package feed
 
 import (
 	"context"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,9 +11,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/rs/zerolog"
 )
+
+func nopLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
 
 const good = `{
 	"revision": 3, "deletion_grace": "12h", "reserved_slugs": ["new"],
@@ -82,6 +86,8 @@ func TestParseRefuses(t *testing.T) {
 		"not json":           `{`,
 		"parent list":        `{"kinds": {"o": {"list_permission": "o:read"}, "p": {"parent": ["o"], "list_permission": "p:read"}}}`,
 		"unknown include":    `{"kinds": {"o": {"list_permission": "o:read"}}, "roles": {"r": {"includes": ["gone"], "permissions": [], "bindable_at": []}}}`,
+		"kind cycle":         `{"kinds": {"a": {"parent": "b", "list_permission": "a:read"}, "b": {"parent": "a", "list_permission": "b:read"}}}`,
+		"unknown feature":    `{"required_features": ["future_v99_feature"], "kinds": {"o": {"list_permission": "o:read"}}}`,
 	} {
 		if _, err := Parse([]byte(body)); err == nil {
 			t.Fatalf("%s: should be refused", name)
@@ -129,7 +135,7 @@ func TestFollowerLoadsAndFollows(t *testing.T) {
 	defer srv.Close()
 
 	src := &Source{}
-	f := NewFollower(srv.URL+"/", src, zerolog.Nop())
+	f := NewFollower(srv.URL+"/", src, nopLogger())
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := f.Load(ctx); err != nil {
@@ -166,7 +172,7 @@ func TestLoadWaitsForAConfig(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := NewFollower(srv.URL, src, zerolog.Nop()).Load(ctx); err != nil {
+	if err := NewFollower(srv.URL, src, nopLogger()).Load(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if !src.Loaded() || calls.Load() != 2 {
@@ -187,7 +193,7 @@ func TestFollowerBackoffOn404(t *testing.T) {
 	defer srv.Close()
 
 	src := &Source{}
-	f := NewFollower(srv.URL, src, zerolog.Nop())
+	f := NewFollower(srv.URL, src, nopLogger())
 	f.retryDelay = 25 * time.Millisecond
 	if err := f.Load(context.Background()); err != nil {
 		t.Fatal(err)
@@ -234,7 +240,7 @@ func TestFollowerBackoffOnMalformed200PreservesRevision(t *testing.T) {
 	defer srv.Close()
 
 	src := &Source{}
-	f := NewFollower(srv.URL, src, zerolog.Nop())
+	f := NewFollower(srv.URL, src, nopLogger())
 	f.retryDelay = 25 * time.Millisecond
 	if err := f.Load(context.Background()); err != nil {
 		t.Fatal(err)
@@ -341,7 +347,7 @@ func TestParseCustomRolesAndPermissionCatalog(t *testing.T) {
 }
 
 func TestFollowerQueryReportsReplicaLoadedAndRefused(t *testing.T) {
-	f := NewFollower("http://cp:3004", &Source{}, zerolog.Nop()).WithReplica("id-1")
+	f := NewFollower("http://cp:3004", &Source{}, nopLogger()).WithReplica("id-1")
 	q := f.queryValues(nil)
 	if q.Get("replica") != "id-1" || q.Get("loaded") != "0" || q.Get("refused") != "" || q.Get("after") != "" {
 		t.Fatalf("initial query: %v", q)

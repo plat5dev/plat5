@@ -16,7 +16,7 @@ import (
 // table (docs/concepts/access.md#how-a-request-is-decided).
 
 // admitFields is every field of every answer.
-var admitFields = []string{"valid", "key_id", "key_type", "jwt_authenticated", "allowed_cidrs", "root_allowed_cidrs", "nodes", "member_id", "user_id", "permissions", "credential_permissions", "invalidation_seq", "config_revision"}
+var admitFields = []string{"valid", "key_id", "key_type", "jwt_authenticated", "allowed_cidrs", "root_allowed_cidrs", "nodes", "member_id", "user_id", "permissions", "credential_permissions", "invalidation_cursor", "config_revision"}
 
 // gatewayStatus is what the gateway answers for an admit response on a route
 // requiring need (nil on a user route, "any_member" for any member).

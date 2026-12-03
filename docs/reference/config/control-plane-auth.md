@@ -36,15 +36,12 @@ issuers:
 
 ## Top-level
 
-<!-- generated from schema: control_plane_auth.json#/properties/issuers -->
 | Field | Rule |
 |-------|------|
 | `issuers` | Trusted OIDC/JWT issuers. Each entry must have a unique `name` and unique `issuer` URL |
-<!-- end generated -->
 
 ## Issuer (`issuers[]`)
 
-<!-- generated from schema: control_plane_auth.json#/$defs/issuer/properties -->
 | Field | Rule |
 |-------|------|
 | `name` | Short unique label for this issuer (recorded in revision attribution and `GET /auth/info`), e.g. `github-actions` or `okta` |
@@ -55,11 +52,9 @@ issuers:
 | `max_token_lifetime` | Optional maximum allowed token lifetime (`exp - iat`, e.g. `1h` or `24h`). Requires numeric `iat` when set |
 | `cli` | Optional non-secret OAuth 2.0 public client metadata advertised on `GET /auth/info` for `plat5 login` |
 | `rules` | Authorization rules mapping required JWT claims to `read` or `apply` access. Evaluated as OR across rules, AND across claims within a rule |
-<!-- end generated -->
 
 ## CLI discovery metadata (`issuers[].cli`)
 
-<!-- generated from schema: control_plane_auth.json#/$defs/cli/properties -->
 | Field | Rule |
 |-------|------|
 | `client_id` | OAuth 2.0 public client ID used by `plat5 login` (RFC 8252 PKCE and RFC 8628 Device Flow) |
@@ -69,13 +64,10 @@ issuers:
 | `authorization_endpoint` | Optional OAuth authorization endpoint override (otherwise discovered via OIDC Discovery) |
 | `token_endpoint` | Optional OAuth token endpoint override (otherwise discovered via OIDC Discovery) |
 | `device_authorization_endpoint` | Optional RFC 8628 device authorization endpoint override (otherwise discovered via OIDC Discovery) |
-<!-- end generated -->
 
 ## Authorization rules (`issuers[].rules[]`)
 
-<!-- generated from schema: control_plane_auth.json#/$defs/rule/properties -->
 | Field | Rule |
 |-------|------|
 | `access` | `read` grants read endpoints and `POST /apply?dry_run=true`; `apply` grants all `read` endpoints plus mutating `POST /apply` |
 | `claims` | Required JWT claims (all keys must match; each key matches if any listed pattern matches). Patterns use full-string anchored `*` globbing; bare `*` is forbidden |
-<!-- end generated -->

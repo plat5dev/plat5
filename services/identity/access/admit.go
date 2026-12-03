@@ -15,6 +15,7 @@ import (
 	"github.com/plat5dev/plat5/identity/internal/secret"
 	"github.com/plat5dev/plat5/identity/lifecycle"
 	"github.com/plat5dev/plat5/identity/nodes"
+	"github.com/plat5dev/plat5/internal/svc/feedhead"
 )
 
 // AdmitInput is POST /internal/admit (docs/reference/api/internal.md#admit):
@@ -29,7 +30,9 @@ type AdmitInput struct {
 
 // IdPClaims is what the gateway read from a verified JWT. Name is the first
 // non-empty claim of name_claims. Email is a verified email address (only sent
-// when verified by the IdP or explicitly trusted). When HasScopes is true,
+// when verified by the IdP or explicitly trusted). When EmailSynced is true
+// and Email is omitted or empty, any stored principal email is cleared so
+// removed or unverified emails do not linger (P4-4). When HasScopes is true,
 // effective permissions on kind routes are intersected with Scopes.
 // PolicyClaims carries the claims configured via control-plane `policy_claims`
 // for per-root policy enforcement.
@@ -37,6 +40,7 @@ type IdPClaims struct {
 	Issuer, Subject string
 	Name            *string
 	Email           *string
+	EmailSynced     bool
 	HasScopes       bool
 	Scopes          []string
 	PolicyClaims    map[string][]string
@@ -76,7 +80,7 @@ type Admitted struct {
 	CredentialPermissions *[]string
 	RateLimitTier         *string
 	ExpiresAt             *time.Time
-	InvalidationSeq       int64
+	InvalidationCursor    feedhead.Cursor
 	ConfigRevision        int64
 }
 
@@ -115,7 +119,7 @@ type admitPrincipal struct {
 	allowedPermissions                         []string
 	allowedRoots                               []string
 	expiresAt                                  *time.Time
-	invalidationSeq                            int64
+	invalidationCursor                         feedhead.Cursor
 }
 
 func isUnnarrowedUserCredential(p *admitPrincipal, idp *IdPClaims) bool {
@@ -158,13 +162,13 @@ func (s *Store) Admit(ctx context.Context, snap *feed.Snapshot, in AdmitInput) (
 	userRoute := len(in.Chain) == 0
 
 	// 1. Principal.
-	p, seq, err := s.admitPrincipal(ctx, in)
+	p, cur, err := s.admitPrincipal(ctx, in)
 	if err != nil {
 		return nil, op.Fail(err)
 	}
 	if p == nil {
 		op.OK("invalid")
-		return &Admitted{InvalidationSeq: seq, ConfigRevision: configRev}, nil
+		return &Admitted{InvalidationCursor: cur, ConfigRevision: configRev}, nil
 	}
 	var credPerms *[]string
 	if len(p.allowedPermissions) > 0 {
@@ -186,7 +190,7 @@ func (s *Store) Admit(ctx context.Context, snap *feed.Snapshot, in AdmitInput) (
 		AllowedCIDRs:          p.allowedCIDRs,
 		CredentialPermissions: credPerms,
 		ExpiresAt:             p.expiresAt,
-		InvalidationSeq:       p.invalidationSeq,
+		InvalidationCursor:    p.invalidationCursor,
 		ConfigRevision:        configRev,
 	}
 	if userRoute {
@@ -203,16 +207,24 @@ func (s *Store) Admit(ctx context.Context, snap *feed.Snapshot, in AdmitInput) (
 	// 2–4. Resolve the node chain, the principal's active unsuspended member in
 	// its root, the root's rate_limit_tier and security policy, and (in RBAC
 	// mode) the unexpired counting roles along the chain in one query.
-	chain, memberID, roles, customPerms, rootTier, minBindingExp, policy, chainSeq, hasChainSeq, err := s.resolveAdmitChain(
+	chain, memberID, roles, customPerms, rootTier, minBindingExp, policy, chainCur, hasChainCur, err := s.resolveAdmitChain(
 		ctx, snap, p.id, p.memberID, in.Chain, in.AllowDeleted,
 	)
 	if err != nil {
 		return nil, op.Fail(err)
 	}
-	// Use the earlier sequence of the two queries so a mutation between step 1
-	// and step 2 can never be hidden behind a newer invalidation_seq.
-	if hasChainSeq && chainSeq < out.InvalidationSeq {
-		out.InvalidationSeq = chainSeq
+	// Use the earlier cursor of the two queries so a mutation between step 1
+	// and step 2 can never be hidden behind a newer invalidation cursor.
+	// If timelines differ (mid-request DB reset/PITR), clear cursor so the
+	// caller does not cache a cross-timeline response.
+	if hasChainCur && !chainCur.IsZero() {
+		if out.InvalidationCursor.IsZero() {
+			out.InvalidationCursor = chainCur
+		} else if chainCur.Timeline != out.InvalidationCursor.Timeline {
+			out.InvalidationCursor = feedhead.Cursor{}
+		} else if chainCur.Compare(out.InvalidationCursor) < 0 {
+			out.InvalidationCursor = chainCur
+		}
 	}
 	if chain == nil {
 		op.OK("not found")
@@ -271,7 +283,7 @@ func checkAdmit(in AdmitInput) error {
 		return errors.FieldError("credential", "Send either credential or idp.")
 	}
 	if in.IdP != nil && (strings.TrimSpace(in.IdP.Issuer) == "" || strings.TrimSpace(in.IdP.Subject) == "") {
-		return errors.FieldError("idp", errors.FallbackValidation)
+		return errors.FieldError("idp", "Both idp.issuer and idp.subject are required.")
 	}
 	return nil
 }
@@ -280,14 +292,14 @@ func checkAdmit(in AdmitInput) error {
 // a key identity can't read, an unknown or revoked key, a suspended person,
 // or a service account whose node is deleted. A new IdP subject becomes
 // a person.
-func (s *Store) admitPrincipal(ctx context.Context, in AdmitInput) (*admitPrincipal, int64, error) {
+func (s *Store) admitPrincipal(ctx context.Context, in AdmitInput) (*admitPrincipal, feedhead.Cursor, error) {
 	if in.Credential != nil {
 		return s.keyPrincipalFor(ctx, *in.Credential)
 	}
 	return s.idpPrincipal(ctx, *in.IdP)
 }
 
-func (s *Store) keyPrincipalFor(ctx context.Context, key string) (*admitPrincipal, int64, error) {
+func (s *Store) keyPrincipalFor(ctx context.Context, key string) (*admitPrincipal, feedhead.Cursor, error) {
 	switch {
 	case secret.Parse(secret.UserKeyPrefix(s.brand), key):
 		return s.userKeyPrincipalFor(ctx, key)
@@ -296,47 +308,52 @@ func (s *Store) keyPrincipalFor(ctx context.Context, key string) (*admitPrincipa
 	case secret.Parse(secret.ServiceAccountKeyPrefix(s.brand), key):
 		return s.scopedKeyPrincipalFor(ctx, key, "service_account_api_keys", KeyTypeServiceAccount, "service_account")
 	default:
-		return nil, 0, nil
+		return nil, feedhead.Cursor{}, nil
 	}
 }
 
-func (s *Store) userKeyPrincipalFor(ctx context.Context, key string) (*admitPrincipal, int64, error) {
+func (s *Store) userKeyPrincipalFor(ctx context.Context, key string) (*admitPrincipal, feedhead.Cursor, error) {
 	var p admitPrincipal
-	var status string
+	var status, invRaw string
 	var revoked bool
 	err := s.pool.QueryRow(ctx, `
 		SELECT p.id, p.kind, p.user_id, k.id, k.allowed_cidrs, k.allowed_permissions, k.allowed_roots, k.expires_at,
 		       p.status, k.revoked_at IS NOT NULL,
-		       `+lifecycle.InvalidationHeadSQL+`
+		       `+lifecycle.InvalidationHeadExpr+`
 		FROM user_api_keys k
 		JOIN principals p ON p.user_id = k.user_id
 		WHERE k.key_hash = $1
 	`, secret.Hash(key)).Scan(
 		&p.id, &p.kind, &p.userID, &p.keyID, &p.allowedCIDRs, &p.allowedPermissions, &p.allowedRoots, &p.expiresAt,
-		&status, &revoked, &p.invalidationSeq,
+		&status, &revoked, &invRaw,
 	)
 	if dbx.IsNoRows(err) {
-		return nil, 0, nil
+		return nil, feedhead.Cursor{}, nil
 	}
 	if err != nil {
-		return nil, 0, err
+		return nil, feedhead.Cursor{}, err
 	}
+	cur, err := lifecycle.ParseInvalidationCursor(invRaw)
+	if err != nil {
+		return nil, feedhead.Cursor{}, err
+	}
+	p.invalidationCursor = cur
 	if revoked || (p.expiresAt != nil && !p.expiresAt.After(s.now().UTC())) || !admissible(status, nil) {
-		return nil, p.invalidationSeq, nil
+		return nil, p.invalidationCursor, nil
 	}
 	p.keyType = KeyTypeUser
-	return &p, p.invalidationSeq, nil
+	return &p, p.invalidationCursor, nil
 }
 
-func (s *Store) scopedKeyPrincipalFor(ctx context.Context, key, table, keyType, expectedMemberType string) (*admitPrincipal, int64, error) {
+func (s *Store) scopedKeyPrincipalFor(ctx context.Context, key, table, keyType, expectedMemberType string) (*admitPrincipal, feedhead.Cursor, error) {
 	var p admitPrincipal
-	var status, memberType string
+	var status, memberType, invRaw string
 	var revoked, removed bool
 	var nodeStatus *string
 	err := s.pool.QueryRow(ctx, `
 		SELECT p.id, p.kind, m.id, m.member_type, k.id, k.allowed_cidrs, k.allowed_permissions, k.expires_at,
 		       p.status, k.revoked_at IS NOT NULL, m.removed_at IS NOT NULL, bn.status,
-		       `+lifecycle.InvalidationHeadSQL+`
+		       `+lifecycle.InvalidationHeadExpr+`
 		FROM `+table+` k
 		JOIN members m ON m.id = k.member_id
 		JOIN principals p ON p.id = m.principal_id
@@ -344,22 +361,27 @@ func (s *Store) scopedKeyPrincipalFor(ctx context.Context, key, table, keyType, 
 		WHERE k.key_hash = $1
 	`, secret.Hash(key)).Scan(
 		&p.id, &p.kind, &p.memberID, &memberType, &p.keyID, &p.allowedCIDRs, &p.allowedPermissions, &p.expiresAt,
-		&status, &revoked, &removed, &nodeStatus, &p.invalidationSeq,
+		&status, &revoked, &removed, &nodeStatus, &invRaw,
 	)
 	if dbx.IsNoRows(err) {
-		return nil, 0, nil
+		return nil, feedhead.Cursor{}, nil
 	}
 	if err != nil {
-		return nil, 0, err
+		return nil, feedhead.Cursor{}, err
 	}
+	cur, err := lifecycle.ParseInvalidationCursor(invRaw)
+	if err != nil {
+		return nil, feedhead.Cursor{}, err
+	}
+	p.invalidationCursor = cur
 	if revoked || removed || memberType != expectedMemberType || (p.expiresAt != nil && !p.expiresAt.After(s.now().UTC())) || !admissible(status, nodeStatus) {
-		return nil, p.invalidationSeq, nil
+		return nil, p.invalidationCursor, nil
 	}
 	p.keyType = keyType
-	return &p, p.invalidationSeq, nil
+	return &p, p.invalidationCursor, nil
 }
 
-func (s *Store) idpPrincipal(ctx context.Context, c IdPClaims) (*admitPrincipal, int64, error) {
+func (s *Store) idpPrincipal(ctx context.Context, c IdPClaims) (*admitPrincipal, feedhead.Cursor, error) {
 	issuer, subject := strings.TrimSpace(c.Issuer), strings.TrimSpace(c.Subject)
 	var name string
 	if c.Name != nil {
@@ -369,49 +391,60 @@ func (s *Store) idpPrincipal(ctx context.Context, c IdPClaims) (*admitPrincipal,
 	if c.Email != nil {
 		email = claimEmail(*c.Email)
 	}
-	var principalID, userID, status string
+	var principalID, userID, status, invRaw string
 	var currentName, currentEmail *string
-	var seq int64
+	var cur feedhead.Cursor
 	err := s.pool.QueryRow(ctx, `
 		SELECT p.id, p.user_id, p.status, p.name, p.email,
-		       `+lifecycle.InvalidationHeadSQL+`
+		       `+lifecycle.InvalidationHeadExpr+`
 		FROM idp_links l JOIN principals p ON p.id = l.principal_id
 		WHERE l.issuer = $1 AND l.subject = $2
-	`, issuer, subject).Scan(&principalID, &userID, &status, &currentName, &currentEmail, &seq)
+	`, issuer, subject).Scan(&principalID, &userID, &status, &currentName, &currentEmail, &invRaw)
 	switch {
 	case dbx.IsNoRows(err):
 		if s.registrar == nil {
-			return nil, 0, errNoRegistrar
+			return nil, feedhead.Cursor{}, errNoRegistrar
 		}
-		if principalID, userID, status, err = s.registrar.FirstSignIn(ctx, issuer, subject, name, email); err != nil {
-			return nil, 0, err
+		if principalID, userID, status, cur, err = s.registrar.FirstSignIn(ctx, issuer, subject, name, email); err != nil {
+			return nil, feedhead.Cursor{}, err
 		}
-		if err := s.pool.QueryRow(ctx, `SELECT `+lifecycle.InvalidationHeadSQL).Scan(&seq); err != nil {
-			return nil, 0, err
+		if !admissible(status, nil) {
+			return nil, cur, nil
 		}
 	case err != nil:
-		return nil, 0, err
+		return nil, feedhead.Cursor{}, err
 	default:
+		cur, err = lifecycle.ParseInvalidationCursor(invRaw)
+		if err != nil {
+			return nil, feedhead.Cursor{}, err
+		}
+		// Never mutate a suspended/deleted principal on a rejected sign-in.
+		if !admissible(status, nil) {
+			return nil, cur, nil
+		}
 		needName := name != "" && currentName == nil
-		needEmail := email != "" && (currentEmail == nil || *currentEmail != email)
-		if needName || needEmail {
-			// Seed name only when empty (preserving user edits); always sync
-			// verified IdP email when it changed.
+		needSetEmail := email != "" && (currentEmail == nil || *currentEmail != email)
+		needClearEmail := c.EmailSynced && email == "" && currentEmail != nil
+		if needName || needSetEmail || needClearEmail {
+			// Seed name only when empty (preserving user edits); sync verified
+			// IdP email when present, or clear it when email_synced is true and
+			// no verified email is present.
 			if _, err := s.pool.Exec(ctx, `
 				UPDATE principals
 				SET name = CASE WHEN $2 = '' THEN name ELSE COALESCE(name, $2) END,
-				    email = CASE WHEN $3 = '' THEN email ELSE $3 END,
-				    updated_at = $4
+				    email = CASE
+				        WHEN $3 <> '' THEN $3
+				        WHEN $4 THEN NULL
+				        ELSE email
+				    END,
+				    updated_at = $5
 				WHERE id = $1
-			`, principalID, name, email, s.now().UTC()); err != nil {
-				return nil, 0, err
+			`, principalID, name, email, needClearEmail, s.now().UTC()); err != nil {
+				return nil, feedhead.Cursor{}, err
 			}
 		}
 	}
-	if !admissible(status, nil) {
-		return nil, seq, nil
-	}
-	return &admitPrincipal{id: principalID, kind: principalUser, userID: userID, invalidationSeq: seq}, seq, nil
+	return &admitPrincipal{id: principalID, kind: principalUser, userID: userID, invalidationCursor: cur}, cur, nil
 }
 
 // claimEmail normalizes a verified email claim from an IdP JWT.
@@ -451,7 +484,7 @@ func (s *Store) resolveAdmitChain(
 	boundMemberID string,
 	refs []ChainRef,
 	allowDeleted bool,
-) ([]ChainNode, string, []string, []string, *string, *time.Time, rootSecurityPolicy, int64, bool, error) {
+) ([]ChainNode, string, []string, []string, *string, *time.Time, rootSecurityPolicy, feedhead.Cursor, bool, error) {
 	defaultPolicy := rootSecurityPolicy{allowPersonalKeys: true, allowMemberKeys: true, allowServiceAccountKeys: true}
 	n := len(refs)
 	pos := make([]int32, n)
@@ -461,7 +494,7 @@ func (s *Store) resolveAdmitChain(
 	for i, c := range refs {
 		isID := id.IsID(c.Ref)
 		if isID && !id.Valid(c.Ref) {
-			return nil, "", nil, nil, nil, nil, defaultPolicy, 0, false, nil
+			return nil, "", nil, nil, nil, nil, defaultPolicy, feedhead.Cursor{}, false, nil
 		}
 		pos[i] = int32(i + 1)
 		kinds[i] = c.Kind
@@ -484,7 +517,7 @@ func (s *Store) resolveAdmitChain(
 	var allowServiceAccountKeys *bool
 	var rootAllowedCIDRs []string
 	var requiredClaimsRaw []byte
-	var invSeq int64
+	var invRaw string
 	err := s.pool.QueryRow(ctx, `
 		WITH RECURSIVE
 			reqs (pos, kind, ref, is_id) AS (
@@ -555,22 +588,27 @@ func (s *Store) resolveAdmitChain(
 				JOIN root_security_policies rsp ON rsp.root_id = r.id
 				WHERE r.pos = 1
 			),
+			member_bindings AS (
+				SELECT b.node_id, b.role, b.expires_at
+				FROM bindings b
+				WHERE NOT $12
+				  AND b.member_id = (SELECT id FROM member_row)
+				  AND (b.expires_at IS NULL OR b.expires_at > $10)
+				UNION ALL
+				SELECT b.node_id, b.role, b.expires_at
+				FROM group_members gm
+				JOIN bindings b ON b.group_id = gm.group_id
+				WHERE NOT $12
+				  AND gm.member_id = (SELECT id FROM member_row)
+				  AND (b.expires_at IS NULL OR b.expires_at > $10)
+			),
 			roles AS (
 				SELECT b.role, b.expires_at, cr.permissions AS custom_perms
 				FROM resolved bn
-				JOIN bindings b ON b.node_id = bn.id
+				JOIN member_bindings b ON b.node_id = bn.id
 				LEFT JOIN custom_roles cr
 				  ON $11 AND cr.id = b.role AND cr.root_id = bn.root_id AND bn.kind = ANY(cr.bindable_at)
-				WHERE NOT $12
-				  AND (b.expires_at IS NULL OR b.expires_at > $10)
-				  AND `+CountsWithCustomSQL("$8", "$9", "cr")+`
-				  AND (
-					b.member_id = (SELECT id FROM member_row)
-					OR EXISTS (
-						SELECT 1 FROM group_members gm
-						WHERE gm.group_id = b.group_id AND gm.member_id = (SELECT id FROM member_row)
-					)
-				  )
+				WHERE `+CountsWithCustomSQL("$8", "$9", "cr")+`
 			)
 		SELECT
 			(SELECT array_agg(id ORDER BY pos) FROM resolved),
@@ -584,16 +622,20 @@ func (s *Store) resolveAdmitChain(
 			(SELECT allow_service_account_keys FROM policy),
 			(SELECT allowed_cidrs FROM policy),
 			(SELECT required_idp_claims FROM policy),
-			`+lifecycle.InvalidationHeadSQL+`
+			`+lifecycle.InvalidationHeadExpr+`
 	`, pos, kinds, refVals, isIDs, n, allowDeleted, principalID, bindKinds, bindRoles, now, customRolesOn, skipRoles, boundMemberID).Scan(
 		&nodeIDs, &memberID, &roles, &customPerms, &rootTier, &minExpiresAt,
-		&allowPersonalKeys, &allowMemberKeys, &allowServiceAccountKeys, &rootAllowedCIDRs, &requiredClaimsRaw, &invSeq,
+		&allowPersonalKeys, &allowMemberKeys, &allowServiceAccountKeys, &rootAllowedCIDRs, &requiredClaimsRaw, &invRaw,
 	)
 	if err != nil {
-		return nil, "", nil, nil, nil, nil, defaultPolicy, 0, false, err
+		return nil, "", nil, nil, nil, nil, defaultPolicy, feedhead.Cursor{}, false, err
+	}
+	invCur, err := lifecycle.ParseInvalidationCursor(invRaw)
+	if err != nil {
+		return nil, "", nil, nil, nil, nil, defaultPolicy, feedhead.Cursor{}, false, err
 	}
 	if len(nodeIDs) != n {
-		return nil, "", nil, nil, nil, nil, defaultPolicy, invSeq, true, nil
+		return nil, "", nil, nil, nil, nil, defaultPolicy, invCur, true, nil
 	}
 	out := make([]ChainNode, n)
 	for i, nodeID := range nodeIDs {
@@ -615,7 +657,7 @@ func (s *Store) resolveAdmitChain(
 	if len(requiredClaimsRaw) > 0 {
 		var req map[string][]string
 		if err := json.Unmarshal(requiredClaimsRaw, &req); err != nil {
-			return nil, "", nil, nil, nil, nil, defaultPolicy, 0, false, err
+			return nil, "", nil, nil, nil, nil, defaultPolicy, feedhead.Cursor{}, false, err
 		}
 		if len(req) > 0 {
 			policy.requiredIdPClaims = req
@@ -625,5 +667,5 @@ func (s *Store) resolveAdmitChain(
 	if memberID != nil {
 		mID = *memberID
 	}
-	return out, mID, roles, customPerms, rootTier, minExpiresAt, policy, invSeq, true, nil
+	return out, mID, roles, customPerms, rootTier, minExpiresAt, policy, invCur, true, nil
 }

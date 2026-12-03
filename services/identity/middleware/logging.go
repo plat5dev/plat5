@@ -1,6 +1,8 @@
 package middleware
 
 import (
+	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -9,8 +11,9 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/plat5dev/plat5/identity/errors"
+	"github.com/plat5dev/plat5/identity/internal/httpx"
 	"github.com/plat5dev/plat5/identity/metrics"
-	"github.com/plat5dev/plat5/identity/telemetry"
+	svctelem "github.com/plat5dev/plat5/internal/svc/telemetry"
 )
 
 // HTTPSpanName is `{method} {route}` when a template exists, else `{method}`.
@@ -22,23 +25,37 @@ func HTTPSpanName(c fiber.Ctx) string {
 	return method
 }
 
-func RequestLogger(telem *telemetry.Telemetry) fiber.Handler {
+// SecurityHeaders attaches baseline API security headers and Cache-Control: no-store.
+func SecurityHeaders() fiber.Handler {
+	return func(c fiber.Ctx) error {
+		c.Set("X-Content-Type-Options", "nosniff")
+		c.Set("X-Frame-Options", "DENY")
+		c.Set("Referrer-Policy", "no-referrer")
+		c.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+		c.Set("Cache-Control", "no-store")
+		if strings.EqualFold(c.Get("X-Forwarded-Proto"), "https") || c.Protocol() == "https" {
+			c.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		return c.Next()
+	}
+}
+
+func RequestLogger(telem *svctelem.Telemetry) fiber.Handler {
 	return func(c fiber.Ctx) error {
 		start := time.Now()
-
-		// Inject request-scoped logger before handlers run.
-		reqLogger := telem.LoggerWithContext(c.Context())
+		ctx := c.Context()
+		reqLogger := telem.Logger()
 		if requestID := c.Get("X-Request-ID"); requestID != "" {
-			reqLogger = reqLogger.With().Str("request_id", requestID).Logger()
-			span := trace.SpanFromContext(c.Context())
-			span.SetAttributes(attribute.String("request_id", requestID))
+			reqLogger = reqLogger.With("request_id", requestID)
+			trace.SpanFromContext(ctx).SetAttributes(attribute.String("request_id", requestID))
+			ctx = httpx.WithRequestID(ctx, requestID)
 		}
-		c.SetContext(reqLogger.WithContext(c.Context()))
+		ctx = httpx.WithLogger(ctx, reqLogger)
+		ctx, spanErrRecorded := httpx.WithSpanErrorFlag(ctx)
+		c.SetContext(ctx)
 
 		err := c.Next()
 
-		// ErrorHandler runs after middleware, so the response status is not set yet
-		// when a handler returns an error. Map it the same way the ErrorHandler does.
 		status := c.Response().StatusCode()
 		var apiErr *errors.ApiError
 		if err != nil {
@@ -58,47 +75,49 @@ func RequestLogger(telem *telemetry.Telemetry) fiber.Handler {
 		if apiErr != nil && apiErr.Kind.String() != "" {
 			kind = apiErr.Kind.String()
 		}
-		if status >= 500 {
-			span := trace.SpanFromContext(c.Context())
+		if status >= 500 && !*spanErrRecorded {
+			span := trace.SpanFromContext(ctx)
 			span.SetAttributes(attribute.String("error.type", kind))
 			span.SetStatus(codes.Error, "")
 		}
 
-		logger := reqLogger.With().
-			Str("route", routePattern).
-			Str("method", c.Method()).
-			Int("status", status).
-			Float64("duration_ms", float64(duration.Microseconds())/1000.0).
-			Logger()
-
+		attrs := []any{
+			slog.String("route", routePattern),
+			slog.String("method", c.Method()),
+			slog.Int("status", status),
+			slog.Float64("duration_ms", float64(duration.Microseconds())/1000.0),
+		}
 		if err != nil {
 			if status >= 500 {
-				logger.Error().
-					Bool("error", true).
-					Str("error_type", kind).
-					Str("error_message", err.Error()).
-					Msg("request completed with error")
+				attrs = append(attrs,
+					slog.Bool("error", true),
+					slog.String("error_type", kind),
+					slog.String("error_message", err.Error()),
+				)
+				reqLogger.ErrorContext(ctx, "request completed with error", attrs...)
 			} else {
-				logger.Warn().Msg("request completed with client error")
+				reqLogger.WarnContext(ctx, "request completed with client error", attrs...)
 			}
 			return err
 		}
 
-		logger.Info().Msg("request completed")
+		reqLogger.InfoContext(ctx, "request completed", attrs...)
 		return nil
 	}
 }
 
 // FailureLogger is for long-polled reads: no span, no request metric, and a
-// log line only for a 5xx. A long-poll as a trace or a request metric would be
-// one long span every cycle and a latency that measures nothing.
-func FailureLogger(telem *telemetry.Telemetry) fiber.Handler {
+// log line only for a 5xx.
+func FailureLogger(telem *svctelem.Telemetry) fiber.Handler {
 	return func(c fiber.Ctx) error {
-		reqLogger := telem.LoggerWithContext(c.Context())
+		ctx := c.Context()
+		reqLogger := telem.Logger()
 		if requestID := c.Get("X-Request-ID"); requestID != "" {
-			reqLogger = reqLogger.With().Str("request_id", requestID).Logger()
+			reqLogger = reqLogger.With("request_id", requestID)
+			ctx = httpx.WithRequestID(ctx, requestID)
 		}
-		c.SetContext(reqLogger.WithContext(c.Context()))
+		ctx = httpx.WithLogger(ctx, reqLogger)
+		c.SetContext(ctx)
 
 		err := c.Next()
 
@@ -116,16 +135,17 @@ func FailureLogger(telem *telemetry.Telemetry) fiber.Handler {
 			if r := c.Route(); r != nil && r.Path != "" {
 				routePattern = r.Path
 			}
-			event := reqLogger.Error().
-				Bool("error", true).
-				Str("route", routePattern).
-				Str("method", c.Method()).
-				Int("status", status).
-				Str("error_type", kind)
-			if err != nil {
-				event = event.Str("error_message", err.Error())
+			attrs := []any{
+				slog.Bool("error", true),
+				slog.String("route", routePattern),
+				slog.String("method", c.Method()),
+				slog.Int("status", status),
+				slog.String("error_type", kind),
 			}
-			event.Msg("request completed with error")
+			if err != nil {
+				attrs = append(attrs, slog.String("error_message", err.Error()))
+			}
+			reqLogger.ErrorContext(ctx, "request completed with error", attrs...)
 		}
 		return err
 	}

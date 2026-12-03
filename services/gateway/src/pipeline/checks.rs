@@ -110,13 +110,14 @@ pub fn parse_checks(body: &[u8]) -> Result<Vec<Check>, Vec<BadField>> {
 }
 
 /// A public path as a request sends it: `/` first, visible ASCII, no query
-/// string or fragment.
+/// string or fragment, and valid canonicalizable path segments.
 fn public_path(path: &str) -> bool {
     path.starts_with('/')
         && path.len() <= MAX_CHECK_PATH
         && path
             .bytes()
             .all(|b| b.is_ascii_graphic() && b != b'?' && b != b'#')
+        && crate::route_map::canonicalize_path(path).is_ok()
 }
 
 /// Why one check has no answer: the whole call is refused instead.
@@ -298,7 +299,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
             return Ok(CheckOutcome::Decided(true));
         }
         let (found_auth_type, found_key_id, outcome) = self
-            .admit_credential(&matched, credential.clone(), None, ip)
+            .admit_credential(&matched, credential.clone(), None, ip, request_id)
             .await;
         if found_auth_type != AuthType::ApiKey || cred.auth_type.is_none() {
             cred.auth_type = Some(found_auth_type);

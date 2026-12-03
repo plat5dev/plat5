@@ -48,7 +48,7 @@ type Store struct {
 	nodes        *nodes.Store
 	tracer       trace.Tracer
 	now          func() time.Time
-	onInvalidate func(int64)
+	onInvalidate func()
 }
 
 func NewStore(pool *pgxpool.Pool, nodeStore *nodes.Store) *Store {
@@ -61,8 +61,8 @@ func NewStore(pool *pgxpool.Pool, nodeStore *nodes.Store) *Store {
 }
 
 // WithInvalidationNotifier registers a callback invoked after a transaction
-// commits admit invalidations with the highest committed invalidation id.
-func (s *Store) WithInvalidationNotifier(fn func(int64)) {
+// commits admit invalidations so local long-pollers wake immediately.
+func (s *Store) WithInvalidationNotifier(fn func()) {
 	s.onInvalidate = fn
 }
 
@@ -80,7 +80,7 @@ func (s *Store) WithClock(now func() time.Time) *Store {
 type write struct {
 	tx            pgx.Tx
 	invalidations []lifecycle.Invalidation
-	onInvalidate  func(int64)
+	onInvalidate  func()
 }
 
 func (s *Store) begin(ctx context.Context) (*write, error) {
@@ -96,15 +96,15 @@ func (w *write) invalidate(invs ...lifecycle.Invalidation) {
 }
 
 func (w *write) commit(ctx context.Context) error {
-	invHead, err := lifecycle.RecordCommit(ctx, w.tx, nil, w.invalidations)
+	res, err := lifecycle.RecordCommit(ctx, w.tx, nil, w.invalidations)
 	if err != nil {
 		return err
 	}
 	if err := w.tx.Commit(ctx); err != nil {
 		return err
 	}
-	if w.onInvalidate != nil && invHead > 0 {
-		w.onInvalidate(invHead)
+	if w.onInvalidate != nil && res.WroteInvalidations {
+		w.onInvalidate()
 	}
 	return nil
 }

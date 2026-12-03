@@ -275,7 +275,11 @@ func mapErr(c fiber.Ctx, err error, msg, resource, resourceID string) error {
 	if stderrors.Is(err, nodes.ErrNotFound) {
 		return errors.NotFoundError("node", httpx.PathParam(c, "node_id"))
 	}
-	return httpx.MapDB(c.Context(), err, msg, httpx.DBErr{NotFound: ErrNotFound, Resource: resource, ResourceID: resourceID})
+	var resID any
+	if resourceID != "" {
+		resID = resourceID
+	}
+	return httpx.MapDB(c.Context(), err, msg, httpx.DBErr{NotFound: ErrNotFound, Resource: resource, ResourceID: resID})
 }
 
 func header(c fiber.Ctx, name string) string {
@@ -289,5 +293,5 @@ func listStatus(c fiber.Ctx) (bool, error) {
 	case nodes.StatusDeleted:
 		return true, nil
 	}
-	return false, errors.FieldError("status", errors.FallbackValidation)
+	return false, errors.FieldError("status", "status must be active or deleted.")
 }

@@ -10,11 +10,14 @@ use serde::Deserialize;
 pub struct KindDoc {
     #[serde(default)]
     pub parent: Option<String>,
+    #[serde(default)]
+    pub list_permission: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Kinds {
     parents: HashMap<String, Option<String>>,
+    list_permissions: HashMap<String, Option<String>>,
 }
 
 impl Kinds {
@@ -24,7 +27,17 @@ impl Kinds {
                 .iter()
                 .map(|(name, kind)| (name.clone(), kind.parent.clone()))
                 .collect(),
+            list_permissions: kinds
+                .iter()
+                .map(|(name, kind)| (name.clone(), kind.list_permission.clone()))
+                .collect(),
         }
+    }
+
+    pub fn list_permission(&self, kind: &str) -> Option<&str> {
+        self.list_permissions
+            .get(kind)
+            .and_then(|opt| opt.as_deref())
     }
 
     /// `kind` and its ancestors, root first. Err when the parents don't lead to a root.

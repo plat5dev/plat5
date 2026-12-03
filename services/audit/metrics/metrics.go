@@ -6,8 +6,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	svctelem "github.com/plat5dev/plat5/internal/svc/telemetry"
 )
 
 const (
@@ -25,19 +28,21 @@ const (
 )
 
 var (
-	initOnce           sync.Once
-	requestDuration    *prometheus.HistogramVec
-	requestsTotal      *prometheus.CounterVec
-	intentsTotal       *prometheus.CounterVec
-	serviceEventsTotal *prometheus.CounterVec
-	outcomesTotal      *prometheus.CounterVec
-	dbOpsTotal         *prometheus.CounterVec
-	dbOpsErrors        *prometheus.CounterVec
-	dbOpsDuration      *prometheus.HistogramVec
+	initOnce               sync.Once
+	requestDuration        *prometheus.HistogramVec
+	requestsTotal          *prometheus.CounterVec
+	intentsTotal           *prometheus.CounterVec
+	serviceEventsTotal     *prometheus.CounterVec
+	outcomesTotal          *prometheus.CounterVec
+	stalePendingGauge      prometheus.Gauge
+	stalePendingFinalized  prometheus.Counter
+	partitionMaintErrors   prometheus.Counter
+	dbOpsTotal             *prometheus.CounterVec
+	dbOpsErrors            *prometheus.CounterVec
+	dbOpsDuration          *prometheus.HistogramVec
 )
 
 // Init registers service metrics on the default Prometheus registry.
-// Process metrics (RSS, CPU, start time) come free from client_golang's default registry.
 func Init() {
 	initOnce.Do(func() {
 		requestDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
@@ -66,6 +71,21 @@ func Init() {
 			Help: "Audit outcomes by result (applied, already_final, not_found)",
 		}, []string{"result"})
 
+		stalePendingGauge = prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "audit_stale_pending",
+			Help: "Current number of pending audit intents older than AUDIT_PENDING_TIMEOUT",
+		})
+
+		stalePendingFinalized = prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "audit_stale_pending_finalized_total",
+			Help: "Total abandoned pending audit intents finalized to no_response by the sweeper",
+		})
+
+		partitionMaintErrors = prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "audit_partition_maintenance_errors_total",
+			Help: "Total background partition maintenance errors",
+		})
+
 		dbLabels := []string{"db_system_name", "db_operation_name", "db_namespace"}
 
 		dbOpsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -90,11 +110,19 @@ func Init() {
 			intentsTotal,
 			serviceEventsTotal,
 			outcomesTotal,
+			stalePendingGauge,
+			stalePendingFinalized,
+			partitionMaintErrors,
 			dbOpsTotal,
 			dbOpsErrors,
 			dbOpsDuration,
 		)
 	})
+}
+
+func RegisterPoolMetrics(pool *pgxpool.Pool) {
+	Init()
+	svctelem.RegisterPGXPoolCollector(prometheus.DefaultRegisterer, pool, "audit")
 }
 
 func Handler() http.Handler {
@@ -127,6 +155,24 @@ func RecordServiceEvent(result string) {
 func RecordOutcome(result string) {
 	Init()
 	outcomesTotal.WithLabelValues(result).Inc()
+}
+
+func SetStalePending(count int64) {
+	Init()
+	stalePendingGauge.Set(float64(count))
+}
+
+func AddStalePendingFinalized(n int64) {
+	if n <= 0 {
+		return
+	}
+	Init()
+	stalePendingFinalized.Add(float64(n))
+}
+
+func RecordPartitionMaintenanceError() {
+	Init()
+	partitionMaintErrors.Inc()
 }
 
 func RecordDBOperation(operation string, duration time.Duration, err error) {

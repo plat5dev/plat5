@@ -29,6 +29,8 @@ services:
   identity-migrate:
     build:
       context: ../services/identity
+      additional_contexts:
+        plat5: ..
       target: prod
       args:
         VERSION: ${PLAT5_VERSION:?set PLAT5_VERSION}
@@ -36,6 +38,8 @@ services:
   identity:
     build:
       context: ../services/identity
+      additional_contexts:
+        plat5: ..
       target: prod
       args:
         VERSION: ${PLAT5_VERSION:?set PLAT5_VERSION}
@@ -43,6 +47,8 @@ services:
   audit-migrate:
     build:
       context: ../services/audit
+      additional_contexts:
+        plat5: ..
       target: prod
       args:
         VERSION: ${PLAT5_VERSION:?set PLAT5_VERSION}
@@ -50,6 +56,8 @@ services:
   audit:
     build:
       context: ../services/audit
+      additional_contexts:
+        plat5: ..
       target: prod
       args:
         VERSION: ${PLAT5_VERSION:?set PLAT5_VERSION}

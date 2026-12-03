@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/plat5dev/plat5/identity/access"
 	"github.com/plat5dev/plat5/identity/errors"
 	"github.com/plat5dev/plat5/identity/feed"
 	"github.com/plat5dev/plat5/identity/internal/dbx"
@@ -306,6 +307,9 @@ func (s *Store) CreateCustomRole(ctx context.Context, snap *feed.Snapshot, rootI
 		return nil, op.Reject(err)
 	}
 	now := s.now().UTC()
+	if err := access.CheckPermsCeilingTx(ctx, w.tx, snap, root.ID, perms, access.CallerFromContext(ctx), now); err != nil {
+		return nil, op.Expected("forbidden", err)
+	}
 	roleID := id.New()
 	r, err := scanCustomRole(w.tx.QueryRow(ctx, `
 		INSERT INTO custom_roles (id, root_id, display_name, description, permissions, bindable_at, created_at, updated_at)
@@ -397,6 +401,9 @@ func (s *Store) PatchCustomRole(ctx context.Context, snap *feed.Snapshot, rootID
 	if patch.BindableAt != nil || patch.Permissions != nil {
 		if bindableAt, perms, err = validateCustomRoleFields(snap, bindableAt, perms); err != nil {
 			return nil, nil, op.Expected("invalid", err)
+		}
+		if err := access.CheckPermsCeilingTx(ctx, w.tx, snap, root.ID, perms, access.CallerFromContext(ctx), s.now().UTC()); err != nil {
+			return nil, nil, op.Expected("forbidden", err)
 		}
 	}
 

@@ -1,19 +1,24 @@
-// Package lifecycle is identity's one log of what's created and what ends,
-// for other services to act on (docs/concepts/lifecycle.md#lifecycle-events).
-// Events are written in the transaction of the change they describe, and read
-// by services that opt in, long-polling GET /internal/events
-// (docs/reference/api/internal.md#lifecycle-events).
+// Package lifecycle is identity's lock-free Postgres 17 commit-visibility log
+// of tenancy/user lifecycle events and admit cache invalidations (P4-1, B-2).
 package lifecycle
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/plat5dev/plat5/identity/internal/dbx"
+	"github.com/plat5dev/plat5/identity/metrics"
+	"github.com/plat5dev/plat5/internal/svc/feedhead"
 )
+
+// PollInterval is how often each identity process polls the log head for
+// cross-replica writes.
+const PollInterval = feedhead.DefaultPollInterval
 
 // The event types: a fixed set, whatever kinds the deployment declares.
 const (
@@ -38,16 +43,10 @@ var Types = []string{
 	TypeUserCreated, TypeUserSuspended, TypeUserReactivated, TypeUserDeleted,
 }
 
-// lockKey serializes the log's writes. A sequence hands out ids at insert, not
-// at commit, so without it a reader could see id 11 before id 10 commits and
-// walk past 10.
-const lockKey int64 = 0x706c617435_6c63 // "plat5" "lc"
-
-// Event is one event in the log. A field the event's type doesn't carry is
-// nil: node events carry Kind, NodeID, optional ParentID and RootID; member
-// events carry MemberID, MemberType and RootID; user events carry only UserID.
+// Event is one event in the lifecycle log.
 type Event struct {
 	ID         int64
+	Cursor     feedhead.Cursor
 	Type       string
 	Kind       *string
 	NodeID     *string
@@ -59,7 +58,6 @@ type Event struct {
 	OccurredAt time.Time
 }
 
-// NodeEvent is a node.<op> event for one node.
 func NodeEvent(typ, kind, nodeID, rootID string, parentID *string) Event {
 	var p *string
 	if parentID != nil {
@@ -69,58 +67,42 @@ func NodeEvent(typ, kind, nodeID, rootID string, parentID *string) Event {
 	return Event{Type: typ, Kind: &kind, NodeID: &nodeID, ParentID: p, RootID: &rootID}
 }
 
-// MemberEvent is a member.<op> event.
 func MemberEvent(typ, memberID, memberType, rootID string) Event {
 	return Event{Type: typ, MemberID: &memberID, MemberType: &memberType, RootID: &rootID}
 }
 
-// UserCreated is user.created: a user came to exist.
-func UserCreated(userID string) Event {
-	return Event{Type: TypeUserCreated, UserID: &userID}
+func UserCreated(userID string) Event     { return Event{Type: TypeUserCreated, UserID: &userID} }
+func UserSuspended(userID string) Event   { return Event{Type: TypeUserSuspended, UserID: &userID} }
+func UserReactivated(userID string) Event { return Event{Type: TypeUserReactivated, UserID: &userID} }
+func UserDeleted(userID string) Event     { return Event{Type: TypeUserDeleted, UserID: &userID} }
+
+// CommitResult reports which logs received rows inside RecordCommit.
+type CommitResult struct {
+	WroteEvents        bool
+	WroteInvalidations bool
 }
 
-// UserSuspended is user.suspended: the user was suspended.
-func UserSuspended(userID string) Event {
-	return Event{Type: TypeUserSuspended, UserID: &userID}
-}
-
-// UserReactivated is user.reactivated: the user was reactivated.
-func UserReactivated(userID string) Event {
-	return Event{Type: TypeUserReactivated, UserID: &userID}
-}
-
-// UserDeleted is user.deleted: the user's account was deleted.
-func UserDeleted(userID string) Event {
-	return Event{Type: TypeUserDeleted, UserID: &userID}
-}
-
-// Record writes e in tx. Call it after every other write of the change: it
-// takes the log's lock, held until tx ends, and other event writers wait on
-// it. That keeps ids in commit order and a transaction's events adjacent.
+// Record writes e in tx without taking any global advisory lock (P4-1).
 func Record(ctx context.Context, tx pgx.Tx, e Event) error {
 	return RecordBatch(ctx, tx, []Event{e})
 }
 
-// RecordBatch writes events in order inside tx, taking the log's lock once and
-// pipelining the lock and insert in a single round-trip. Call it right before
-// commit so the global lock is held for as little time as possible.
+// RecordBatch writes events in order inside tx without any global lock.
 func RecordBatch(ctx context.Context, tx pgx.Tx, events []Event) error {
 	_, err := RecordCommit(ctx, tx, events, nil)
 	return err
 }
 
 // RecordCommit writes lifecycle events and admit invalidations in one
-// pipelined batch under the single commit-ordering advisory lock. Taking one
-// lock in one place keeps both sequences commit-ordered and prevents lock-order
-// deadlocks between the two logs. Returns the highest inserted invalidation id
-// (0 when no invalidations were written).
-func RecordCommit(ctx context.Context, tx pgx.Tx, events []Event, invalidations []Invalidation) (int64, error) {
+// lock-free pipelined batch. Postgres 17 assigns txid = pg_current_xact_id()
+// via column default, and readers gate visibility on txid < pg_snapshot_xmin(),
+// guaranteeing zero skipped concurrent transactions with zero global serialization.
+func RecordCommit(ctx context.Context, tx pgx.Tx, events []Event, invalidations []Invalidation) (CommitResult, error) {
 	if len(events) == 0 && len(invalidations) == 0 {
-		return 0, nil
+		return CommitResult{}, nil
 	}
 	batch := &pgx.Batch{}
-	execs := 1
-	batch.Queue(`SELECT pg_advisory_xact_lock($1)`, lockKey)
+	execs := 0
 	if len(events) == 1 {
 		execs++
 		e := events[0]
@@ -158,25 +140,26 @@ func RecordCommit(ctx context.Context, tx pgx.Tx, events []Event, invalidations 
 		`, types, kinds, nodeIDs, parentIDs, memberIDs, memberTypes, rootIDs, userIDs)
 	}
 	hasInvs := queueInvalidations(batch, invalidations)
+	if hasInvs {
+		execs++
+	}
 	br := tx.SendBatch(ctx, batch)
 	for range execs {
 		if _, err := br.Exec(); err != nil {
 			_ = br.Close()
-			return 0, err
+			return CommitResult{}, err
 		}
 	}
-	var maxInvID int64
-	if hasInvs {
-		if err := br.QueryRow().Scan(&maxInvID); err != nil {
-			_ = br.Close()
-			return 0, err
-		}
+	if err := br.Close(); err != nil {
+		return CommitResult{}, err
 	}
-	return maxInvID, br.Close()
+	return CommitResult{
+		WroteEvents:        len(events) > 0,
+		WroteInvalidations: hasInvs,
+	}, nil
 }
 
-// Store reads the log. Its reads are long-polled, over and over, per reader,
-// so like health checks they stay off traces and metrics.
+// Store reads the lifecycle events log.
 type Store struct {
 	pool *pgxpool.Pool
 }
@@ -185,35 +168,95 @@ func NewStore(pool *pgxpool.Pool) *Store {
 	return &Store{pool: pool}
 }
 
-// Head is the newest event's id, 0 when the log is empty. Every event up to it
-// has committed: the lock commits ids in order.
-func (s *Store) Head(ctx context.Context) (int64, error) {
+// Head returns the newest universally visible event cursor (Xid=0, Seq=0 on the
+// current DB timeline when empty) and observes Postgres's xid xmin visibility lag.
+func (s *Store) Head(ctx context.Context) (feedhead.Cursor, error) {
 	ctx, cancel := context.WithTimeout(ctx, dbx.DefaultTimeout)
 	defer cancel()
-	var head int64
-	err := s.pool.QueryRow(ctx, `SELECT COALESCE(max(id), 0) FROM events`).Scan(&head)
-	return head, err
+	var timeline, xidStr string
+	var seq int64
+	var xminLag float64
+	err := s.pool.QueryRow(ctx, `
+		WITH snap AS (SELECT pg_current_snapshot() AS sn)
+		SELECT
+			st.timeline_id,
+			COALESCE(h.txid::text, '0'),
+			COALESCE(h.id, 0),
+			(pg_snapshot_xmax(snap.sn)::text::numeric - pg_snapshot_xmin(snap.sn)::text::numeric)::double precision
+		FROM snap
+		CROSS JOIN log_state st
+		LEFT JOIN LATERAL (
+			SELECT txid, id
+			FROM events
+			WHERE txid < pg_snapshot_xmin(snap.sn)
+			ORDER BY txid DESC, id DESC
+			LIMIT 1
+		) h ON true
+		WHERE st.id = true
+	`).Scan(&timeline, &xidStr, &seq, &xminLag)
+	if err != nil {
+		return feedhead.Cursor{}, err
+	}
+	metrics.SetXidXminLag(xminLag)
+	xid, err := strconv.ParseUint(xidStr, 10, 64)
+	if err != nil {
+		return feedhead.Cursor{}, fmt.Errorf("parse events head txid %q: %w", xidStr, err)
+	}
+	return feedhead.Cursor{Timeline: timeline, Xid: xid, Seq: seq}, nil
 }
 
-// List returns up to limit events after after (0 = from the first), id
-// ascending, of types (nil = every type), and whether more such events follow.
-func (s *Store) List(ctx context.Context, after int64, limit int, types []string) ([]*Event, bool, error) {
+// List returns up to limit universally visible events after `after` (zero = from
+// the first event), ascending by (txid, id), filtered by types (nil = all).
+func (s *Store) List(ctx context.Context, after feedhead.Cursor, limit int, types []string) ([]*Event, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, dbx.DefaultTimeout)
 	defer cancel()
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, type, kind, node_id, parent_id, member_id, member_type, root_id, user_id, occurred_at
-		FROM events
-		WHERE id > $1 AND ($2::text[] IS NULL OR type = ANY($2))
-		ORDER BY id ASC
-		LIMIT $3
-	`, after, types, limit+1)
+
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if after.IsZero() {
+		rows, err = s.pool.Query(ctx, `
+			SELECT st.timeline_id, e.txid::text, e.id, e.type, e.kind, e.node_id, e.parent_id,
+			       e.member_id, e.member_type, e.root_id, e.user_id, e.occurred_at
+			FROM log_state st
+			JOIN events e ON true
+			WHERE st.id = true
+			  AND e.txid < pg_snapshot_xmin(pg_current_snapshot())
+			  AND ($1::text[] IS NULL OR e.type = ANY($1))
+			ORDER BY e.txid ASC, e.id ASC
+			LIMIT $2
+		`, types, limit+1)
+	} else {
+		rows, err = s.pool.Query(ctx, `
+			SELECT st.timeline_id, e.txid::text, e.id, e.type, e.kind, e.node_id, e.parent_id,
+			       e.member_id, e.member_type, e.root_id, e.user_id, e.occurred_at
+			FROM log_state st
+			JOIN events e ON true
+			WHERE st.id = true
+			  AND e.txid < pg_snapshot_xmin(pg_current_snapshot())
+			  AND (e.txid, e.id) > ($1::xid8, $2::bigint)
+			  AND ($3::text[] IS NULL OR e.type = ANY($3))
+			ORDER BY e.txid ASC, e.id ASC
+			LIMIT $4
+		`, strconv.FormatUint(after.Xid, 10), after.Seq, types, limit+1)
+	}
 	if err != nil {
 		return nil, false, err
 	}
 	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (*Event, error) {
 		var e Event
-		err := r.Scan(&e.ID, &e.Type, &e.Kind, &e.NodeID, &e.ParentID, &e.MemberID, &e.MemberType, &e.RootID, &e.UserID, &e.OccurredAt)
-		return &e, err
+		var timeline, xidStr string
+		if err := r.Scan(&timeline, &xidStr, &e.ID, &e.Type, &e.Kind, &e.NodeID, &e.ParentID,
+			&e.MemberID, &e.MemberType, &e.RootID, &e.UserID, &e.OccurredAt); err != nil {
+			return nil, err
+		}
+		xid, err := strconv.ParseUint(xidStr, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("parse event txid %q: %w", xidStr, err)
+		}
+		e.Cursor = feedhead.Cursor{Timeline: timeline, Xid: xid, Seq: e.ID}
+		return &e, nil
 	})
 	if err != nil {
 		return nil, false, err

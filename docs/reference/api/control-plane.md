@@ -40,7 +40,7 @@ Configure at least one authentication mechanism at boot (both may coexist for br
 
 ## Responses
 
-Validation, auth and empty-body failures use the Plat5 envelope ([`reference/errors.md`](../errors.md)) and write nothing.
+Validation, auth and empty-body failures use the Plat5 envelope ([error responses](../standards.md#error-responses)) and write nothing.
 
 | Case | Status |
 |------|--------|

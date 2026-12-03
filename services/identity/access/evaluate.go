@@ -2,6 +2,7 @@ package access
 
 import (
 	"context"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -18,12 +19,26 @@ type Evaluation struct {
 	MemberID, Kind, NodeID, Permission string
 }
 
+func externalAuthzTimeout(snap *feed.Snapshot) time.Duration {
+	timeout := dbx.DefaultTimeout
+	if !snap.ExternalAuthz() {
+		return timeout
+	}
+	timeout = 4 * dbx.DefaultTimeout
+	if snap.Authorizer != nil && snap.Authorizer.Timeout > 0 {
+		if need := dbx.DefaultTimeout + snap.Authorizer.Timeout + time.Second; need > timeout {
+			timeout = need
+		}
+	}
+	return timeout
+}
+
 // Evaluate decides each evaluation, in order, with admit's resolution: the
 // node's chain live, the member active in its tree with a principal admit
 // accepts, and either built-in bindings (RBAC mode) or the external AuthZEN PDP
 // (authorizer mode) granting the permission. Anything else is false.
 func (s *Store) Evaluate(ctx context.Context, snap *feed.Snapshot, evals []Evaluation) ([]bool, error) {
-	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "evaluate", dbx.DefaultTimeout)
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "evaluate", externalAuthzTimeout(snap))
 	defer cancel()
 	defer op.End()
 

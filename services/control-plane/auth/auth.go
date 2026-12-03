@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
@@ -11,13 +12,17 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	jose "github.com/go-jose/go-jose/v4"
+	"golang.org/x/sync/singleflight"
 
+	"github.com/plat5dev/plat5/control-plane/telemetry"
 	"github.com/plat5dev/plat5/pkg/config"
+	cfgauth "github.com/plat5dev/plat5/pkg/config/auth"
 )
 
 const (
@@ -25,6 +30,7 @@ const (
 	maxSubjectLen         = 256
 	jwksRefreshInterval   = 5 * time.Minute
 	jwksUnknownKidBackoff = 30 * time.Second
+	jwksFetchTimeout      = 10 * time.Second
 	maxJWKSBytes          = 1 << 20
 )
 
@@ -37,11 +43,11 @@ var allowedAlgs = []jose.SignatureAlgorithm{
 
 // Actor is the cryptographically verified caller identity attached to authenticated requests.
 type Actor struct {
-	Type       string             `json:"type"`
-	Issuer     string             `json:"issuer,omitempty"`
-	IssuerName string             `json:"issuer_name,omitempty"`
-	Subject    string             `json:"subject,omitempty"`
-	Access     config.AccessLevel `json:"-"`
+	Type       string              `json:"type"`
+	Issuer     string              `json:"issuer,omitempty"`
+	IssuerName string              `json:"issuer_name,omitempty"`
+	Subject    string              `json:"subject,omitempty"`
+	Access     cfgauth.AccessLevel `json:"-"`
 }
 
 // FailureKind distinguishes 401, 403, and 503 auth outcomes.
@@ -57,12 +63,13 @@ const (
 type AuthFailure struct {
 	Kind     FailureKind
 	Reason   string
-	Required config.AccessLevel
+	Required cfgauth.AccessLevel
 }
 
 func (f *AuthFailure) Error() string { return f.Reason }
 
 type issuerJWKS struct {
+	name      string
 	issuer    string
 	jwksURI   string
 	client    *http.Client
@@ -72,20 +79,27 @@ type issuerJWKS struct {
 	discoveredURI      string
 	set                *jose.JSONWebKeySet
 	lastUnknownRefresh time.Time
-	refreshMu          sync.Mutex
+	sf                 singleflight.Group
 }
 
-func newIssuerJWKS(issuer, jwksURI string) *issuerJWKS {
+func newIssuerJWKS(name, issuer, jwksURI string) *issuerJWKS {
 	return &issuerJWKS{
+		name:    name,
 		issuer:  issuer,
 		jwksURI: jwksURI,
-		client:  &http.Client{Timeout: 10 * time.Second},
+		client: &http.Client{
+			Timeout: jwksFetchTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 
-func newStaticIssuerJWKS(issuer string, set jose.JSONWebKeySet) *issuerJWKS {
+func newStaticIssuerJWKS(name, issuer string, set jose.JSONWebKeySet) *issuerJWKS {
 	copySet := set
 	return &issuerJWKS{
+		name:      name,
 		issuer:    issuer,
 		staticSet: &copySet,
 		set:       &copySet,
@@ -98,7 +112,7 @@ func (j *issuerJWKS) isReady() bool {
 	}
 	j.mu.RLock()
 	defer j.mu.RUnlock()
-	return j.set != nil
+	return j.set != nil && len(j.set.Keys) > 0
 }
 
 func (j *issuerJWKS) get(ctx context.Context) (*jose.JSONWebKeySet, error) {
@@ -111,30 +125,62 @@ func (j *issuerJWKS) get(ctx context.Context) (*jose.JSONWebKeySet, error) {
 	if s != nil {
 		return s, nil
 	}
-	return j.refresh(ctx)
+	return j.refreshCoalesced(ctx)
 }
 
 func (j *issuerJWKS) refreshForUnknownKID(ctx context.Context) (*jose.JSONWebKeySet, error) {
 	if j.staticSet != nil {
 		return j.staticSet, nil
 	}
-	j.mu.RLock()
-	since := time.Since(j.lastUnknownRefresh)
-	j.mu.RUnlock()
-	if since < jwksUnknownKidBackoff {
+	j.mu.Lock()
+	if time.Since(j.lastUnknownRefresh) < jwksUnknownKidBackoff {
+		j.mu.Unlock()
 		return nil, nil
 	}
-	set, err := j.refresh(ctx)
-	j.mu.Lock()
+	// Reserve the cooldown slot before starting singleflight so concurrent
+	// unknown-kid probes cannot stampede.
 	j.lastUnknownRefresh = time.Now()
 	j.mu.Unlock()
-	return set, err
+	return j.refreshCoalesced(ctx)
 }
 
-func (j *issuerJWKS) refresh(ctx context.Context) (*jose.JSONWebKeySet, error) {
-	j.refreshMu.Lock()
-	defer j.refreshMu.Unlock()
+// refreshCoalesced runs a singleflight JWKS fetch with a detached timeout so
+// cancelling one caller request cannot abort an in-flight refresh shared by others.
+func (j *issuerJWKS) refreshCoalesced(ctx context.Context) (*jose.JSONWebKeySet, error) {
+	ch := j.sf.DoChan("refresh", func() (any, error) {
+		fetchCtx, cancel := context.WithTimeout(context.Background(), jwksFetchTimeout)
+		defer cancel()
+		return j.fetchAndStore(fetchCtx)
+	})
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(*jose.JSONWebKeySet), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
 
+func (j *issuerJWKS) refreshBackground(ctx context.Context) (*jose.JSONWebKeySet, error) {
+	ch := j.sf.DoChan("refresh", func() (any, error) {
+		fetchCtx, cancel := context.WithTimeout(ctx, jwksFetchTimeout)
+		defer cancel()
+		return j.fetchAndStore(fetchCtx)
+	})
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(*jose.JSONWebKeySet), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (j *issuerJWKS) fetchAndStore(ctx context.Context) (*jose.JSONWebKeySet, error) {
 	uri := j.jwksURI
 	if uri == "" {
 		j.mu.RLock()
@@ -144,6 +190,7 @@ func (j *issuerJWKS) refresh(ctx context.Context) (*jose.JSONWebKeySet, error) {
 	if uri == "" {
 		discovered, err := j.discoverJWKSURI(ctx)
 		if err != nil {
+			telemetry.RecordJWKSRefresh(j.name, "error")
 			return nil, err
 		}
 		uri = discovered
@@ -154,28 +201,49 @@ func (j *issuerJWKS) refresh(ctx context.Context) (*jose.JSONWebKeySet, error) {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
 	if err != nil {
+		telemetry.RecordJWKSRefresh(j.name, "error")
 		return nil, err
 	}
 	resp, err := j.client.Do(req)
 	if err != nil {
+		telemetry.RecordJWKSRefresh(j.name, "error")
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		telemetry.RecordJWKSRefresh(j.name, "error")
 		return nil, fmt.Errorf("jwks %s: HTTP %d", uri, resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxJWKSBytes))
+	body, err := readBoundedBody(resp.Body, maxJWKSBytes)
 	if err != nil {
-		return nil, err
+		telemetry.RecordJWKSRefresh(j.name, "error")
+		return nil, fmt.Errorf("read jwks %s: %w", uri, err)
 	}
 	var set jose.JSONWebKeySet
 	if err := json.Unmarshal(body, &set); err != nil {
+		telemetry.RecordJWKSRefresh(j.name, "error")
 		return nil, fmt.Errorf("decode jwks %s: %w", uri, err)
+	}
+	if len(set.Keys) == 0 {
+		telemetry.RecordJWKSRefresh(j.name, "empty")
+		return nil, fmt.Errorf("jwks %s returned 0 keys", uri)
 	}
 	j.mu.Lock()
 	j.set = &set
 	j.mu.Unlock()
+	telemetry.RecordJWKSRefresh(j.name, "ok")
 	return &set, nil
+}
+
+func readBoundedBody(r io.Reader, maxBytes int64) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > maxBytes {
+		return nil, fmt.Errorf("response body exceeds %d bytes", maxBytes)
+	}
+	return body, nil
 }
 
 func (j *issuerJWKS) discoverJWKSURI(ctx context.Context) (string, error) {
@@ -184,9 +252,10 @@ func (j *issuerJWKS) discoverJWKSURI(ctx context.Context) (string, error) {
 		base + "/.well-known/openid-configuration",
 		base + "/.well-known/oauth-authorization-server",
 	}
+	issuerIsHTTPS := strings.HasPrefix(strings.ToLower(j.issuer), "https://")
 	var lastErr error
-	for _, url := range candidates {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	for _, endpoint := range candidates {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
 			lastErr = err
 			continue
@@ -196,14 +265,14 @@ func (j *issuerJWKS) discoverJWKSURI(ctx context.Context) (string, error) {
 			lastErr = err
 			continue
 		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxJWKSBytes))
+		body, readErr := readBoundedBody(resp.Body, maxJWKSBytes)
 		resp.Body.Close()
 		if readErr != nil {
 			lastErr = readErr
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("discovery %s: HTTP %d", url, resp.StatusCode)
+			lastErr = fmt.Errorf("discovery %s: HTTP %d", endpoint, resp.StatusCode)
 			continue
 		}
 		var doc struct {
@@ -214,10 +283,24 @@ func (j *issuerJWKS) discoverJWKSURI(ctx context.Context) (string, error) {
 			lastErr = err
 			continue
 		}
-		if doc.JWKSURI != "" {
-			return doc.JWKSURI, nil
+		if doc.Issuer != j.issuer {
+			lastErr = fmt.Errorf("discovery %s: issuer mismatch (got %q, want %q)", endpoint, doc.Issuer, j.issuer)
+			continue
 		}
-		lastErr = fmt.Errorf("discovery %s: missing jwks_uri", url)
+		if doc.JWKSURI == "" {
+			lastErr = fmt.Errorf("discovery %s: missing jwks_uri", endpoint)
+			continue
+		}
+		u, err := url.Parse(doc.JWKSURI)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			lastErr = fmt.Errorf("discovery %s: invalid jwks_uri %q", endpoint, doc.JWKSURI)
+			continue
+		}
+		if issuerIsHTTPS && u.Scheme != "https" {
+			lastErr = fmt.Errorf("discovery %s: refusing https->http downgrade for jwks_uri %q", endpoint, doc.JWKSURI)
+			continue
+		}
+		return doc.JWKSURI, nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("discovery failed")
@@ -226,7 +309,7 @@ func (j *issuerJWKS) discoverJWKSURI(ctx context.Context) (string, error) {
 }
 
 type issuerVerifier struct {
-	cfg            config.ControlPlaneIssuer
+	cfg            cfgauth.ControlPlaneIssuer
 	maxLifetimeSec uint64
 	hasMaxLifetime bool
 	jwks           *issuerJWKS
@@ -241,7 +324,7 @@ type Authenticator struct {
 }
 
 // New creates an Authenticator from an optional static ADMIN_TOKEN and optional AUTH_CONFIG_FILE.
-func New(adminToken string, cfg *config.ControlPlaneAuthConfig) *Authenticator {
+func New(adminToken string, cfg *cfgauth.ControlPlaneAuthConfig) *Authenticator {
 	a := &Authenticator{
 		adminToken: adminToken,
 		byIssuer:   map[string]*issuerVerifier{},
@@ -251,7 +334,7 @@ func New(adminToken string, cfg *config.ControlPlaneAuthConfig) *Authenticator {
 		for _, iss := range cfg.Issuers {
 			v := &issuerVerifier{
 				cfg:  iss,
-				jwks: newIssuerJWKS(iss.Issuer, iss.JWKSURI),
+				jwks: newIssuerJWKS(iss.Name, iss.Issuer, iss.JWKSURI),
 			}
 			if iss.MaxTokenLifetime != "" {
 				if secs, ok := config.ParseDurationSecs(iss.MaxTokenLifetime); ok {
@@ -267,29 +350,33 @@ func New(adminToken string, cfg *config.ControlPlaneAuthConfig) *Authenticator {
 }
 
 // NewWithStaticJWKS constructs an Authenticator with preloaded JWKS sets (for tests).
-func NewWithStaticJWKS(adminToken string, cfg *config.ControlPlaneAuthConfig, sets map[string]jose.JSONWebKeySet) *Authenticator {
+func NewWithStaticJWKS(adminToken string, cfg *cfgauth.ControlPlaneAuthConfig, sets map[string]jose.JSONWebKeySet) *Authenticator {
 	a := New(adminToken, cfg)
 	for _, v := range a.issuers {
 		if set, ok := sets[v.cfg.Issuer]; ok {
-			v.jwks = newStaticIssuerJWKS(v.cfg.Issuer, set)
+			v.jwks = newStaticIssuerJWKS(v.cfg.Name, v.cfg.Issuer, set)
 		}
 	}
 	return a
 }
 
-// StartRefresh starts background JWKS discovery and refresh loops for every configured issuer.
-func (a *Authenticator) StartRefresh(ctx context.Context, logger *slog.Logger) {
+// StartRefresh starts tracked background JWKS discovery and refresh loops for every configured issuer.
+func (a *Authenticator) StartRefresh(ctx context.Context, wg *sync.WaitGroup, logger *slog.Logger) {
 	for _, v := range a.issuers {
 		if v.jwks.staticSet != nil {
 			continue
 		}
 		v := v
+		if wg != nil {
+			wg.Add(1)
+		}
 		go func() {
+			if wg != nil {
+				defer wg.Done()
+			}
 			backoff := time.Second
 			for {
-				fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-				_, err := v.jwks.refresh(fetchCtx)
-				cancel()
+				_, err := v.jwks.refreshBackground(ctx)
 				if err == nil {
 					backoff = time.Second
 					select {
@@ -372,21 +459,21 @@ func (a *Authenticator) AuthInfo() map[string]any {
 	}
 }
 
-func accessRank(a config.AccessLevel) int {
-	if a == config.AccessApply {
+func accessRank(a cfgauth.AccessLevel) int {
+	if a == cfgauth.AccessApply {
 		return 2
 	}
 	return 1
 }
 
 // Authenticate validates the Authorization header and verifies required access.
-func (a *Authenticator) Authenticate(ctx context.Context, authHeader string, required config.AccessLevel) (*Actor, *AuthFailure) {
+func (a *Authenticator) Authenticate(ctx context.Context, authHeader string, required cfgauth.AccessLevel) (*Actor, *AuthFailure) {
 	token, ok := strings.CutPrefix(authHeader, "Bearer ")
 	if !ok || token == "" {
 		return nil, &AuthFailure{Kind: FailureUnauthorized, Reason: "invalid_or_missing_credential"}
 	}
 	if a.adminToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(a.adminToken)) == 1 {
-		return &Actor{Type: "admin_token", Access: config.AccessApply}, nil
+		return &Actor{Type: "admin_token", Access: cfgauth.AccessApply}, nil
 	}
 	if len(a.issuers) == 0 {
 		return nil, &AuthFailure{Kind: FailureUnauthorized, Reason: "invalid_or_missing_admin_token"}
@@ -394,7 +481,7 @@ func (a *Authenticator) Authenticate(ctx context.Context, authHeader string, req
 	return a.verifyJWT(ctx, token, required)
 }
 
-func (a *Authenticator) verifyJWT(ctx context.Context, token string, required config.AccessLevel) (*Actor, *AuthFailure) {
+func (a *Authenticator) verifyJWT(ctx context.Context, token string, required cfgauth.AccessLevel) (*Actor, *AuthFailure) {
 	unverifiedIss, ok := peekIssuer(token)
 	if !ok {
 		return nil, &AuthFailure{Kind: FailureUnauthorized, Reason: "malformed_jwt"}
@@ -406,7 +493,6 @@ func (a *Authenticator) verifyJWT(ctx context.Context, token string, required co
 
 	jwsObj, err := jose.ParseSigned(token, allowedAlgs)
 	if err != nil {
-		// Distinguish disallowed algorithm vs malformed token.
 		if isMalformedJWT(token) {
 			return nil, &AuthFailure{Kind: FailureUnauthorized, Reason: "malformed_jwt"}
 		}
@@ -465,11 +551,12 @@ func (a *Authenticator) verifyJWT(ctx context.Context, token string, required co
 	}
 
 	var claims map[string]any
-	if err := json.Unmarshal(payload, &claims); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	dec.UseNumber()
+	if err := dec.Decode(&claims); err != nil {
 		return nil, &AuthFailure{Kind: FailureUnauthorized, Reason: "malformed_jwt"}
 	}
 
-	// Standard claims validation: iss, aud, exp, nbf.
 	issClaim, _ := claims["iss"].(string)
 	if issClaim != verifier.cfg.Issuer {
 		return nil, &AuthFailure{Kind: FailureUnauthorized, Reason: "invalid_issuer"}
@@ -509,7 +596,7 @@ func (a *Authenticator) verifyJWT(ctx context.Context, token string, required co
 		return nil, &AuthFailure{Kind: FailureUnauthorized, Reason: "missing_subject"}
 	}
 
-	var granted config.AccessLevel
+	var granted cfgauth.AccessLevel
 	matched := false
 	for _, rule := range verifier.cfg.Rules {
 		if rule.Matches(claims) {
@@ -588,16 +675,24 @@ func audienceMatches(audClaim any, allowed []string) bool {
 	return false
 }
 
+const maxSafeUnix = int64(253402300799) // 9999-12-31T23:59:59Z
+
 func claimUnix(v any) (int64, bool) {
 	switch n := v.(type) {
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return i, i >= 0 && i <= maxSafeUnix
+		}
+		f, err := n.Float64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > float64(maxSafeUnix) {
+			return 0, false
+		}
+		return int64(f), true
 	case float64:
-		if math.IsNaN(n) || math.IsInf(n, 0) || n < 0 {
+		if math.IsNaN(n) || math.IsInf(n, 0) || n < 0 || n > float64(maxSafeUnix) {
 			return 0, false
 		}
 		return int64(n), true
-	case json.Number:
-		i, err := n.Int64()
-		return i, err == nil && i >= 0
 	default:
 		return 0, false
 	}

@@ -1,6 +1,6 @@
 module github.com/plat5dev/plat5
 
-go 1.24.2
+go 1.25.0
 
 require (
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3

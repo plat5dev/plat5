@@ -237,7 +237,7 @@ func TestAdmitResponseAlwaysIncludesEveryField(t *testing.T) {
 		"credential_permissions",
 		"rate_limit_tier",
 		"expires_at",
-		"invalidation_seq",
+		"invalidation_cursor",
 		"config_revision",
 	} {
 		if _, ok := m[key]; !ok {

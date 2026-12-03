@@ -2,16 +2,16 @@ package lifecycle
 
 import (
 	"context"
+	"log/slog"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/rs/zerolog"
 
 	"github.com/plat5dev/plat5/identity/errors"
 	"github.com/plat5dev/plat5/identity/internal/httpx"
+	"github.com/plat5dev/plat5/internal/svc/feedhead"
 )
 
 // LongPollWait is how long a read with nothing to answer waits for a newer
@@ -19,30 +19,38 @@ import (
 const LongPollWait = 25 * time.Second
 
 type eventStore interface {
-	Head(ctx context.Context) (int64, error)
-	List(ctx context.Context, after int64, limit int, types []string) ([]*Event, bool, error)
+	Head(ctx context.Context) (feedhead.Cursor, error)
+	List(ctx context.Context, after feedhead.Cursor, limit int, types []string) ([]*Event, bool, error)
 }
 
 type Handler struct {
 	store eventStore
-	head  *Head
+	head  *feedhead.Head
 	wait  time.Duration
 }
 
-// NewHandler serves the log from store. A read with nothing to answer waits
-// up to wait; Follow must run for waiting readers to wake.
+// NewHandler serves the lifecycle log from store.
 func NewHandler(store *Store, wait time.Duration) *Handler {
-	return &Handler{store: store, head: NewHead(), wait: wait}
+	return &Handler{store: store, head: feedhead.New(), wait: wait}
 }
 
-// Follow reads the log's head every interval until ctx ends, waking waiting
-// readers when it moves.
-func (h *Handler) Follow(ctx context.Context, interval time.Duration, log zerolog.Logger) {
+// Follow polls the visible log head every interval (and on local Notify calls)
+// until ctx ends, waking waiting readers when it advances or resets.
+func (h *Handler) Follow(ctx context.Context, interval time.Duration, log *slog.Logger) {
 	h.head.Follow(ctx, h.store.Head, interval, log)
 }
 
-// EventResponse is one event. A field the event's type doesn't carry is
-// absent.
+// Notify coalesces an immediate head refresh after a local lifecycle event commits.
+func (h *Handler) Notify() {
+	h.head.Notify()
+}
+
+// Close releases all waiting long-poll readers immediately during shutdown.
+func (h *Handler) Close() {
+	h.head.Close()
+}
+
+// EventResponse is one lifecycle event on GET /internal/events.
 type EventResponse struct {
 	ID         string  `json:"id"`
 	Type       string  `json:"type"`
@@ -61,39 +69,39 @@ type ListResponse struct {
 	HasMore bool            `json:"has_more"`
 }
 
-// Path is the log's path on the internal port. It's mounted on its own,
-// off traces and request metrics.
+// Path is the lifecycle log's path on the internal port.
 const Path = "/internal/events"
 
-// List is GET /internal/events (docs/reference/api/internal.md#lifecycle-events).
+// List is GET /internal/events (lock-free Postgres 17 commit-visibility order).
 func (h *Handler) List(c fiber.Ctx) error {
 	ctx := c.Context()
 	q, err := parseQuery(c)
 	if err != nil {
 		return err
 	}
-	// With or without after, nothing to answer is a wait, then 204: a 200
-	// always has an event, so a reader asks again at once whatever came.
 	wait, cancel := context.WithTimeout(ctx, h.wait)
 	defer cancel()
 	for {
-		// The head first: every event up to it has committed, so a list
-		// read after it that finds nothing means nothing up to it matches.
+		epoch := h.head.AdvanceEpoch()
 		head, err := h.store.Head(ctx)
 		if err != nil {
 			return httpx.MapDB(ctx, err, "failed to read the events head", httpx.DBErr{})
 		}
-		h.head.Sync(head)
-		if q.after > head {
-			// Past the newest event: identity's log was reset, and its new
-			// events have ids below the cursor. The reader starts over.
-			return errors.CursorAheadError()
+		h.head.SyncIfEpoch(head, epoch)
+		if !q.after.IsZero() {
+			if q.after.Timeline != head.Timeline {
+				return errors.CursorTimelineMismatchError(head.Timeline)
+			}
+			if q.after.Compare(head) > 0 {
+				return errors.CursorAheadError()
+			}
 		}
 		events, more, err := h.store.List(ctx, q.after, q.limit, q.types)
 		if err != nil {
 			return httpx.MapDB(ctx, err, "failed to list events", httpx.DBErr{})
 		}
 		if len(events) > 0 {
+			c.Set("Cache-Control", "no-store")
 			return c.JSON(response(events, more))
 		}
 		if !h.head.WaitPast(wait, head) {
@@ -106,7 +114,7 @@ func response(events []*Event, more bool) ListResponse {
 	out := ListResponse{Events: make([]EventResponse, 0, len(events)), HasMore: more}
 	for _, e := range events {
 		out.Events = append(out.Events, EventResponse{
-			ID:         strconv.FormatInt(e.ID, 10),
+			ID:         e.Cursor.String(),
 			Type:       e.Type,
 			Kind:       e.Kind,
 			NodeID:     e.NodeID,
@@ -122,9 +130,9 @@ func response(events []*Event, more bool) ListResponse {
 }
 
 type query struct {
-	after int64 // 0: from the first event
+	after feedhead.Cursor
 	limit int
-	types []string // nil: every type
+	types []string
 }
 
 func parseQuery(c fiber.Ctx) (query, error) {
@@ -136,33 +144,19 @@ func parseQuery(c fiber.Ctx) (query, error) {
 	q.limit = limit
 	args := c.Request().URI().QueryArgs()
 	if args.Has("after") {
-		after, ok := parseID(string(args.Peek("after")))
-		if !ok {
-			return q, errors.FieldError("after", errors.FallbackValidation)
+		cur, err := feedhead.ParseCursor(strings.TrimSpace(string(args.Peek("after"))))
+		if err != nil {
+			return q, errors.FieldError("after", "after must be a valid opaque cursor returned by a previous events response.")
 		}
-		q.after = after
+		q.after = cur
 	}
 	if args.Has("types") {
 		for _, t := range strings.Split(string(args.Peek("types")), ",") {
 			if !slices.Contains(Types, t) {
-				return q, errors.FieldError("types", errors.FallbackValidation)
+				return q, errors.FieldError("types", "types must be a comma-separated list of lifecycle event types.")
 			}
 			q.types = append(q.types, t)
 		}
 	}
 	return q, nil
-}
-
-// parseID accepts a positive decimal integer with no leading zero.
-func parseID(v string) (int64, bool) {
-	if v == "" || v[0] < '1' || v[0] > '9' {
-		return 0, false
-	}
-	for _, r := range v {
-		if r < '0' || r > '9' {
-			return 0, false
-		}
-	}
-	n, err := strconv.ParseInt(v, 10, 64)
-	return n, err == nil
 }

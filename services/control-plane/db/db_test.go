@@ -81,4 +81,27 @@ func TestMigrateAndLeastPrivilegeAppRole(t *testing.T) {
 	if _, err := appPool.Exec(ctx, `DELETE FROM control_plane.config_revisions`); err == nil {
 		t.Fatal("app role must not be able to DELETE config_revisions")
 	}
+
+	// Rollback compatibility (B-1): simulate DB ahead with migration 999_future.
+	if _, err := ownerPool.Exec(ctx, `INSERT INTO control_plane.schema_migrations (version) VALUES ('999_future')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ownerPool.Exec(ctx, `CREATE TABLE control_plane.future_table (id INT); GRANT SELECT ON control_plane.future_table TO control_plane_app`); err != nil {
+		t.Fatal(err)
+	}
+	// Non-strict rollback migrate succeeds without revoking N+1 grants on future_table.
+	if err := db.MigrateWithOptions(ctx, ownerPool, "control_plane_app", false, nil); err != nil {
+		t.Fatalf("rollback migrate should succeed when DB is ahead: %v", err)
+	}
+	if _, err := appPool.Exec(ctx, `SELECT 1 FROM control_plane.future_table`); err != nil {
+		t.Fatalf("rollback migrate must not revoke newer N+1 grants: %v", err)
+	}
+	// Strict mode still fails closed.
+	if err := db.MigrateWithOptions(ctx, ownerPool, "control_plane_app", true, nil); err == nil {
+		t.Fatal("strict migrate must fail when DB is ahead")
+	}
+	// CheckAppRole still passes during N+1 -> N rollback.
+	if err := db.CheckAppRole(ctx, appPool); err != nil {
+		t.Fatalf("CheckAppRole must pass when DB is cleanly ahead: %v", err)
+	}
 }

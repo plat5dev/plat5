@@ -1,4 +1,8 @@
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gateway::auth;
 use gateway::config::GatewayConfig;
@@ -10,10 +14,24 @@ use gateway::Gateway;
 use tracing::info;
 
 use pingora::server::configuration::Opt;
-use pingora::server::Server;
+use pingora::server::{RunArgs, Server};
 
 fn main() {
-    let _telemetry_guard = telemetry::init_telemetry().unwrap_or_else(|err| {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(arg) = args.get(1).map(String::as_str) {
+        if arg == "--healthcheck" || arg == "healthcheck" {
+            let path = match args.get(2).map(String::as_str) {
+                Some("--live") => "/health/live",
+                Some("--ready") | None => "/health/ready",
+                Some(s) => s.strip_prefix("--path=").unwrap_or(s),
+            };
+            std::process::exit(run_healthcheck(path));
+        }
+    }
+
+    gateway::net::install_rustls_provider();
+
+    let telemetry_guard = telemetry::init_telemetry().unwrap_or_else(|err| {
         eprintln!("failed to init telemetry: {err}");
         std::process::exit(1);
     });
@@ -34,6 +52,7 @@ fn main() {
         .expect("failed to create tokio runtime");
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let draining = Arc::new(AtomicBool::new(false));
 
     let invalidations = auth::invalidations::InvalidationTracker::new(cfg.admit_cache_ttl);
 
@@ -71,7 +90,7 @@ fn main() {
     };
 
     if let Some(ref signer) = cfg.upstream_signer {
-        info!(kid = %signer.kid(), "upstream request signing on");
+        info!(kid = %signer.kid(), "upstream request signing v2 on");
     }
 
     // Background audit writes run on this runtime, off the request path.
@@ -82,14 +101,16 @@ fn main() {
         tracing::warn!("AUDIT_MODE=off: audit is off and no audit log is recorded");
     }
 
-    let shutdown_coordinator = pingora::services::background::background_service(
-        "Shutdown Coordinator",
-        ShutdownCoordinator {
-            shutdown_tx,
-            audit: audit.clone(),
+    // Flip readiness to 503 immediately on SIGTERM while Pingora drains in-flight
+    // proxy connections; audit and OTel drain AFTER `my_server.run` returns so
+    // in-flight requests finish queuing their final audit outcomes and spans.
+    let drain_watcher = pingora::services::background::background_service(
+        "Drain Watcher",
+        DrainWatcher {
+            draining: Arc::clone(&draining),
         },
     );
-    my_server.add_service(shutdown_coordinator);
+    my_server.add_service(drain_watcher);
 
     invalidations.spawn_follower(cfg.identity_internal_url.clone(), rt.handle(), shutdown_rx);
 
@@ -100,33 +121,93 @@ fn main() {
             jwt_validators.clone(),
             snapshot.clone(),
             limiter.clone(),
-            audit,
+            audit.clone(),
             invalidations,
         ),
     );
     my_proxy.add_tcp(&format!("0.0.0.0:{}", cfg.port));
     my_server.add_service(my_proxy);
 
-    let health_state = Arc::new(health::HealthState::new(snapshot, jwt_validators, limiter));
+    let health_state = Arc::new(health::HealthState::new(
+        snapshot,
+        jwt_validators,
+        limiter,
+        draining,
+    ));
     let health_server = health::new_health_server(health_state);
     let mut health_service =
         pingora::services::listening::Service::new("Health and Metrics".to_string(), health_server);
     health_service.add_tcp(&format!("0.0.0.0:{}", cfg.internal_port));
     my_server.add_service(health_service);
 
-    my_server.run_forever();
+    my_server.run(RunArgs::default());
+
+    info!("proxy drained; shutting down background workers, audit queue, and telemetry");
+    let _ = shutdown_tx.send(true);
+    rt.block_on(audit.drain(Duration::from_secs(5)));
+    rt.shutdown_timeout(Duration::from_secs(2));
+    drop(telemetry_guard);
 }
 
-struct ShutdownCoordinator {
-    shutdown_tx: tokio::sync::watch::Sender<bool>,
-    audit: gateway::audit::Audit,
+struct DrainWatcher {
+    draining: Arc<AtomicBool>,
 }
 
 #[async_trait::async_trait]
-impl pingora::services::background::BackgroundService for ShutdownCoordinator {
+impl pingora::services::background::BackgroundService for DrainWatcher {
     async fn start(&self, mut shutdown: pingora::server::ShutdownWatch) {
         let _ = shutdown.changed().await;
-        let _ = self.shutdown_tx.send(true);
-        self.audit.drain(std::time::Duration::from_secs(5)).await;
+        self.draining.store(true, Ordering::Release);
+    }
+}
+
+/// Built-in distroless healthcheck (`gateway --healthcheck [/health/ready]`).
+fn run_healthcheck(path: &str) -> i32 {
+    if !path.starts_with('/') || path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        eprintln!("invalid healthcheck path: {path:?}");
+        return 1;
+    }
+    let port: u16 = std::env::var("INTERNAL_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(8000);
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let timeout = Duration::from_secs(2);
+    let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("healthcheck connect {addr} failed: {err}");
+            return 1;
+        }
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    if let Err(err) = stream.write_all(req.as_bytes()) {
+        eprintln!("healthcheck write failed: {err}");
+        return 1;
+    }
+    let mut buf = [0u8; 256];
+    let n = match stream.read(&mut buf) {
+        Ok(n) if n > 0 => n,
+        Ok(_) => {
+            eprintln!("healthcheck empty response");
+            return 1;
+        }
+        Err(err) => {
+            eprintln!("healthcheck read failed: {err}");
+            return 1;
+        }
+    };
+    let status_line = std::str::from_utf8(&buf[..n])
+        .unwrap_or("")
+        .lines()
+        .next()
+        .unwrap_or("");
+    if status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200") {
+        0
+    } else {
+        eprintln!("healthcheck unhealthy: {status_line}");
+        1
     }
 }

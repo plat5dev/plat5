@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,7 +18,7 @@ import (
 	"github.com/plat5dev/plat5/control-plane/db"
 	"github.com/plat5dev/plat5/control-plane/feed"
 	"github.com/plat5dev/plat5/control-plane/store"
-	"github.com/plat5dev/plat5/pkg/config"
+	"github.com/plat5dev/plat5/pkg/config/plan"
 )
 
 func testEnv(t *testing.T) (*api.Server, http.Handler, http.Handler) {
@@ -43,7 +45,7 @@ func testEnv(t *testing.T) (*api.Server, http.Handler, http.Handler) {
 	srv := &api.Server{
 		Store:        st,
 		Feed:         feed.New(0),
-		Counts:       config.NoCounts{},
+		Counts:       plan.NoCounts{},
 		Auth:         auth.New("test-token", nil),
 		LongPollWait: 100 * time.Millisecond,
 	}
@@ -187,5 +189,88 @@ func TestApplyFeedsStatusAndRevisions(t *testing.T) {
 	idReps := stBody["identity"].([]any)
 	if len(idReps) != 1 || idReps[0].(map[string]any)["refused"].(map[string]any)["reason"] != "missing AUTHORIZER_URL" {
 		t.Fatalf("unexpected identity replica status: %+v", idReps)
+	}
+}
+
+func TestHardeningExpectMultiReplicaSpinAndEnvelopes(t *testing.T) {
+	srv, pub, internal := testEnv(t)
+
+	doRaw := func(h http.Handler, method, path, body, token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// 401 includes WWW-Authenticate and security headers.
+	rr401 := doRaw(pub, "GET", "/config", "", "")
+	if rr401.Code != 401 || rr401.Header().Get("WWW-Authenticate") == "" || rr401.Header().Get("Cache-Control") != "no-store" || rr401.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("unexpected 401 headers: code=%d headers=%v", rr401.Code, rr401.Header())
+	}
+
+	// 404 and 405 return Plat5 JSON envelopes (not net/http plain text).
+	rr404 := doRaw(pub, "GET", "/does-not-exist", "", "test-token")
+	if rr404.Code != 404 || !strings.Contains(rr404.Body.String(), `"NOT_FOUND"`) {
+		t.Fatalf("expected JSON NOT_FOUND 404, got %d: %s", rr404.Code, rr404.Body.String())
+	}
+	rr405 := doRaw(pub, "DELETE", "/schema", "", "test-token")
+	if rr405.Code != 405 || !strings.Contains(rr405.Body.String(), `"METHOD_NOT_ALLOWED"`) {
+		t.Fatalf("expected JSON METHOD_NOT_ALLOWED 405, got %d: %s", rr405.Code, rr405.Body.String())
+	}
+
+	// Malformed JSON does not leak raw Go error strings.
+	rrBad := doRaw(pub, "POST", "/apply", `{"broken":`, "test-token")
+	if rrBad.Code != 400 || strings.Contains(rrBad.Body.String(), "unexpected EOF") {
+		t.Fatalf("expected sanitized 400 JSON error, got %d: %s", rrBad.Code, rrBad.Body.String())
+	}
+
+	// expect: null and expect: {} MUST be rejected (422) on apply, but ignored on dry_run=true.
+	baseCfg := `{"kinds":{"organization":{"path":"/orgs/{organization}","list_permission":"organization:read"}},"roles":{"admin":{"bindable_at":["organization"],"permissions":["*"]}},"creator_role":"admin"`
+	for _, badExpect := range []string{`,"expect":null}`, `,"expect":{}}`, `,"expect":{"revision":-1}}`} {
+		rr := doRaw(pub, "POST", "/apply", baseCfg+badExpect, "test-token")
+		if rr.Code != 422 {
+			t.Fatalf("bad expect %s: expected 422, got %d: %s", badExpect, rr.Code, rr.Body.String())
+		}
+	}
+	if rr := doRaw(pub, "POST", "/apply?dry_run=true", baseCfg+`,"expect":null}`, "test-token"); rr.Code != 200 {
+		t.Fatalf("dry_run=true must ignore expect:null, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// Apply revision 1, then simulate Replica B whose local Feed head is still 0 (lagging behind DB rev 1).
+	if rr := doRaw(pub, "POST", "/apply", baseCfg+`,"expect":{"revision":0}}`, "test-token"); rr.Code != 200 {
+		t.Fatalf("apply rev 1 failed: %d %s", rr.Code, rr.Body.String())
+	}
+	replicaB := &api.Server{
+		Store:        srv.Store,
+		Feed:         feed.New(0), // stale head = 0 while DB has revision 1
+		Counts:       srv.Counts,
+		Auth:         srv.Auth,
+		LongPollWait: 80 * time.Millisecond,
+	}
+	start := time.Now()
+	rrPoll := doRaw(replicaB.InternalHandler(), "GET", "/internal/gateway?after=1", "", "")
+	elapsed := time.Since(start)
+	if rrPoll.Code != 204 || elapsed < 50*time.Millisecond {
+		t.Fatalf("multi-replica ?after=1 must wait and return 204 (not 0ms spin 200): code=%d elapsed=%v", rrPoll.Code, elapsed)
+	}
+	if replicaB.Feed.Head() != 1 {
+		t.Fatalf("replicaB feed must observe rev=1 after DB read, got %d", replicaB.Feed.Head())
+	}
+
+	// Draining flips /health/ready to 503.
+	var draining atomic.Bool
+	srv.Draining = &draining
+	if rr := doRaw(internal, "GET", "/health/ready", "", ""); rr.Code != 200 {
+		t.Fatalf("expected 200 ready, got %d", rr.Code)
+	}
+	draining.Store(true)
+	if rr := doRaw(internal, "GET", "/health/ready", "", ""); rr.Code != 503 {
+		t.Fatalf("expected 503 while draining, got %d", rr.Code)
 	}
 }

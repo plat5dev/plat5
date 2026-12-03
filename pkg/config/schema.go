@@ -25,11 +25,12 @@ const (
 var (
 	schemaOnce       sync.Once
 	configSch        *jsonschema.Schema
+	fileSch          *jsonschema.Schema
 	cpAuthSch        *jsonschema.Schema
 	idpAuthSch       *jsonschema.Schema
 	schemaCompileErr error
 	bundleOnce       sync.Once
-	cachedBundle     map[string]any
+	cachedBundleJSON []byte
 	cachedBundleErr  error
 )
 
@@ -64,6 +65,10 @@ func compileSchemas() error {
 		if schemaCompileErr != nil {
 			return
 		}
+		fileSch, schemaCompileErr = c.Compile(schemaBase + "plat5-file.json")
+		if schemaCompileErr != nil {
+			return
+		}
 		cpAuthSch, schemaCompileErr = c.Compile(schemaBase + "control_plane_auth.json")
 		if schemaCompileErr != nil {
 			return
@@ -93,8 +98,8 @@ func SchemaFiles() (map[string][]byte, error) {
 	return out, nil
 }
 
-// SchemaBundle returns every schema file parsed as JSON with repo-relative Markdown
-// links stripped from description fields, ready for `GET /schema`.
+// SchemaBundle returns a fresh copy of every schema file parsed as JSON with
+// repo-relative Markdown links stripped from description fields, ready for `GET /schema`.
 func SchemaBundle() (map[string]any, error) {
 	bundleOnce.Do(func() {
 		files, err := SchemaFiles()
@@ -112,9 +117,16 @@ func SchemaBundle() (map[string]any, error) {
 			sanitizeSchemaDescriptions(doc)
 			out[name] = doc
 		}
-		cachedBundle = out
+		cachedBundleJSON, cachedBundleErr = json.Marshal(out)
 	})
-	return cachedBundle, cachedBundleErr
+	if cachedBundleErr != nil {
+		return nil, cachedBundleErr
+	}
+	var copyMap map[string]any
+	if err := json.Unmarshal(cachedBundleJSON, &copyMap); err != nil {
+		return nil, err
+	}
+	return copyMap, nil
 }
 
 func sanitizeSchemaDescriptions(v any) {
@@ -181,6 +193,14 @@ func ValidateConfigSchema(instance any) ([]FieldError, error) {
 	return validateAgainst(configSch, instance)
 }
 
+// ValidateFileSchema checks an on-disk `plat5.yml` document against `plat5-file.json`.
+func ValidateFileSchema(instance any) ([]FieldError, error) {
+	if err := compileSchemas(); err != nil {
+		return nil, err
+	}
+	return validateAgainst(fileSch, instance)
+}
+
 // ValidateControlPlaneAuthSchema checks an `AUTH_CONFIG_FILE` document against `control_plane_auth.json`.
 func ValidateControlPlaneAuthSchema(instance any) ([]FieldError, error) {
 	if err := compileSchemas(); err != nil {
@@ -197,6 +217,18 @@ func ValidateIDPAuthSchema(instance any) ([]FieldError, error) {
 	return validateAgainst(idpAuthSch, instance)
 }
 
+func hasDeeperCause(e *jsonschema.ValidationError, baseDepth int) bool {
+	if len(e.InstanceLocation) > baseDepth {
+		return true
+	}
+	for _, c := range e.Causes {
+		if hasDeeperCause(c, baseDepth) {
+			return true
+		}
+	}
+	return false
+}
+
 func validateAgainst(sch *jsonschema.Schema, instance any) ([]FieldError, error) {
 	err := sch.Validate(instance)
 	if err == nil {
@@ -209,23 +241,53 @@ func validateAgainst(sch *jsonschema.Schema, instance any) ([]FieldError, error)
 	p := message.NewPrinter(language.English)
 	seen := map[string]bool{}
 	var out []FieldError
+	add := func(fe FieldError) {
+		key := fe.Path + "\x00" + fe.Message
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, fe)
+		}
+	}
 	var walk func(e *jsonschema.ValidationError)
 	walk = func(e *jsonschema.ValidationError) {
+		if isUnionKind(e.ErrorKind) && len(e.Causes) > 0 {
+			depth := len(e.InstanceLocation)
+			var deeper []*jsonschema.ValidationError
+			for _, c := range e.Causes {
+				if hasDeeperCause(c, depth) {
+					deeper = append(deeper, c)
+				}
+			}
+			if len(deeper) > 0 {
+				for _, c := range deeper {
+					walk(c)
+				}
+				return
+			}
+			// Every union branch failed at the same path; emit one clean hint instead of noisy leaves.
+			if hint := unionHintFor(e.SchemaURL); hint != "" {
+				add(FieldError{
+					Path:    FieldPath(instance, e.InstanceLocation),
+					Message: hint,
+				})
+				return
+			}
+			add(FieldError{
+				Path:    FieldPath(instance, e.InstanceLocation),
+				Message: e.ErrorKind.LocalizedString(p),
+			})
+			return
+		}
 		if len(e.Causes) > 0 {
 			for _, c := range e.Causes {
 				walk(c)
 			}
 			return
 		}
-		fe := FieldError{
+		add(FieldError{
 			Path:    FieldPath(instance, e.InstanceLocation),
 			Message: formatSchemaError(e, p),
-		}
-		key := fe.Path + "\x00" + fe.Message
-		if !seen[key] {
-			seen[key] = true
-			out = append(out, fe)
-		}
+		})
 	}
 	walk(ve)
 	sort.Slice(out, func(i, j int) bool {
@@ -240,23 +302,63 @@ func validateAgainst(sch *jsonschema.Schema, instance any) ([]FieldError, error)
 	return out, nil
 }
 
+func isUnionKind(k jsonschema.ErrorKind) bool {
+	switch k.(type) {
+	case *kind.OneOf, *kind.AnyOf:
+		return true
+	default:
+		return false
+	}
+}
+
+var unionHints = map[string]string{
+	"services.json#/$defs/builtin_service":                  "must be a boolean or a built-in service object",
+	"services.json#/$defs/route/properties/methods":         "must be a non-empty list of HTTP methods or a map of method -> config",
+	"services.json#/$defs/permissions":                      "must be a permission string, a non-empty list of permissions, or \"any_member\"",
+	"services.json#/$defs/rate_limit":                       "must be a policy name, a non-empty list of policy names, or false",
+	"settings.json#/$defs/defaults/properties/rate_limit":   "must be a policy name or a non-empty list of policy names",
+	"roles.json#/$defs/role/properties/permissions":         "must be [\"*\"] or a list of up to 64 unique permissions",
+	"plat5-file.json#/properties/services":                  "must be a list of service YAML file paths or a map of services",
+	"services.json#/$defs/route/properties/methods/additionalProperties": "must be null or a method override object",
+}
+
+func unionHintFor(schemaURL string) string {
+	for suffix, hint := range unionHints {
+		if strings.HasSuffix(schemaURL, suffix) {
+			return hint
+		}
+	}
+	return ""
+}
+
 var patternHints = map[string]string{
-	"services.json#/$defs/service/properties/url":                 "must be http://host[:port] or https://host[:port] (no path, query, or credentials; port 1–65535)",
-	"services.json#/$defs/service_name":                           "must start with a lowercase letter and use only lowercase letters, digits, and - (max 64 chars)",
-	"services.json#/$defs/scope_name":                             "must start with a lowercase letter and use only lowercase letters, digits, and _ (max 32 chars)",
-	"services.json#/$defs/path":                                   "must start with / and contain only visible ASCII characters",
-	"services.json#/$defs/upstream":                               "must be an absolute path starting with / (no ? or #)",
-	"services.json#/$defs/route_selector":                         "must be \"<METHOD> /path\" (e.g. \"POST /orgs\")",
-	"kinds.json#/$defs/kind_name":                                 "must start with a lowercase letter and use only lowercase letters, digits, and _ (max 32 chars)",
-	"kinds.json#/$defs/path":                                      "must be a canonical path like /orgs/{organization}",
-	"roles.json#/$defs/role_slug":                                 "must start with a lowercase letter and use only lowercase letters, digits, :, ., _, and - (max 64 chars)",
-	"roles.json#/$defs/permission":                                "must be 1–64 characters of [a-z0-9:._-]",
-	"rate_limits.json#/$defs/policy_name":                         "must be 1–64 characters of [a-z0-9:._-]",
-	"authorizer.json#/$defs/authorizer/properties/roles_property": "must be dot-separated property segments of [A-Za-z_][A-Za-z0-9_-]* (e.g. roles or cerbos.roles)",
-	"authorizer.json#/$defs/resource/properties/type":             "must be 1–64 characters of [A-Za-z0-9:._-]",
-	"settings.json#/$defs/claim_key":                              "must be 1–256 printable non-whitespace ASCII characters",
-	"settings.json#/$defs/duration":                               "must be a positive duration like 10s, 5m, 24h, or 30d",
-	"settings.json#/$defs/slug":                                   "must be a lowercase slug (letters, digits, hyphens, 3–63 chars)",
+	"services.json#/$defs/service/properties/url":                              "must be http://host[:port] or https://host[:port] (no path, query, or credentials; port 1–65535)",
+	"services.json#/$defs/service_name":                                        "must start with a lowercase letter and use only lowercase letters, digits, and - (max 64 chars)",
+	"services.json#/$defs/scope_name":                                          "must start with a lowercase letter and use only lowercase letters, digits, and _ (max 32 chars)",
+	"services.json#/$defs/path":                                                "must start with / and contain only visible ASCII characters",
+	"services.json#/$defs/upstream":                                            "must be an absolute path starting with / (no ? or #)",
+	"services.json#/$defs/route_selector":                                      "must be \"<METHOD> /path\" (e.g. \"POST /orgs\")",
+	"kinds.json#/$defs/kind_name":                                              "must start with a lowercase letter and use only lowercase letters, digits, and _ (max 32 chars)",
+	"kinds.json#/$defs/kind/properties/path":                                   "must be a canonical path like /orgs/{organization}",
+	"roles.json#/$defs/role_slug":                                              "must start with a lowercase letter and use only lowercase letters, digits, :, ., _, and - (max 64 chars)",
+	"roles.json#/$defs/permission":                                             "must be 1–64 characters of [a-z0-9:._-]",
+	"rate_limits.json#/$defs/policy_name":                                      "must be 1–64 characters of [a-z0-9:._-]",
+	"authorizer.json#/$defs/authorizer/properties/roles_property":              "must be dot-separated property segments of [A-Za-z_][A-Za-z0-9_-]* (e.g. roles or cerbos.roles)",
+	"authorizer.json#/$defs/resource/properties/type":                          "must be 1–64 characters of [A-Za-z0-9:._-]",
+	"settings.json#/$defs/claim_key":                                           "must be 1–256 printable non-whitespace ASCII characters",
+	"settings.json#/$defs/duration":                                            "must be a positive duration like 10s, 5m, 24h, or 30d",
+	"settings.json#/$defs/slug":                                                "must be a lowercase slug (letters, digits, hyphens, 3–63 chars)",
+	"idp_auth.json#/$defs/issuer/properties/name":                              "must start with a lowercase letter and use only lowercase letters, digits, _, and - (max 64 chars)",
+	"idp_auth.json#/$defs/issuer/properties/issuer":                            "must be an http:// or https:// URL without spaces",
+	"idp_auth.json#/$defs/issuer/properties/jwks_uri":                          "must be an http:// or https:// URL without spaces",
+	"idp_auth.json#/$defs/issuer/properties/email_claim":                       "must be empty (to disable) or 1–256 printable non-whitespace ASCII characters",
+	"idp_auth.json#/$defs/issuer/properties/scope_claim":                       "must be empty (to disable) or 1–256 printable non-whitespace ASCII characters",
+	"control_plane_auth.json#/$defs/issuer/properties/name":                    "must start with a lowercase letter and use only lowercase letters, digits, _, and - (max 64 chars)",
+	"control_plane_auth.json#/$defs/issuer/properties/issuer":                  "must be an http:// or https:// URL without spaces",
+	"control_plane_auth.json#/$defs/issuer/properties/jwks_uri":                "must be an http:// or https:// URL without spaces",
+	"control_plane_auth.json#/$defs/cli/properties/authorization_endpoint":     "must be an http:// or https:// URL without spaces",
+	"control_plane_auth.json#/$defs/cli/properties/token_endpoint":             "must be an http:// or https:// URL without spaces",
+	"control_plane_auth.json#/$defs/cli/properties/device_authorization_endpoint": "must be an http:// or https:// URL without spaces",
 }
 
 func formatSchemaError(e *jsonschema.ValidationError, p *message.Printer) string {

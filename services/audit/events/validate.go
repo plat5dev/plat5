@@ -4,37 +4,39 @@ import (
 	"bytes"
 	"encoding/json"
 	stderrors "errors"
+	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/oklog/ulid/v2"
 
-	"github.com/plat5dev/plat5/audit/errors"
+	"github.com/plat5dev/plat5/internal/svc/apierr"
 )
 
-// The gateway decides an event's fields; audit stores what it's sent
-// (docs/reference/api/internal.md#audit). A body is refused only for what
-// can't be stored: a missing occurred_at or service, or a value of the wrong
-// type. Unknown fields are ignored.
+const (
+	maxOccurredPast   = 10 * 365 * 24 * time.Hour
+	maxOccurredFuture = 365 * 24 * time.Hour
+	maxNodeFieldLen   = 256
+)
 
 type intentRequest struct {
-	OccurredAt *string           `json:"occurred_at"`
-	Action     *string           `json:"action"`
-	Nodes      []Node            `json:"nodes"`
-	Actor      Actor             `json:"actor"`
-	Service    *string           `json:"service"`
-	Method     *string           `json:"method"`
-	Route      *string           `json:"route"`
-	Params     map[string]string `json:"params"`
-	IP         *string           `json:"ip"`
-	UserAgent  *string           `json:"user_agent"`
-	// A gateway refusal or async-mode completed event: the intent arrives final.
-	Outcome       *string         `json:"outcome"`
-	Status        *int            `json:"status"`
-	Details       json.RawMessage `json:"details"`
-	CreatedID     *string         `json:"created_id"`
-	NamedNodeIDs  []string        `json:"named_node_ids"`
-	NamedMemberID *string         `json:"named_member_id"`
+	OccurredAt    *string           `json:"occurred_at"`
+	Action        *string           `json:"action"`
+	Nodes         []Node            `json:"nodes"`
+	Actor         Actor             `json:"actor"`
+	Service       *string           `json:"service"`
+	Method        *string           `json:"method"`
+	Route         *string           `json:"route"`
+	Params        map[string]string `json:"params"`
+	IP            *string           `json:"ip"`
+	UserAgent     *string           `json:"user_agent"`
+	Outcome       *string           `json:"outcome"`
+	Status        *int              `json:"status"`
+	Details       json.RawMessage   `json:"details"`
+	CreatedID     *string           `json:"created_id"`
+	NamedNodeIDs  []string          `json:"named_node_ids"`
+	NamedMemberID *string           `json:"named_member_id"`
 }
 
 type serviceEventRequest struct {
@@ -66,14 +68,13 @@ type outcomeRequest struct {
 	NamedMemberID *string         `json:"named_member_id"`
 }
 
-// decode unmarshals body into dst. A type error names its field.
 func decode(body []byte, dst any) error {
 	if err := json.Unmarshal(body, dst); err != nil {
 		var typeErr *json.UnmarshalTypeError
 		if stderrors.As(err, &typeErr) && typeErr.Field != "" {
-			return errors.FieldError(typeErr.Field, "")
+			return apierr.FieldError(typeErr.Field, fmt.Sprintf("invalid type for %s", typeErr.Field))
 		}
-		return errors.FieldError("body", "")
+		return apierr.FieldError("body", "request body must be a valid JSON object")
 	}
 	return nil
 }
@@ -100,38 +101,52 @@ func normalizeGatewayActorType(a *Actor) error {
 		return nil
 	}
 	if !validActorType(a.Type) {
-		return errors.FieldError("actor.type", "")
+		return apierr.FieldError("actor.type", "actor.type must be one of member, user, system, or support")
 	}
 	return nil
 }
 
-// ParseIntent reads a gateway intent body for requestID. A refusal's intent
-// carries its outcome, returned as final; otherwise the outcome is nil.
+func validateNodes(nodes []Node) error {
+	for i, n := range nodes {
+		if strings.TrimSpace(n.Kind) == "" || len(n.Kind) > maxNodeFieldLen || strings.ContainsRune(n.Kind, 0) {
+			return apierr.FieldError(fmt.Sprintf("nodes[%d].kind", i), "node kind must be a non-empty string")
+		}
+		if strings.TrimSpace(n.ID) == "" || len(n.ID) > maxNodeFieldLen || strings.ContainsRune(n.ID, 0) {
+			return apierr.FieldError(fmt.Sprintf("nodes[%d].id", i), "node id must be a non-empty string")
+		}
+	}
+	return nil
+}
+
+// ParseIntent reads a gateway intent body for requestID.
 func ParseIntent(requestID string, body []byte) (*Intent, *Outcome, error) {
 	if requestID == "" {
-		return nil, nil, errors.FieldError("request_id", "")
+		return nil, nil, apierr.FieldError("request_id", "request_id is required")
 	}
 	var req intentRequest
 	if err := decode(body, &req); err != nil {
 		return nil, nil, err
 	}
 	if req.OccurredAt == nil {
-		return nil, nil, errors.FieldError("occurred_at", "")
+		return nil, nil, apierr.FieldError("occurred_at", "occurred_at is required (RFC3339 timestamp)")
 	}
 	at, err := parseOccurredAt(*req.OccurredAt)
 	if err != nil {
 		return nil, nil, err
 	}
 	if req.Service == nil || *req.Service == "" {
-		return nil, nil, errors.FieldError("service", "")
+		return nil, nil, apierr.FieldError("service", "service is required")
 	}
 	if !validStatus(req.Status) {
-		return nil, nil, errors.FieldError("status", "")
+		return nil, nil, apierr.FieldError("status", "status must be a 32-bit integer")
 	}
 	if req.Outcome != nil && *req.Outcome == "" {
-		return nil, nil, errors.FieldError("outcome", "")
+		return nil, nil, apierr.FieldError("outcome", "outcome must not be empty")
 	}
 	if err := normalizeGatewayActorType(&req.Actor); err != nil {
+		return nil, nil, err
+	}
+	if err := validateNodes(req.Nodes); err != nil {
 		return nil, nil, err
 	}
 
@@ -179,26 +194,29 @@ func ParseServiceEvent(body []byte) (*Intent, *Outcome, error) {
 		return nil, nil, err
 	}
 	if req.IdempotencyKey == nil || *req.IdempotencyKey == "" || len(*req.IdempotencyKey) > 256 || !visibleASCII(*req.IdempotencyKey) {
-		return nil, nil, errors.FieldError("idempotency_key", "")
+		return nil, nil, apierr.FieldError("idempotency_key", "idempotency_key is required (1-256 visible ASCII chars)")
 	}
 	if req.OccurredAt == nil {
-		return nil, nil, errors.FieldError("occurred_at", "")
+		return nil, nil, apierr.FieldError("occurred_at", "occurred_at is required (RFC3339 timestamp)")
 	}
 	at, err := parseOccurredAt(*req.OccurredAt)
 	if err != nil {
 		return nil, nil, err
 	}
 	if req.Service == nil || *req.Service == "" {
-		return nil, nil, errors.FieldError("service", "")
+		return nil, nil, apierr.FieldError("service", "service is required")
 	}
 	if req.Action == nil || *req.Action == "" || len(*req.Action) > 128 || !visibleASCII(*req.Action) {
-		return nil, nil, errors.FieldError("action", "")
+		return nil, nil, apierr.FieldError("action", "action is required (1-128 visible ASCII chars)")
 	}
 	if !validActorType(req.Actor.Type) {
-		return nil, nil, errors.FieldError("actor.type", "")
+		return nil, nil, apierr.FieldError("actor.type", "actor.type must be one of member, user, system, or support")
 	}
 	if req.RequestID != nil && *req.RequestID == "" {
-		return nil, nil, errors.FieldError("request_id", "")
+		return nil, nil, apierr.FieldError("request_id", "request_id must not be empty when provided")
+	}
+	if err := validateNodes(req.Nodes); err != nil {
+		return nil, nil, err
 	}
 
 	out, err := parseOutcomeFields(OutcomeRecorded, nil, req.Details, req.CreatedID, req.NamedNodeIDs, req.NamedMemberID, nil)
@@ -237,17 +255,17 @@ func ParseServiceEvent(body []byte) (*Intent, *Outcome, error) {
 // ParseOutcome reads an outcome body. Pending is not an outcome.
 func ParseOutcome(requestID string, body []byte) (*Outcome, error) {
 	if requestID == "" {
-		return nil, errors.FieldError("request_id", "")
+		return nil, apierr.FieldError("request_id", "request_id is required")
 	}
 	var req outcomeRequest
 	if err := decode(body, &req); err != nil {
 		return nil, err
 	}
 	if req.Outcome == nil || *req.Outcome == "" || *req.Outcome == OutcomePending {
-		return nil, errors.FieldError("outcome", "")
+		return nil, apierr.FieldError("outcome", "outcome is required and cannot be pending")
 	}
 	if !validStatus(req.Status) {
-		return nil, errors.FieldError("status", "")
+		return nil, apierr.FieldError("status", "status must be a 32-bit integer")
 	}
 	var occurredAt *time.Time
 	if req.OccurredAt != nil {
@@ -263,13 +281,16 @@ func ParseOutcome(requestID string, body []byte) (*Outcome, error) {
 func parseOccurredAt(raw string) (time.Time, error) {
 	at, err := time.Parse(time.RFC3339Nano, raw)
 	if err != nil {
-		return time.Time{}, errors.FieldError("occurred_at", "")
+		return time.Time{}, apierr.FieldError("occurred_at", "occurred_at must be a valid RFC3339 timestamp")
 	}
 	ms := at.UnixMilli()
 	if ms < 0 || uint64(ms) > ulid.MaxTime() {
-		return time.Time{}, errors.FieldError("occurred_at", "")
+		return time.Time{}, apierr.FieldError("occurred_at", "occurred_at is outside valid timestamp range")
 	}
-	// The event is to the millisecond, and so is its id.
+	now := time.Now().UTC()
+	if at.Before(now.Add(-maxOccurredPast)) || at.After(now.Add(maxOccurredFuture)) {
+		return time.Time{}, apierr.FieldError("occurred_at", "occurred_at must be within 10 years in the past and 1 year in the future")
+	}
 	return at.UTC().Truncate(time.Millisecond), nil
 }
 
@@ -288,7 +309,7 @@ func parseOutcomeFields(outcome string, status *int, detailsRaw json.RawMessage,
 	details := bytes.TrimSpace(detailsRaw)
 	if len(details) > 0 && !bytes.Equal(details, []byte("null")) {
 		if details[0] != '{' {
-			return nil, errors.FieldError("details", "")
+			return nil, apierr.FieldError("details", "details must be a JSON object or null")
 		}
 		out.Details = json.RawMessage(details)
 	}

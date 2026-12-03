@@ -2,8 +2,21 @@ use std::time::{Instant, SystemTime};
 
 use pingora::upstreams::peer::HttpPeer;
 use tracing::Span;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::telemetry::redact_query;
+
+/// Pre-resolved upstream request data applied inside Pingora's
+/// `upstream_request_filter` hook (after connection setup, right before sending
+/// headers upstream).
+pub struct PendingUpstream {
+    pub service: String,
+    pub authority: String,
+    pub path_and_query: String,
+    pub headers: Vec<(String, String)>,
+    pub content_digest: Option<String>,
+    pub peer_trusted: bool,
+}
 
 pub struct GatewayContext {
     pub start: Instant,
@@ -13,9 +26,20 @@ pub struct GatewayContext {
     pub method: Option<String>,
     pub request_id: Option<String>,
     pub request_origin: Option<String>,
+    /// True when the client connected over HTTPS (direct TLS or trusted `X-Forwarded-Proto: https`).
+    pub is_https: bool,
+    /// True for authenticated routes (kind/user routes and `/access/routes`), emitting `Cache-Control: no-store`.
+    pub authenticated: bool,
     pub root_span: Option<Span>,
     pub upstream_peer: Option<Box<HttpPeer>>,
+    pub pending_upstream: Option<PendingUpstream>,
+    pub upstream_service: Option<String>,
+    pub upstream_started_at: Option<Instant>,
+    pub upstream_status: Option<u16>,
     pub body_bytes: u64,
+    /// True when the request body was already prebuffered into Pingora's retry
+    /// buffer to compute `Content-Digest` before signing.
+    pub body_prebuffered: bool,
     pub rate_limit: Option<crate::rate_limit::RateLimitInfo>,
     /// Who presented the request, for the request log. Never a secret.
     pub credential: crate::pipeline::RequestCredential,
@@ -44,9 +68,16 @@ impl GatewayContext {
             method: None,
             request_id: None,
             request_origin: None,
+            is_https: false,
+            authenticated: false,
             root_span: None,
             upstream_peer: None,
+            pending_upstream: None,
+            upstream_service: None,
+            upstream_started_at: None,
+            upstream_status: None,
             body_bytes: 0,
+            body_prebuffered: false,
             rate_limit: None,
             credential: Default::default(),
             audit: None,
@@ -66,6 +97,7 @@ impl GatewayContext {
 
     /// The request's HTTP server span. `query` is the raw query (`None` without
     /// one), redacted into `url.query`; `scheme` is the client's ([`url_scheme`]).
+    /// `parent_cx` is attached only when extracted from a `TRUSTED_PROXIES` peer (`B-3`).
     ///
     /// [`url_scheme`]: crate::client_ip::TrustedProxies::url_scheme
     pub fn ensure_root_span(
@@ -74,6 +106,7 @@ impl GatewayContext {
         scheme: &str,
         path: &str,
         query: Option<&str>,
+        parent_cx: Option<opentelemetry::Context>,
     ) -> Span {
         if let Some(ref span) = self.root_span {
             return span.clone();
@@ -98,6 +131,9 @@ impl GatewayContext {
             jwt.kid = tracing::field::Empty,
             error.type = tracing::field::Empty,
         );
+        if let Some(cx) = parent_cx {
+            let _ = span.set_parent(cx);
+        }
         if let Some(query) = query.filter(|q| !q.is_empty()) {
             span.record("url.query", redact_query(query).as_str());
         }

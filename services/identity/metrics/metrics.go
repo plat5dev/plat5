@@ -7,8 +7,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	svctelem "github.com/plat5dev/plat5/internal/svc/telemetry"
 )
 
 const (
@@ -22,6 +25,8 @@ var (
 	requestsTotal      *prometheus.CounterVec
 	nodeOps            *prometheus.CounterVec
 	evaluations        *prometheus.CounterVec
+	configRevision     prometheus.Gauge
+	xidXminLag         prometheus.Gauge
 	dbOpsTotal         *prometheus.CounterVec
 	dbOpsErrors        *prometheus.CounterVec
 	dbOpsDuration      *prometheus.HistogramVec
@@ -30,7 +35,6 @@ var (
 )
 
 // Init registers service metrics on the default Prometheus registry.
-// Process metrics (RSS, CPU, start time) come free from client_golang's default registry.
 func Init() {
 	initOnce.Do(func() {
 		requestDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
@@ -53,6 +57,16 @@ func Init() {
 			Name: "access_evaluations_total",
 			Help: "Access evaluations answered, by decision",
 		}, []string{"decision"})
+
+		configRevision = prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "identity_config_revision",
+			Help: "Current control-plane config revision loaded by identity",
+		})
+
+		xidXminLag = prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "identity_xid_xmin_lag",
+			Help: "Difference between pg_snapshot_xmax and pg_snapshot_xmin observed by identity (in-flight xid visibility lag)",
+		})
 
 		dbLabels := []string{"db_system_name", "db_operation_name", "db_namespace"}
 
@@ -88,6 +102,8 @@ func Init() {
 			requestsTotal,
 			nodeOps,
 			evaluations,
+			configRevision,
+			xidXminLag,
 			dbOpsTotal,
 			dbOpsErrors,
 			dbOpsDuration,
@@ -95,6 +111,11 @@ func Init() {
 			authorizerDuration,
 		)
 	})
+}
+
+func RegisterPoolMetrics(pool *pgxpool.Pool) {
+	Init()
+	svctelem.RegisterPGXPoolCollector(prometheus.DefaultRegisterer, pool, "identity")
 }
 
 func Handler() http.Handler {
@@ -114,15 +135,24 @@ func ObserveRequest(route, method string, status int, duration time.Duration) {
 	requestDuration.WithLabelValues(route, method).Observe(duration.Seconds())
 }
 
-// RecordNodeOps counts n nodes changed by operation: created, deleted,
-// restored, purged.
+func SetConfigRevision(rev int64) {
+	Init()
+	configRevision.Set(float64(rev))
+}
+
+func SetXidXminLag(lag float64) {
+	Init()
+	if lag < 0 {
+		lag = 0
+	}
+	xidXminLag.Set(lag)
+}
+
 func RecordNodeOps(operation string, n int) {
 	Init()
 	nodeOps.WithLabelValues(operation).Add(float64(n))
 }
 
-// RecordEvaluations counts answered access evaluations by decision: true,
-// false.
 func RecordEvaluations(decisions []bool) {
 	Init()
 	for _, d := range decisions {

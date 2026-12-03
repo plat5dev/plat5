@@ -21,6 +21,9 @@ type Feed struct {
 	head       int64
 	writeEpoch uint64
 	notify     chan struct{}
+	closed     chan struct{}
+	closeOnce  sync.Once
+	onChange   func(int64)
 }
 
 // New creates a Feed initialized at initialRevision.
@@ -28,33 +31,57 @@ func New(initialRevision int64) *Feed {
 	return &Feed{
 		head:   initialRevision,
 		notify: make(chan struct{}),
+		closed: make(chan struct{}),
 	}
 }
 
-// StartPoller spawns a background Postgres head poller until ctx is cancelled.
-func (f *Feed) StartPoller(ctx context.Context, reader HeadReader, logger *slog.Logger) {
-	go func() {
-		ticker := time.NewTicker(PollInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				epoch := f.epoch()
-				pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				rev, err := reader.Head(pollCtx)
-				cancel()
-				if err != nil {
-					if ctx.Err() == nil && logger != nil {
-						logger.Warn("control-plane head poll failed", "error", err)
-					}
-					continue
+// SetOnChange registers an optional callback invoked whenever head changes (e.g. metrics gauge).
+func (f *Feed) SetOnChange(fn func(int64)) {
+	f.mu.Lock()
+	f.onChange = fn
+	head := f.head
+	f.mu.Unlock()
+	if fn != nil {
+		fn(head)
+	}
+}
+
+// Close unblocks all waiting long-pollers immediately during graceful shutdown.
+func (f *Feed) Close() {
+	f.closeOnce.Do(func() {
+		close(f.closed)
+	})
+}
+
+// Follow polls Postgres until ctx is cancelled, then closes the feed.
+// Run inside a WaitGroup-tracked goroutine.
+func (f *Feed) Follow(ctx context.Context, reader HeadReader, logger *slog.Logger) {
+	defer f.Close()
+	ticker := time.NewTicker(PollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			epoch := f.epoch()
+			pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			rev, err := reader.Head(pollCtx)
+			cancel()
+			if err != nil {
+				if ctx.Err() == nil && logger != nil {
+					logger.Warn("control-plane head poll failed", "error", err)
 				}
-				f.Sync(rev, epoch)
+				continue
 			}
+			f.Sync(rev, epoch)
 		}
-	}()
+	}
+}
+
+// StartPoller spawns Follow in a background goroutine (for simple callers/tests).
+func (f *Feed) StartPoller(ctx context.Context, reader HeadReader, logger *slog.Logger) {
+	go f.Follow(ctx, reader, logger)
 }
 
 func (f *Feed) epoch() uint64 {
@@ -73,12 +100,35 @@ func (f *Feed) Head() int64 {
 // Advance moves head forward after a local write (never backward).
 func (f *Feed) Advance(revision int64) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.writeEpoch++
+	var cb func(int64)
 	if revision > f.head {
 		f.head = revision
 		close(f.notify)
 		f.notify = make(chan struct{})
+		cb = f.onChange
+	}
+	f.mu.Unlock()
+	if cb != nil {
+		cb(revision)
+	}
+}
+
+// Observe advances head forward when a fresh Postgres read observes a newer
+// revision written by another control-plane replica, preventing multi-replica
+// long-poll spin storms without bumping writeEpoch.
+func (f *Feed) Observe(revision int64) {
+	f.mu.Lock()
+	var cb func(int64)
+	if revision > f.head {
+		f.head = revision
+		close(f.notify)
+		f.notify = make(chan struct{})
+		cb = f.onChange
+	}
+	f.mu.Unlock()
+	if cb != nil {
+		cb(revision)
 	}
 }
 
@@ -86,23 +136,42 @@ func (f *Feed) Advance(revision int64) {
 // ignoring stale reads superseded by a local write.
 func (f *Feed) Sync(revision int64, observedEpoch uint64) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	if f.writeEpoch != observedEpoch {
+		f.mu.Unlock()
 		return
 	}
+	var cb func(int64)
 	if revision != f.head {
 		f.head = revision
 		close(f.notify)
 		f.notify = make(chan struct{})
+		cb = f.onChange
+	}
+	f.mu.Unlock()
+	if cb != nil {
+		cb(revision)
 	}
 }
 
-// WaitPast blocks until head differs from after, wait expires, or ctx is done.
-// Returns true iff head != after.
+// WaitPast blocks until head differs from after, wait expires, ctx is done,
+// or Close is called. Returns true iff head != after and the feed is not closed.
 func (f *Feed) WaitPast(ctx context.Context, after int64, wait time.Duration) bool {
+	if wait <= 0 {
+		f.mu.Lock()
+		diff := f.head != after
+		f.mu.Unlock()
+		return diff
+	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	for {
+		select {
+		case <-f.closed:
+			return false
+		case <-ctx.Done():
+			return false
+		default:
+		}
 		f.mu.Lock()
 		if f.head != after {
 			f.mu.Unlock()
@@ -116,6 +185,8 @@ func (f *Feed) WaitPast(ctx context.Context, after int64, wait time.Duration) bo
 		case <-timer.C:
 			return false
 		case <-ctx.Done():
+			return false
+		case <-f.closed:
 			return false
 		}
 	}

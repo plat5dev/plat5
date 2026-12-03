@@ -361,6 +361,20 @@ func (cr *CustomRoles) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (cr CustomRoles) MarshalJSON() ([]byte, error) {
+	if !cr.Enabled {
+		return []byte("false"), nil
+	}
+	if len(cr.Permissions) == 0 {
+		return []byte("true"), nil
+	}
+	return json.Marshal(struct {
+		Permissions map[string]PermissionMeta `json:"permissions"`
+	}{
+		Permissions: cr.Permissions,
+	})
+}
+
 // PermissionMeta describes one permission entry in `custom_roles.permissions`.
 type PermissionMeta struct {
 	Description string   `json:"description,omitempty"`
@@ -389,6 +403,10 @@ func (a *Authorizer) RequireRolesEnabled() bool {
 type Resource struct {
 	Type string `json:"type"`
 	ID   string `json:"id"`
+}
+
+func (r Resource) String() string {
+	return fmt.Sprintf("resource[%s:%s]", r.Type, r.ID)
 }
 
 // TierLimit is a per-tier override inside a rate-limit policy.
@@ -448,6 +466,33 @@ func (bs *BuiltinService) UnmarshalJSON(data []byte) error {
 		Overrides:    obj.Overrides,
 	}
 	return nil
+}
+
+func (bs BuiltinService) MarshalJSON() ([]byte, error) {
+	if !bs.Enabled {
+		return []byte("false"), nil
+	}
+	if bs.URL == "" && bs.Timeouts == (Timeouts{}) && bs.MaxBodyBytes == nil && len(bs.Exclude) == 0 && len(bs.Overrides) == 0 {
+		return []byte("true"), nil
+	}
+	type wire struct {
+		URL          string                  `json:"url,omitempty"`
+		Timeouts     *Timeouts               `json:"timeouts,omitempty"`
+		MaxBodyBytes *uint64                 `json:"max_body_bytes,omitempty"`
+		Exclude      []string                `json:"exclude,omitempty"`
+		Overrides    map[string]MethodConfig `json:"overrides,omitempty"`
+	}
+	w := wire{
+		URL:          bs.URL,
+		MaxBodyBytes: bs.MaxBodyBytes,
+		Exclude:      bs.Exclude,
+		Overrides:    bs.Overrides,
+	}
+	if bs.Timeouts != (Timeouts{}) {
+		t := bs.Timeouts
+		w.Timeouts = &t
+	}
+	return json.Marshal(w)
 }
 
 // Service is one user-configured upstream service.
@@ -521,6 +566,16 @@ func (m *Methods) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (m Methods) MarshalJSON() ([]byte, error) {
+	if m.Map != nil {
+		return json.Marshal(m.Map)
+	}
+	if m.List != nil {
+		return json.Marshal(m.List)
+	}
+	return []byte("[]"), nil
+}
+
 // MethodConfig holds per-verb overrides on a route (or built-in override).
 type MethodConfig struct {
 	Permissions *Required  `json:"permissions,omitempty"`
@@ -571,6 +626,13 @@ func (r Required) MarshalJSON() ([]byte, error) {
 		perms = []string{}
 	}
 	return json.Marshal(perms)
+}
+
+func (r Required) String() string {
+	if r.AnyMember {
+		return AnyMember
+	}
+	return strings.Join(r.Permissions, ", ")
 }
 
 // RateLimit is either `false` (disabled) or a non-empty list of policy names.

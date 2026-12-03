@@ -3,19 +3,18 @@ package nodes
 import (
 	"context"
 	stderrors "errors"
+	"log/slog"
 	"time"
-
-	"github.com/rs/zerolog"
 )
 
 // SweepInterval is how often the sweeper runs.
 const SweepInterval = time.Minute
 
 // Sweeper is the tree's background work: the purge of nodes past
-// purge_after, then any work added with Also (invite expiry).
+// purge_after, then any work added with Also (invite expiry, invalidations prune).
 type Sweeper struct {
 	store *Store
-	log   zerolog.Logger
+	log   *slog.Logger
 	also  []sweepTask
 }
 
@@ -30,7 +29,10 @@ func (w *Sweeper) Also(name string, run func(context.Context) (int, error)) {
 	w.also = append(w.also, sweepTask{name: name, run: run})
 }
 
-func NewSweeper(store *Store, log zerolog.Logger) *Sweeper {
+func NewSweeper(store *Store, log *slog.Logger) *Sweeper {
+	if log == nil {
+		log = slog.Default()
+	}
 	return &Sweeper{store: store, log: log}
 }
 
@@ -58,10 +60,10 @@ func (w *Sweeper) Sweep(ctx context.Context) {
 	}
 	n, err := w.store.PurgeDue(ctx)
 	if err != nil && ctx.Err() == nil && !stderrors.Is(err, context.Canceled) {
-		w.log.Error().Err(err).Msg("purge sweep failed")
+		w.log.ErrorContext(ctx, "purge sweep failed", "error", err)
 	}
 	if n > 0 {
-		w.log.Info().Int("nodes", n).Msg("purged nodes")
+		w.log.InfoContext(ctx, "purged nodes", "nodes", n)
 	}
 	if ctx.Err() != nil {
 		return
@@ -72,10 +74,10 @@ func (w *Sweeper) Sweep(ctx context.Context) {
 		}
 		n, err := t.run(ctx)
 		if err != nil && ctx.Err() == nil && !stderrors.Is(err, context.Canceled) {
-			w.log.Error().Err(err).Str("task", t.name).Msg("sweep failed")
+			w.log.ErrorContext(ctx, "sweep failed", "task", t.name, "error", err)
 		}
 		if n > 0 {
-			w.log.Info().Int("count", n).Str("task", t.name).Msg("swept")
+			w.log.InfoContext(ctx, "swept", "task", t.name, "count", n)
 		}
 	}
 }

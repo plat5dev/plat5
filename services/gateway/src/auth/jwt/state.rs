@@ -8,10 +8,14 @@ use serde::Deserialize;
 use tokio::sync::{broadcast, watch, Mutex, RwLock};
 use tracing::{info, warn};
 
+use crate::internal_http::read_bounded_body;
+use crate::metrics;
+
 const FETCH_TIMEOUT_SECS: u64 = 10;
 const RETRY_INTERVAL_SECS: u64 = 2;
 const REFRESH_INTERVAL_SECS: u64 = 15 * 60;
 const UNKNOWN_KID_REFRESH_COOLDOWN_SECS: u64 = 30;
+const MAX_JWKS_BYTES: usize = 1024 * 1024;
 
 type JwksFetchTx = broadcast::Sender<Result<Arc<JwkSet>, String>>;
 
@@ -34,6 +38,7 @@ impl std::error::Error for JwksUnavailable {}
 
 #[derive(Clone)]
 pub struct JwtValidatorState {
+    issuer_name: Arc<str>,
     issuer: Arc<str>,
     jwks_uri: Option<Arc<str>>,
     discovered_jwks_uri: Arc<RwLock<Option<String>>>,
@@ -41,15 +46,22 @@ pub struct JwtValidatorState {
     jwks: Arc<ArcSwapOption<JwkSet>>,
     client: reqwest::Client,
     /// In-flight fetch & unknown-kid refresh cooldown. Waiters subscribe; the
-    /// network call runs without holding this lock.
+    /// actual fetch runs in a detached task so cancelling a caller future never
+    /// leaves `in_flight` wedged.
     fetch_state: Arc<Mutex<FetchState>>,
     refresh_cooldown: Duration,
     refresh_started: Arc<AtomicBool>,
 }
 
 impl JwtValidatorState {
-    pub fn new(issuer: String, jwks_uri: Option<String>, allowed_audiences: Vec<String>) -> Self {
+    pub fn new(
+        issuer_name: String,
+        issuer: String,
+        jwks_uri: Option<String>,
+        allowed_audiences: Vec<String>,
+    ) -> Self {
         Self::with_refresh_cooldown(
+            issuer_name,
             issuer,
             jwks_uri,
             allowed_audiences,
@@ -58,17 +70,21 @@ impl JwtValidatorState {
     }
 
     pub fn with_refresh_cooldown(
+        issuer_name: String,
         issuer: String,
         jwks_uri: Option<String>,
         allowed_audiences: Vec<String>,
         refresh_cooldown: Duration,
     ) -> Self {
+        crate::net::install_rustls_provider();
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("failed to create reqwest client");
 
         Self {
+            issuer_name: issuer_name.into(),
             issuer: issuer.into(),
             jwks_uri: jwks_uri.map(Into::into),
             discovered_jwks_uri: Arc::new(RwLock::new(None)),
@@ -84,67 +100,40 @@ impl JwtValidatorState {
         }
     }
 
+    /// Returns the currently cached JWKS, or joins/starts a cancel-safe
+    /// singleflight cold-path fetch.
     pub async fn get_jwks(&self) -> Result<Arc<JwkSet>, JwksUnavailable> {
         if let Some(jwks) = self.jwks.load_full() {
             return Ok(jwks);
         }
 
-        let waiter = {
+        let mut rx = {
             let mut state = self.fetch_state.lock().await;
             if let Some(jwks) = self.jwks.load_full() {
                 return Ok(jwks);
             }
             if let Some(tx) = state.in_flight.as_ref() {
-                Some(tx.subscribe())
+                tx.subscribe()
             } else {
-                let (tx, _) = broadcast::channel(1);
-                state.in_flight = Some(tx);
-                None
+                self.spawn_singleflight(&mut state, "cold_path")
             }
         };
 
-        if let Some(mut rx) = waiter {
-            return match rx.recv().await {
-                Ok(Ok(jwks)) => Ok(jwks),
-                Ok(Err(msg)) => Err(JwksUnavailable(msg)),
-                Err(_) => match self.jwks.load_full() {
-                    Some(jwks) => Ok(jwks),
-                    None => Err(JwksUnavailable("in-flight jwks fetch ended".to_string())),
-                },
-            };
+        match rx.recv().await {
+            Ok(Ok(jwks)) => Ok(jwks),
+            Ok(Err(msg)) => Err(JwksUnavailable(msg)),
+            Err(_) => match self.jwks.load_full() {
+                Some(jwks) => Ok(jwks),
+                None => Err(JwksUnavailable("in-flight jwks fetch ended".to_string())),
+            },
         }
-
-        let result = self
-            .fetch_and_store()
-            .await
-            .map_err(|err| JwksUnavailable(err.to_string()));
-        {
-            let mut state = self.fetch_state.lock().await;
-            if let Some(tx) = state.in_flight.take() {
-                match &result {
-                    Ok(j) => {
-                        let _ = tx.send(Ok(Arc::clone(j)));
-                    }
-                    Err(err) => {
-                        let _ = tx.send(Err(err.0.clone()));
-                    }
-                }
-            }
-        }
-        if result.is_ok() {
-            self.try_start_refresh_task();
-        }
-        result
     }
 
-    /// Triggers a singleflight-coalesced, cooldown-throttled JWKS refetch when
-    /// a token presents a `kid` absent from the currently cached key set.
-    ///
-    /// Returns `Some(jwks)` if a refreshed key set is available (or if `kid`
-    /// already appeared while waiting), or `None` if throttled or the refetch
-    /// failed (leaving the existing cached JWKS intact).
+    /// Triggers a singleflight-coalesced, cancel-safe, cooldown-throttled JWKS
+    /// refetch when a pre-validated token presents a `kid` absent from the
+    /// currently cached key set.
     pub async fn refresh_for_unknown_kid(&self, kid: &str) -> Option<Arc<JwkSet>> {
-        let waiter = {
+        let mut rx = {
             let mut state = self.fetch_state.lock().await;
             if let Some(jwks) = self.jwks.load_full() {
                 if jwks.find(kid).is_some() {
@@ -152,7 +141,7 @@ impl JwtValidatorState {
                 }
             }
             if let Some(tx) = state.in_flight.as_ref() {
-                Some(tx.subscribe())
+                tx.subscribe()
             } else {
                 if let Some(last) = state.last_on_demand_refresh {
                     if last.elapsed() < self.refresh_cooldown {
@@ -160,36 +149,12 @@ impl JwtValidatorState {
                     }
                 }
                 state.last_on_demand_refresh = Some(Instant::now());
-                let (tx, _) = broadcast::channel(1);
-                state.in_flight = Some(tx);
-                None
+                self.spawn_singleflight(&mut state, "unknown_kid")
             }
         };
 
-        if let Some(mut rx) = waiter {
-            return match rx.recv().await {
-                Ok(Ok(jwks)) => Some(jwks),
-                Ok(Err(_)) => None,
-                Err(_) => self.jwks.load_full(),
-            };
-        }
-
-        let result = self.fetch_and_store().await;
-        {
-            let mut state = self.fetch_state.lock().await;
-            if let Some(tx) = state.in_flight.take() {
-                match &result {
-                    Ok(j) => {
-                        let _ = tx.send(Ok(Arc::clone(j)));
-                    }
-                    Err(err) => {
-                        let _ = tx.send(Err(err.clone()));
-                    }
-                }
-            }
-        }
-        match result {
-            Ok(jwks) => {
+        match rx.recv().await {
+            Ok(Ok(jwks)) => {
                 info!(
                     issuer = %self.issuer,
                     kid = %kid,
@@ -197,7 +162,7 @@ impl JwtValidatorState {
                 );
                 Some(jwks)
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 warn!(
                     issuer = %self.issuer,
                     kid = %kid,
@@ -207,7 +172,36 @@ impl JwtValidatorState {
                 );
                 None
             }
+            Err(_) => self.jwks.load_full(),
         }
+    }
+
+    /// Spawns a detached singleflight task that always clears `in_flight` and
+    /// broadcasts the outcome even if every awaiting request future is dropped.
+    fn spawn_singleflight(
+        &self,
+        state: &mut FetchState,
+        trigger: &'static str,
+    ) -> broadcast::Receiver<Result<Arc<JwkSet>, String>> {
+        let (tx, rx) = broadcast::channel(1);
+        state.in_flight = Some(tx.clone());
+        let this = self.clone();
+        tokio::spawn(async move {
+            let result = this.fetch_and_store(trigger).await;
+            {
+                let mut st = this.fetch_state.lock().await;
+                st.in_flight = None;
+            }
+            let _ = tx.send(result);
+        });
+        rx
+    }
+
+    /// Returns whether `kid` is present in the currently loaded JWKS.
+    pub fn has_kid(&self, kid: &str) -> bool {
+        self.jwks
+            .load_full()
+            .is_some_and(|jwks| jwks.find(kid).is_some())
     }
 
     async fn resolve_jwks_uri(&self) -> Result<String, String> {
@@ -220,35 +214,50 @@ impl JwtValidatorState {
         let base = self.issuer.trim_end_matches('/');
         let oidc_url = format!("{base}/.well-known/openid-configuration");
         let oauth_url = format!("{base}/.well-known/oauth-authorization-server");
-        let uri = match discover_jwks_uri(&self.client, &oidc_url).await {
+        let uri = match discover_jwks_uri(&self.client, &oidc_url, &self.issuer).await {
             Ok(uri) => uri,
-            Err(oidc_err) => {
-                discover_jwks_uri(&self.client, &oauth_url)
-                    .await
-                    .map_err(|oauth_err| {
-                        format!(
+            Err(oidc_err) => discover_jwks_uri(&self.client, &oauth_url, &self.issuer)
+                .await
+                .map_err(|oauth_err| {
+                    format!(
                         "jwks discovery failed: {oidc_url} ({oidc_err}); {oauth_url} ({oauth_err})"
                     )
-                    })?
-            }
+                })?,
         };
         *self.discovered_jwks_uri.write().await = Some(uri.clone());
         Ok(uri)
     }
 
-    async fn fetch_and_store(&self) -> Result<Arc<JwkSet>, String> {
-        let uri = self.resolve_jwks_uri().await?;
-        let new_jwks = match fetch_jwks(&self.client, &uri).await {
-            Ok(set) => Arc::new(set),
-            Err(err) => {
-                if self.jwks_uri.is_none() {
-                    *self.discovered_jwks_uri.write().await = None;
+    async fn fetch_and_store(&self, trigger: &'static str) -> Result<Arc<JwkSet>, String> {
+        let start = Instant::now();
+        let res = async {
+            let uri = self.resolve_jwks_uri().await?;
+            match fetch_jwks(&self.client, &uri).await {
+                Ok(set) if set.keys.is_empty() => {
+                    Err(format!("jwks fetch {uri}: empty key set refused"))
                 }
-                return Err(format!("jwks fetch {uri}: {err}"));
+                Ok(set) => {
+                    let arc = Arc::new(set);
+                    self.jwks.store(Some(Arc::clone(&arc)));
+                    Ok(arc)
+                }
+                Err(err) => {
+                    if self.jwks_uri.is_none() {
+                        *self.discovered_jwks_uri.write().await = None;
+                    }
+                    Err(format!("jwks fetch {uri}: {err}"))
+                }
             }
-        };
-        self.jwks.store(Some(Arc::clone(&new_jwks)));
-        Ok(new_jwks)
+        }
+        .await;
+        let outcome = if res.is_ok() { "ok" } else { "error" };
+        metrics::record_jwks_refresh(
+            &self.issuer_name,
+            trigger,
+            outcome,
+            start.elapsed().as_secs_f64(),
+        );
+        res
     }
 
     pub fn get_issuer(&self) -> String {
@@ -262,30 +271,6 @@ impl JwtValidatorState {
     /// Check if JWKS is loaded (non-blocking).
     pub fn is_ready(&self) -> bool {
         self.jwks.load_full().is_some()
-    }
-
-    /// Attempt to fetch JWKS immediately. On failure the cache stays empty
-    /// and the background task retries every 2s until the first success,
-    /// then every 15 minutes.
-    pub async fn initialize(&self) -> Result<(), String> {
-        match self.fetch_and_store().await {
-            Ok(_) => {
-                info!(issuer = %self.issuer, "jwks loaded successfully on startup");
-            }
-            Err(err) => {
-                warn!(
-                    issuer = %self.issuer,
-                    error_type = crate::error::ErrorKind::Network.as_str(),
-                    error_message = %err,
-                    "jwks startup fetch failed; will retry in background"
-                );
-                self.try_start_refresh_task();
-                return Err(err);
-            }
-        }
-
-        self.try_start_refresh_task();
-        Ok(())
     }
 
     /// Starts fetching JWKS immediately in the background on `runtime` and
@@ -326,6 +311,7 @@ impl JwtValidatorState {
                         return;
                     }
                 }
+                let trigger = if first { "startup" } else { "background" };
                 first = false;
                 let res = tokio::select! {
                     biased;
@@ -334,7 +320,7 @@ impl JwtValidatorState {
                             let _ = shutdown.wait_for(|&s| s).await;
                         }
                     } => return,
-                    res = state.refresh_jwks() => res,
+                    res = state.refresh_jwks(trigger) => res,
                 };
                 if let Err(err) = res {
                     if state.is_ready() {
@@ -357,46 +343,9 @@ impl JwtValidatorState {
         });
     }
 
-    fn try_start_refresh_task(&self) {
-        if self
-            .refresh_started
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
-            .is_ok()
-        {
-            let state = self.clone();
-            tokio::spawn(async move {
-                loop {
-                    let delay = if state.is_ready() {
-                        Duration::from_secs(REFRESH_INTERVAL_SECS)
-                    } else {
-                        Duration::from_secs(RETRY_INTERVAL_SECS)
-                    };
-                    tokio::time::sleep(delay).await;
-                    if let Err(err) = state.refresh_jwks().await {
-                        if state.is_ready() {
-                            warn!(
-                                issuer = %state.issuer,
-                                error_type = crate::error::ErrorKind::Network.as_str(),
-                                error_message = %err,
-                                "jwks background refresh failed"
-                            );
-                        } else {
-                            warn!(
-                                issuer = %state.issuer,
-                                error_type = crate::error::ErrorKind::Network.as_str(),
-                                error_message = %err,
-                                "jwks retry fetch failed"
-                            );
-                        }
-                    }
-                }
-            });
-        }
-    }
-
-    async fn refresh_jwks(&self) -> Result<(), String> {
+    async fn refresh_jwks(&self, trigger: &'static str) -> Result<(), String> {
         let was_empty = self.jwks.load_full().is_none();
-        self.fetch_and_store().await?;
+        self.fetch_and_store(trigger).await?;
         if was_empty {
             info!(issuer = %self.issuer, "jwks loaded successfully");
         } else {
@@ -408,32 +357,59 @@ impl JwtValidatorState {
 
 #[derive(Deserialize)]
 struct DiscoveryDoc {
+    issuer: Option<String>,
     jwks_uri: Option<String>,
 }
 
-async fn discover_jwks_uri(client: &reqwest::Client, url: &str) -> Result<String, String> {
-    let res = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?;
-    let doc = res
-        .json::<DiscoveryDoc>()
-        .await
-        .map_err(|e| e.to_string())?;
+async fn discover_jwks_uri(
+    client: &reqwest::Client,
+    url: &str,
+    expected_issuer: &str,
+) -> Result<String, String> {
+    let mut res = client.get(url).send().await.map_err(|e| e.to_string())?;
+    let status = res.status();
+    if status.is_redirection() {
+        return Err(format!("redirects not allowed (status {status})"));
+    }
+    if !status.is_success() {
+        return Err(format!("status {status}"));
+    }
+    let body = read_bounded_body(&mut res, MAX_JWKS_BYTES).await?;
+    let doc: DiscoveryDoc = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    let doc_issuer = doc.issuer.as_deref().map(str::trim).unwrap_or("");
+    if doc_issuer != expected_issuer {
+        return Err(format!(
+            "discovery issuer mismatch: got {doc_issuer:?}, expected {expected_issuer:?}"
+        ));
+    }
     let uri = doc
         .jwks_uri
         .map(|s| s.trim().to_string())
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .filter(|s| {
+            (s.starts_with("https://") || s.starts_with("http://"))
+                && !s.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20)
+                && s.len() > "http://".len()
+        })
         .ok_or_else(|| "missing valid jwks_uri".to_string())?;
+    if expected_issuer.starts_with("https://") && !uri.starts_with("https://") {
+        return Err(format!(
+            "refusing https->http downgrade for jwks_uri {uri:?}"
+        ));
+    }
     Ok(uri)
 }
 
-async fn fetch_jwks(client: &reqwest::Client, uri: &str) -> reqwest::Result<JwkSet> {
-    let res = client.get(uri).send().await?.error_for_status()?;
-    res.json::<JwkSet>().await
+async fn fetch_jwks(client: &reqwest::Client, uri: &str) -> Result<JwkSet, String> {
+    let mut res = client.get(uri).send().await.map_err(|e| e.to_string())?;
+    let status = res.status();
+    if status.is_redirection() {
+        return Err(format!("redirects not allowed (status {status})"));
+    }
+    if !status.is_success() {
+        return Err(format!("status {status}"));
+    }
+    let body = read_bounded_body(&mut res, MAX_JWKS_BYTES).await?;
+    serde_json::from_slice::<JwkSet>(&body).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -469,6 +445,7 @@ mod tests {
         });
 
         let state = JwtValidatorState::new(
+            "test".into(),
             "https://auth".into(),
             Some(format!("http://{addr}/jwks")),
             vec!["api".into()],
@@ -544,6 +521,7 @@ mod tests {
         let (addr, hits) = spawn_dynamic_jwks(body.clone(), Duration::from_millis(30)).await;
 
         let state = JwtValidatorState::with_refresh_cooldown(
+            "test".into(),
             "https://auth".into(),
             Some(format!("http://{addr}/jwks")),
             vec!["api".into()],
@@ -555,7 +533,6 @@ mod tests {
         assert!(initial.find("k2").is_none());
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        // Rotate JWKS to add k2; 8 concurrent requests for k2 must share 1 refetch.
         *body.lock().unwrap() = ed25519_jwks_json(&["k1", "k2"]);
         let mut tasks = Vec::new();
         for _ in 0..8 {
@@ -570,11 +547,9 @@ mod tests {
         }
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
-        // Another unknown kid within cooldown is throttled without hitting the IdP.
         assert!(state.refresh_for_unknown_kid("bogus").await.is_none());
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
-        // After cooldown elapses, a new rotation triggers a refetch.
         tokio::time::sleep(Duration::from_millis(180)).await;
         *body.lock().unwrap() = ed25519_jwks_json(&["k2", "k3"]);
         let refreshed = state
@@ -583,5 +558,123 @@ mod tests {
             .expect("expected refetch after cooldown");
         assert!(refreshed.find("k3").is_some());
         assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn cancelled_first_caller_does_not_deadlock_singleflight() {
+        let body = Arc::new(std::sync::Mutex::new(ed25519_jwks_json(&["k1"])));
+        let (addr, _hits) = spawn_dynamic_jwks(body, Duration::from_millis(80)).await;
+        let state = JwtValidatorState::new(
+            "test".into(),
+            "https://auth".into(),
+            Some(format!("http://{addr}/jwks")),
+            vec!["api".into()],
+        );
+
+        // Start a cold-path fetch and cancel its future after 10ms.
+        let s1 = state.clone();
+        let timed_out = tokio::time::timeout(Duration::from_millis(10), s1.get_jwks()).await;
+        assert!(timed_out.is_err());
+
+        // Subsequent caller must NOT deadlock and must receive the completed JWKS.
+        let jwks = tokio::time::timeout(Duration::from_secs(2), state.get_jwks())
+            .await
+            .expect("must not deadlock")
+            .expect("jwks loaded");
+        assert!(jwks.find("k1").is_some());
+    }
+
+    #[tokio::test]
+    async fn discovery_enforces_issuer_match_no_redirects_and_no_https_downgrade() {
+        let spawn_static = |status: &'static str, extra_header: &'static str, body: String| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let payload = body.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = sock.read(&mut buf).await;
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\n{extra_header}content-length: {}\r\nconnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            addr
+        };
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // 1. Redirect refused.
+        let redir_addr = spawn_static(
+            "302 Found",
+            "Location: http://127.0.0.1/other\r\n",
+            String::new(),
+        )
+        .await;
+        let err = discover_jwks_uri(
+            &client,
+            &format!("http://{redir_addr}/.well-known/openid-configuration"),
+            &format!("http://{redir_addr}"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("redirects not allowed"), "{err}");
+
+        // 2. Issuer mismatch refused.
+        let mismatch_addr = spawn_static(
+            "200 OK",
+            "content-type: application/json\r\n",
+            r#"{"issuer":"https://evil.example","jwks_uri":"https://evil.example/jwks"}"#.into(),
+        )
+        .await;
+        let err = discover_jwks_uri(
+            &client,
+            &format!("http://{mismatch_addr}/.well-known/openid-configuration"),
+            &format!("http://{mismatch_addr}"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("issuer mismatch"), "{err}");
+
+        // 3. https -> http downgrade refused.
+        let downgrade_addr = spawn_static(
+            "200 OK",
+            "content-type: application/json\r\n",
+            r#"{"issuer":"https://idp.example","jwks_uri":"http://idp.example/jwks"}"#.into(),
+        )
+        .await;
+        let err = discover_jwks_uri(
+            &client,
+            &format!("http://{downgrade_addr}/.well-known/openid-configuration"),
+            "https://idp.example",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("downgrade"), "{err}");
+
+        // 4. Empty JWKS refused (does not wipe cache).
+        let empty_body = Arc::new(std::sync::Mutex::new(ed25519_jwks_json(&["k1"])));
+        let (jwks_addr, _) = spawn_dynamic_jwks(empty_body.clone(), Duration::ZERO).await;
+        let state = JwtValidatorState::new(
+            "test".into(),
+            "https://auth".into(),
+            Some(format!("http://{jwks_addr}/jwks")),
+            vec!["api".into()],
+        );
+        assert!(state.get_jwks().await.unwrap().find("k1").is_some());
+        *empty_body.lock().unwrap() = r#"{"keys":[]}"#.into();
+        assert!(state.fetch_and_store("background").await.is_err());
+        assert!(state.has_kid("k1"), "existing cache must remain intact");
     }
 }

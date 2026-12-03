@@ -100,7 +100,7 @@ func (e *env) snap() *feed.Snapshot { return e.src.Current() }
 
 func (e *env) person(subject string) string {
 	e.t.Helper()
-	_, userID, _, err := e.members.FirstSignIn(e.ctx, "https://idp.test", subject, "", "")
+	_, userID, _, _, err := e.members.FirstSignIn(e.ctx, "https://idp.test", subject, "", "")
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -174,7 +174,7 @@ func (e *env) userKey(userID string) string {
 
 func (e *env) memberKey(rootID, memberID string) string {
 	e.t.Helper()
-	k, err := e.members.CreateMemberKey(e.ctx, rootID, memberID, members.MemberKeyCreate{})
+	k, err := e.members.CreateMemberKey(e.ctx, e.snap(), rootID, memberID, members.MemberKeyCreate{})
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -187,7 +187,7 @@ func (e *env) serviceAccount(n *nodes.Node, role string) (string, string) {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	k, err := e.members.CreateServiceAccountKey(e.ctx, n.ID, sa.ID, members.MemberKeyCreate{})
+	k, err := e.members.CreateServiceAccountKey(e.ctx, e.snap(), n.ID, sa.ID, members.MemberKeyCreate{})
 	if err != nil {
 		e.t.Fatal(err)
 	}

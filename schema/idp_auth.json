@@ -93,6 +93,19 @@
           "maxLength": 256,
           "pattern": "^([\\x21-\\x7e]{1,256})?$"
         },
+        "allowed_typ": {
+          "title": "allowed_typ",
+          "description": "Optional allowlist of accepted JWT `typ` header values (case-insensitive, e.g. `[\"at+jwt\"]`). When omitted, standard access tokens (`at+jwt`, `jwt`, or omitted `typ`) are accepted while OIDC ID tokens carrying `nonce` without `at+jwt` are rejected.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        },
         "policy_claims": {
           "title": "policy_claims",
           "description": "Optional map of logical `plat5.yml` `policy_claims` name → IdP-specific JWT claim key (e.g. `{\"roles\": \"https://app.example/roles\"}`). Unmapped logical claims fall back to looking up the logical name directly.",

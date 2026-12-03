@@ -6,12 +6,16 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	jose "github.com/go-jose/go-jose/v4"
 
-	"github.com/plat5dev/plat5/pkg/config"
+	cfgauth "github.com/plat5dev/plat5/pkg/config/auth"
 )
 
 func signES256(t *testing.T, priv *ecdsa.PrivateKey, kid string, claims map[string]any) string {
@@ -59,7 +63,7 @@ issuers:
         claims:
           https://acme.example/roles: ["platform-reader"]
 `
-	cfg, errs, err := config.ParseControlPlaneAuth([]byte(authYAML))
+	cfg, errs, err := cfgauth.ParseControlPlaneAuth([]byte(authYAML))
 	if err != nil || len(errs) > 0 {
 		t.Fatalf("parse auth config: errs=%v err=%v", errs, err)
 	}
@@ -70,8 +74,8 @@ issuers:
 	ctx := context.Background()
 
 	// 1. Static ADMIN_TOKEN grants apply.
-	actor, fail := a.Authenticate(ctx, "Bearer secret-admin", config.AccessApply)
-	if fail != nil || actor.Type != "admin_token" || actor.Access != config.AccessApply {
+	actor, fail := a.Authenticate(ctx, "Bearer secret-admin", cfgauth.AccessApply)
+	if fail != nil || actor.Type != "admin_token" || actor.Access != cfgauth.AccessApply {
 		t.Fatalf("expected admin_token apply, got actor=%+v fail=%+v", actor, fail)
 	}
 
@@ -85,7 +89,7 @@ issuers:
 		"exp":                        now + 300,
 		"https://acme.example/roles": []string{"platform-admin"},
 	})
-	actor, fail = a.Authenticate(ctx, "Bearer "+adminJWT, config.AccessApply)
+	actor, fail = a.Authenticate(ctx, "Bearer "+adminJWT, cfgauth.AccessApply)
 	if fail != nil || actor.Type != "jwt" || actor.Subject != "user-123" || actor.IssuerName != "auth0" {
 		t.Fatalf("expected jwt apply, got actor=%+v fail=%+v", actor, fail)
 	}
@@ -99,10 +103,10 @@ issuers:
 		"exp":                        now + 300,
 		"https://acme.example/roles": []string{"platform-reader"},
 	})
-	if _, fail := a.Authenticate(ctx, "Bearer "+readerJWT, config.AccessRead); fail != nil {
+	if _, fail := a.Authenticate(ctx, "Bearer "+readerJWT, cfgauth.AccessRead); fail != nil {
 		t.Fatalf("reader should pass read, got %+v", fail)
 	}
-	if _, fail := a.Authenticate(ctx, "Bearer "+readerJWT, config.AccessApply); fail == nil || fail.Kind != FailureForbidden || fail.Reason != "insufficient_access" {
+	if _, fail := a.Authenticate(ctx, "Bearer "+readerJWT, cfgauth.AccessApply); fail == nil || fail.Kind != FailureForbidden || fail.Reason != "insufficient_access" {
 		t.Fatalf("reader must fail apply with insufficient_access, got %+v", fail)
 	}
 
@@ -115,7 +119,7 @@ issuers:
 		"exp":                        now + 7200,
 		"https://acme.example/roles": []string{"platform-admin"},
 	})
-	if _, fail := a.Authenticate(ctx, "Bearer "+longJWT, config.AccessRead); fail == nil || fail.Reason != "token_lifetime_exceeded" {
+	if _, fail := a.Authenticate(ctx, "Bearer "+longJWT, cfgauth.AccessRead); fail == nil || fail.Reason != "token_lifetime_exceeded" {
 		t.Fatalf("expected token_lifetime_exceeded, got %+v", fail)
 	}
 
@@ -128,7 +132,7 @@ issuers:
 		"exp":                        now + 300,
 		"https://acme.example/roles": []string{"platform-admin"},
 	})
-	if _, fail := a.Authenticate(ctx, "Bearer "+badAudJWT, config.AccessRead); fail == nil || fail.Reason != "invalid_audience" {
+	if _, fail := a.Authenticate(ctx, "Bearer "+badAudJWT, cfgauth.AccessRead); fail == nil || fail.Reason != "invalid_audience" {
 		t.Fatalf("expected invalid_audience, got %+v", fail)
 	}
 
@@ -140,7 +144,78 @@ issuers:
 	payload, _ := json.Marshal(map[string]any{"iss": "https://acme.us.auth0.com/", "aud": "plat5-control-plane", "sub": "x", "exp": now + 300})
 	hsObj, _ := hsSigner.Sign(payload)
 	hsTok, _ := hsObj.CompactSerialize()
-	if _, fail := a.Authenticate(ctx, "Bearer "+hsTok, config.AccessRead); fail == nil || fail.Reason != "invalid_algorithm" {
+	if _, fail := a.Authenticate(ctx, "Bearer "+hsTok, cfgauth.AccessRead); fail == nil || fail.Reason != "invalid_algorithm" {
 		t.Fatalf("expected invalid_algorithm for HS256, got %+v", fail)
+	}
+}
+
+func TestOIDCDiscoveryHardeningEmptyJWKSAndSingleflight(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubJWK := jose.JSONWebKey{Key: &priv.PublicKey, KeyID: "k1", Algorithm: string(jose.ES256), Use: "sig"}
+	jwksBytes, _ := json.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{pubJWK}})
+
+	// 1. Issuer mismatch in discovery document is rejected.
+	badIssSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer":   "https://wrong.issuer",
+			"jwks_uri": "https://wrong.issuer/jwks",
+		})
+	}))
+	defer badIssSrv.Close()
+	j1 := newIssuerJWKS("bad-iss", badIssSrv.URL, "")
+	if _, err := j1.discoverJWKSURI(context.Background()); err == nil {
+		t.Fatal("expected discovery issuer mismatch error")
+	}
+
+	// 2. Redirect on discovery is refused.
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://evil.example/jwks", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	j2 := newIssuerJWKS("redir", redirSrv.URL, "")
+	if _, err := j2.discoverJWKSURI(context.Background()); err == nil {
+		t.Fatal("expected discovery redirect refusal")
+	}
+
+	// 3. Singleflight coalesces concurrent refreshes and empty JWKS does NOT wipe working cache.
+	var calls atomic.Int32
+	var returnEmpty atomic.Bool
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		time.Sleep(25 * time.Millisecond)
+		if returnEmpty.Load() {
+			_, _ = w.Write([]byte(`{"keys":[]}`))
+			return
+		}
+		_, _ = w.Write(jwksBytes)
+	}))
+	defer jwksSrv.Close()
+
+	j3 := newIssuerJWKS("sf", jwksSrv.URL, jwksSrv.URL)
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := j3.get(context.Background()); err != nil {
+				t.Errorf("get failed: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if calls.Load() != 1 {
+		t.Fatalf("expected singleflight to coalesce 6 callers into 1 fetch, got %d", calls.Load())
+	}
+
+	// Empty JWKS response fails AND preserves previously cached keys.
+	returnEmpty.Store(true)
+	if _, err := j3.refreshCoalesced(context.Background()); err == nil {
+		t.Fatal("expected empty JWKS to error")
+	}
+	if !j3.isReady() {
+		t.Fatal("empty JWKS must not wipe previously cached keyset")
 	}
 }

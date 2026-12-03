@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/plat5dev/plat5/identity/access"
 	"github.com/plat5dev/plat5/identity/errors"
 	"github.com/plat5dev/plat5/identity/feed"
 	"github.com/plat5dev/plat5/identity/internal/dbx"
@@ -27,6 +28,7 @@ const (
 
 	minInviteExpiry = 60 * time.Second
 	maxInviteExpiry = 30 * 24 * time.Hour
+	maxInviteGrants = 50
 )
 
 // DefaultInviteExpiry is how long a token works when expires_in is omitted.
@@ -161,6 +163,26 @@ func (s *Store) CreateInvite(ctx context.Context, snap *feed.Snapshot, rootID st
 		if err != nil {
 			return nil, op.Reject(err)
 		}
+		if caller := access.CallerFromContext(ctx); caller.Active() && !snap.ExternalAuthz() {
+			perNode := map[string][]string{}
+			if role != nil {
+				perms, err := access.RolePermissionsTx(ctx, w.tx, snap, root.ID, *role)
+				if err != nil {
+					return nil, op.Fail(err)
+				}
+				perNode[root.ID] = append(perNode[root.ID], perms...)
+			}
+			for _, g := range grants {
+				perms, err := access.RolePermissionsTx(ctx, w.tx, snap, root.ID, g.Role)
+				if err != nil {
+					return nil, op.Fail(err)
+				}
+				perNode[g.NodeID] = append(perNode[g.NodeID], perms...)
+			}
+			if err := access.CheckNodePermissionMapTx(ctx, w.tx, snap, perNode, caller, s.now().UTC()); err != nil {
+				return nil, op.Expected("forbidden", err)
+			}
+		}
 	}
 	grantsJSON, err := json.Marshal(grants)
 	if err != nil {
@@ -201,26 +223,31 @@ func MaxUsesError() error {
 	return errors.FieldError("max_uses", "Max uses must be a number of at least 1, or null for unlimited.")
 }
 
-// checkGrants checks an invite's grants: each on a distinct live node below
-// root, with a role bindable there.
+// checkGrants checks an invite's grants: at most maxInviteGrants, each on a
+// distinct live node below root, with a role bindable there.
 func (s *Store) checkGrants(ctx context.Context, w *write, snap *feed.Snapshot, root *nodes.Node, in []Grant) ([]Grant, error) {
 	out := []Grant{}
 	if len(in) == 0 {
 		return out, nil
 	}
+	if len(in) > maxInviteGrants {
+		return nil, errors.FieldError("grants", fmt.Sprintf("At most %d grants are allowed.", maxInviteGrants))
+	}
 	seen := map[string]bool{}
 	for i, g := range in {
 		field := fmt.Sprintf("grants[%d]", i)
-		badNode := errors.FieldError(field+".node_id", errors.FallbackValidation)
-		if !id.Valid(g.NodeID) || seen[g.NodeID] {
-			return nil, badNode
+		if !id.Valid(g.NodeID) {
+			return nil, errors.FieldError(field+".node_id", "Must be a valid node id.")
+		}
+		if seen[g.NodeID] {
+			return nil, errors.FieldError(field+".node_id", "Duplicate node_id in grants.")
 		}
 		var kind string
 		err := w.tx.QueryRow(ctx, `
 			SELECT kind FROM nodes WHERE id = $1 AND root_id = $2 AND id <> $2 AND status = 'active'
 		`, g.NodeID, root.ID).Scan(&kind)
 		if dbx.IsNoRows(err) {
-			return nil, badNode
+			return nil, errors.FieldError(field+".node_id", "Must name an active node below this root.")
 		}
 		if err != nil {
 			return nil, err
@@ -399,6 +426,41 @@ func (s *Store) Redeem(ctx context.Context, snap *feed.Snapshot, userID, token s
 		}
 	}
 
+	// Re-validate invite role and live grant roles against current config and
+	// custom_roles before mutating membership so stale/removed roles fail cleanly.
+	var liveGrants []Grant
+	if snap.ManagesRoles() {
+		if inv.Role != nil && *inv.Role != "" {
+			if err := rbac.CheckRoleTx(ctx, w.tx, snap, root.ID, *inv.Role, root.Kind, "role"); err != nil {
+				if _, isAPI := err.(*errors.ApiError); isAPI {
+					return nil, op.Expected("role invalid", errors.InviteNotRedeemableError(
+						"This invite references a role that is no longer valid.", "role_invalid"))
+				}
+				return nil, op.Fail(err)
+			}
+		}
+		for _, g := range inv.Grants {
+			var childKind string
+			err := w.tx.QueryRow(ctx, `
+				SELECT kind FROM nodes WHERE id = $1 AND root_id = $2 AND status = 'active'
+			`, g.NodeID, root.ID).Scan(&childKind)
+			if dbx.IsNoRows(err) {
+				continue
+			}
+			if err != nil {
+				return nil, op.Fail(err)
+			}
+			if err := rbac.CheckRoleTx(ctx, w.tx, snap, root.ID, g.Role, childKind, "role"); err != nil {
+				if _, isAPI := err.(*errors.ApiError); isAPI {
+					return nil, op.Expected("role invalid", errors.InviteNotRedeemableError(
+						"This invite references a role that is no longer valid.", "role_invalid"))
+				}
+				return nil, op.Fail(err)
+			}
+			liveGrants = append(liveGrants, g)
+		}
+	}
+
 	out := &Redeemed{Node: root}
 	var memberSuspended bool
 	err = w.tx.QueryRow(ctx, `
@@ -433,14 +495,7 @@ func (s *Store) Redeem(ctx context.Context, snap *feed.Snapshot, userID, token s
 				w.invalidate(lifecycle.InvalidateMember(out.MemberID))
 			}
 		}
-		for _, g := range inv.Grants {
-			var live bool
-			if err := w.tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND status = 'active')`, g.NodeID).Scan(&live); err != nil {
-				return nil, op.Fail(err)
-			}
-			if !live {
-				continue
-			}
+		for _, g := range liveGrants {
 			b, err := rbac.BindIfNotHeldTx(ctx, w.tx, out.MemberID, g.NodeID, g.Role, now)
 			if err != nil {
 				return nil, op.Fail(err)

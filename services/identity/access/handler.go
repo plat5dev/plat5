@@ -53,12 +53,13 @@ func (h *Handler) MountAccess(r fiber.Router) {
 type AdmitRequest struct {
 	Credential *string `json:"credential"`
 	IdP        *struct {
-		Issuer  string              `json:"issuer"`
-		Subject string              `json:"subject"`
-		Name    *string             `json:"name"`
-		Email   *string             `json:"email"`
-		Scopes  *[]string           `json:"scopes"`
-		Claims  map[string][]string `json:"claims"`
+		Issuer      string              `json:"issuer"`
+		Subject     string              `json:"subject"`
+		Name        *string             `json:"name"`
+		Email       *string             `json:"email"`
+		EmailSynced bool                `json:"email_synced"`
+		Scopes      *[]string           `json:"scopes"`
+		Claims      map[string][]string `json:"claims"`
 	} `json:"idp"`
 	Chain []struct {
 		Kind string `json:"kind"`
@@ -90,13 +91,13 @@ type AdmitResponse struct {
 	CredentialPermissions *[]string   `json:"credential_permissions"`
 	RateLimitTier         *string     `json:"rate_limit_tier"`
 	ExpiresAt             *string     `json:"expires_at"`
-	InvalidationSeq       int64       `json:"invalidation_seq"`
+	InvalidationCursor    string      `json:"invalidation_cursor"`
 	ConfigRevision        int64       `json:"config_revision"`
 }
 
 func (h *Handler) Admit(c fiber.Ctx) error {
 	var req AdmitRequest
-	if err := httpx.Body(c, &req); err != nil {
+	if err := httpx.InternalBody(c, &req); err != nil {
 		return err
 	}
 	in := AdmitInput{
@@ -109,6 +110,7 @@ func (h *Handler) Admit(c fiber.Ctx) error {
 			Subject:      req.IdP.Subject,
 			Name:         req.IdP.Name,
 			Email:        req.IdP.Email,
+			EmailSynced:  req.IdP.EmailSynced,
 			PolicyClaims: req.IdP.Claims,
 		}
 		if req.IdP.Scopes != nil {
@@ -144,7 +146,7 @@ func admitResponse(a *Admitted) AdmitResponse {
 		CredentialPermissions: a.CredentialPermissions,
 		RateLimitTier:         a.RateLimitTier,
 		ExpiresAt:             httpx.FormatTimePtr(a.ExpiresAt),
-		InvalidationSeq:       a.InvalidationSeq,
+		InvalidationCursor:    a.InvalidationCursor.String(),
 		ConfigRevision:        a.ConfigRevision,
 	}
 	if out.AllowedCIDRs == nil {

@@ -1,6 +1,5 @@
 // Package feed is identity's copy of the deployment's config: the control
-// plane's GET /internal/identity (docs/reference/api/internal.md#control-plane-feeds),
-// swapped whole on each change.
+// plane's GET /internal/identity, swapped whole on each change.
 package feed
 
 import (
@@ -13,12 +12,19 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/plat5dev/plat5/identity/metrics"
 )
 
 const (
 	defaultDeletionGrace = 30 * 24 * time.Hour
 	maxDurationSecs      = 36_500 * 86_400 // 100 years, safely inside int64 ns (~292y)
 )
+
+// supportedFeatures lists every required_features capability this identity build implements (B-1).
+var supportedFeatures = map[string]bool{
+	"authorizer_require_roles": true,
+}
 
 // Authorizer is the deployment-wide external OpenID AuthZEN 1.0 PDP wiring
 // loaded from process environment (`AUTHORIZER_*`) plus snapshot policy
@@ -46,7 +52,6 @@ type Snapshot struct {
 	RateLimitTiers map[string]bool
 	Authorizer     *Authorizer
 
-	// Precomputed role-binding indices built once via ensureRoleIndices().
 	roleIdxOnce   sync.Once
 	bindableKinds []string
 	bindableRoles []string
@@ -64,20 +69,14 @@ func (s *Snapshot) ensureRoleIndices() {
 	s.roleIdxOnce.Do(s.rebuildRoleIndices)
 }
 
-// ExternalAuthz reports whether the deployment delegates authorization
-// decisions to an external AuthZEN 1.0 PDP.
 func (s *Snapshot) ExternalAuthz() bool {
 	return s != nil && s.Authorizer != nil
 }
 
-// ManagesRoles reports whether Plat5 stores and manages roles, bindings,
-// groups, and creator_role.
 func (s *Snapshot) ManagesRoles() bool {
 	return s != nil && len(s.Roles) > 0
 }
 
-// BindablePairs returns precomputed parallel (kind, role) arrays for every
-// predefined role in snap that can be bound at a kind.
 func (s *Snapshot) BindablePairs() (kinds, roles []string) {
 	if s == nil {
 		return []string{}, []string{}
@@ -89,8 +88,6 @@ func (s *Snapshot) BindablePairs() (kinds, roles []string) {
 	return s.bindableKinds, s.bindableRoles
 }
 
-// GrantingPairs returns precomputed parallel (kind, role) arrays for every
-// predefined role in snap that grants permission (directly, via includes, or "*").
 func (s *Snapshot) GrantingPairs(permission string) (kinds, roles []string) {
 	if s == nil {
 		return []string{}, []string{}
@@ -151,16 +148,12 @@ func (s *Snapshot) rebuildRoleIndices() {
 	s.grantByPerm = byPerm
 }
 
-// PermissionMeta describes one entry in the deployment's permission catalog
-// for custom roles.
 type PermissionMeta struct {
 	Description string
 	BindableAt  []string
 	Assignable  bool
 }
 
-// PermissionCatalog returns the snapshot's permission catalog served by the
-// control plane.
 func (s *Snapshot) PermissionCatalog() map[string]PermissionMeta {
 	if s == nil || len(s.Permissions) == 0 {
 		return map[string]PermissionMeta{}
@@ -168,20 +161,15 @@ func (s *Snapshot) PermissionCatalog() map[string]PermissionMeta {
 	return s.Permissions
 }
 
-// Role is one entry of the roles document (docs/reference/config/roles.md).
 type Role struct {
-	Slug        string
-	DisplayName string
-	Description string
-	// Permissions is what the role grants, its includes resolved, sorted, with
-	// * as written (empty when authorizer is configured).
-	Permissions []string
-	// ExpandedRoles is the transitive closure of {Slug} ∪ includes, sorted.
+	Slug          string
+	DisplayName   string
+	Description   string
+	Permissions   []string
 	ExpandedRoles []string
 	BindableAt    []string
 }
 
-// BindableAtKind is whether r can be bound at a node of kind.
 func (r Role) BindableAtKind(kind string) bool {
 	for _, k := range r.BindableAt {
 		if k == kind {
@@ -191,13 +179,11 @@ func (r Role) BindableAtKind(kind string) bool {
 	return false
 }
 
-// Role looks a role up by slug.
 func (s *Snapshot) Role(slug string) (Role, bool) {
 	r, ok := s.Roles[slug]
 	return r, ok
 }
 
-// RoleSlugs is the role slugs, sorted.
 func (s *Snapshot) RoleSlugs() []string {
 	out := make([]string, 0, len(s.Roles))
 	for slug := range s.Roles {
@@ -207,25 +193,18 @@ func (s *Snapshot) RoleSlugs() []string {
 	return out
 }
 
-// Kind is one level of the tree (docs/reference/config/kinds.md).
 type Kind struct {
-	Name   string
-	Parent string // empty for a root
-	// ListPermission is what shows a node of this kind in a filtered list
-	// (docs/concepts/access.md#lists).
+	Name           string
+	Parent         string
 	ListPermission string
-	// BindCreator is whether creating a node of this kind gives its creator
-	// creator_role on it in built-in RBAC mode (docs/concepts/access.md#assigning).
-	BindCreator bool
+	BindCreator    bool
 }
 
-// Kind looks a kind up by name.
 func (s *Snapshot) Kind(name string) (Kind, bool) {
 	k, ok := s.Kinds[name]
 	return k, ok
 }
 
-// IsRoot is whether nodes of k have no parent.
 func (k Kind) IsRoot() bool {
 	return k.Parent == ""
 }
@@ -244,8 +223,7 @@ type wireAuthorizer struct {
 type wireKind struct {
 	Parent         string `json:"parent"`
 	ListPermission string `json:"list_permission"`
-	// BindCreator is sent only when off: missing is on.
-	BindCreator *bool `json:"bind_creator"`
+	BindCreator    *bool  `json:"bind_creator"`
 }
 
 type wireRole struct {
@@ -268,6 +246,7 @@ type wireCustomRoles struct {
 
 type wireSnapshot struct {
 	Revision          int64                         `json:"revision"`
+	RequiredFeatures  []string                      `json:"required_features"`
 	DeletionGrace     string                        `json:"deletion_grace"`
 	ReservedSlugs     []string                      `json:"reserved_slugs"`
 	PolicyClaims      []string                      `json:"policy_claims"`
@@ -287,12 +266,15 @@ func Parse(body []byte) (*Snapshot, error) {
 
 // ParseWithAuthorizer reads a feed body and resolves optional external
 // authorizer mode against the process-environment PDP wiring (AUTHORIZER_*).
-// The control plane validated the config at apply; this refuses only what
-// identity can't work with, so a bad snapshot is skipped and the current one kept.
 func ParseWithAuthorizer(body []byte, envAuthz *Authorizer) (*Snapshot, error) {
 	var w wireSnapshot
 	if err := json.Unmarshal(body, &w); err != nil {
 		return nil, err
+	}
+	for _, feat := range w.RequiredFeatures {
+		if !supportedFeatures[feat] {
+			return nil, fmt.Errorf("required_features: unsupported feature %q; upgrade identity before activating this revision", feat)
+		}
 	}
 	grace := defaultDeletionGrace
 	if w.DeletionGrace != "" {
@@ -376,6 +358,18 @@ func ParseWithAuthorizer(body []byte, envAuthz *Authorizer) (*Snapshot, error) {
 			return nil, fmt.Errorf("kinds.%s.parent: no kind %q", name, k.Parent)
 		}
 	}
+	// Reject cycles in kind parent chains so recursive tree walks always terminate.
+	for name := range s.Kinds {
+		visited := map[string]bool{name: true}
+		cur := s.Kinds[name]
+		for !cur.IsRoot() {
+			if visited[cur.Parent] {
+				return nil, fmt.Errorf("kinds.%s.parent: cycle detected involving %q", name, cur.Parent)
+			}
+			visited[cur.Parent] = true
+			cur = s.Kinds[cur.Parent]
+		}
+	}
 	if s.Authorizer != nil {
 		if w.CustomRoles != nil || len(w.PermissionCatalog) > 0 {
 			return nil, fmt.Errorf("authorizer: cannot be combined with custom_roles or permission_catalog")
@@ -423,8 +417,6 @@ func ParseWithAuthorizer(body []byte, envAuthz *Authorizer) (*Snapshot, error) {
 	return s, nil
 }
 
-// resolveRoles reads the roles document with each role's includes resolved,
-// transitively, into both its permissions and ExpandedRoles (docs/reference/config/roles.md).
 func resolveRoles(wire map[string]wireRole) (map[string]Role, error) {
 	out := make(map[string]Role, len(wire))
 	for slug, wr := range wire {
@@ -475,8 +467,6 @@ func resolveRoles(wire map[string]wireRole) (map[string]Role, error) {
 	return out, nil
 }
 
-// ParseDuration reads the config's duration form: a positive whole number and
-// s, m, h or d, capped at 36500d so Go's int64 time.Duration cannot overflow.
 func ParseDuration(v string) (time.Duration, error) {
 	m := durationRe.FindStringSubmatch(v)
 	if m == nil {
@@ -500,7 +490,6 @@ type Source struct {
 	changed chan struct{}
 }
 
-// Static is a Source that holds s, for tests.
 func Static(s *Snapshot) *Source {
 	src := &Source{}
 	src.Store(s)
@@ -512,6 +501,7 @@ func (src *Source) Store(s *Snapshot) {
 		return
 	}
 	src.cur.Store(s)
+	metrics.SetConfigRevision(s.Revision)
 	src.mu.Lock()
 	if src.changed != nil {
 		close(src.changed)
@@ -520,7 +510,6 @@ func (src *Source) Store(s *Snapshot) {
 	src.mu.Unlock()
 }
 
-// Changed returns a channel closed the next time Store updates the snapshot.
 func (src *Source) Changed() <-chan struct{} {
 	src.mu.Lock()
 	defer src.mu.Unlock()
@@ -530,17 +519,14 @@ func (src *Source) Changed() <-chan struct{} {
 	return src.changed
 }
 
-// Current is the snapshot in use, or nil before the first.
 func (src *Source) Current() *Snapshot {
 	return src.cur.Load()
 }
 
-// Loaded is whether identity has a config to serve with.
 func (src *Source) Loaded() bool {
 	return src.cur.Load() != nil
 }
 
-// Revision is the current snapshot's revision, or 0 before the first load.
 func (src *Source) Revision() int64 {
 	if s := src.cur.Load(); s != nil {
 		return s.Revision

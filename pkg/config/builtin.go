@@ -139,8 +139,15 @@ func generateBuiltinTemplates(c *Config, serviceName string) []builtinRouteTempl
 		// Layer A self-membership & self-service member keys (root kinds only, always live).
 		if k.Root() {
 			add("/membership", prefix+"/members/{member.id}", "GET", reqAnyMember())
-			add("/membership", prefix+"/members/{member.id}", "DELETE", reqAnyMember())
 			out = append(out,
+				builtinRouteTemplate{
+					scope:       kName,
+					path:        "/membership",
+					upstream:    prefix + "/members/{member.id}",
+					method:      "DELETE",
+					permissions: reqAnyMember(),
+					requireJWT:  true,
+				},
 				builtinRouteTemplate{
 					scope:       kName,
 					path:        "/membership/keys",
@@ -221,7 +228,14 @@ func generateBuiltinTemplates(c *Config, serviceName string) []builtinRouteTempl
 			}
 
 			add("/security-policy", "", "GET", readPerm)
-			add("/security-policy", "", "PATCH", writePerm)
+			out = append(out, builtinRouteTemplate{
+				scope:       kName,
+				path:        "/security-policy",
+				upstream:    prefix + "/security-policy",
+				method:      "PATCH",
+				permissions: writePerm,
+				requireJWT:  true,
+			})
 			add("/members", "", "GET", readPerm)
 			out = append(out, builtinRouteTemplate{
 				scope:       kName,

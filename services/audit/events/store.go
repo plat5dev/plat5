@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -19,16 +20,22 @@ import (
 	"github.com/plat5dev/plat5/audit/internal/dbx"
 	"github.com/plat5dev/plat5/audit/internal/id"
 	"github.com/plat5dev/plat5/audit/metrics"
+	"github.com/plat5dev/plat5/internal/svc/feedhead"
 )
 
-var (
-	ErrNotFound = stderrors.New("not found")
+const (
+	partitionTimeout      = 30 * time.Second
+	sweeperLockSpace      = int32(0x706c6173) // "plas"
+	defaultSweepBatchSize = 500
+	maxSweepBatchesPerRun = 10
 )
+
+var ErrNotFound = stderrors.New("not found")
 
 type Store struct {
 	pool           *pgxpool.Pool
 	tracer         trace.Tracer
-	exportNotifier func(int64)
+	exportNotifier func()
 }
 
 func NewStore(pool *pgxpool.Pool) *Store {
@@ -38,8 +45,9 @@ func NewStore(pool *pgxpool.Pool) *Store {
 	}
 }
 
-// WithExportNotifier registers a callback invoked after a finalized event commits.
-func (s *Store) WithExportNotifier(fn func(int64)) {
+// WithExportNotifier registers a callback invoked after a finalized event commits
+// to coalesce an immediate export-head poll.
+func (s *Store) WithExportNotifier(fn func()) {
 	s.exportNotifier = fn
 }
 
@@ -116,35 +124,26 @@ func (s *Store) CreateIntent(parentCtx context.Context, in *Intent, final *Outco
 	}
 	eventID := id.NewAt(in.OccurredAt)
 
-	insert := func(insertCtx context.Context) (bool, int64, error) {
+	insert := func(insertCtx context.Context) (bool, error) {
 		tx, err := s.pool.Begin(insertCtx)
 		if err != nil {
-			return false, 0, err
+			return false, err
 		}
 		defer tx.Rollback(insertCtx)
-		// Single-write final events (gateway refusals, async mode) serialize on
-		// export_seq so finalized_seq values commit in strictly monotonic order.
-		finalizedExpr := "NULL"
-		if final != nil {
-			if _, err := tx.Exec(insertCtx, `SELECT pg_advisory_xact_lock(hashtext('audit.export_seq'))`); err != nil {
-				return false, 0, err
-			}
-			finalizedExpr = "nextval('export_seq')"
-		}
-		// request_id alone is the gateway dedupe. The unique index has
-		// occurred_at too (the partition key), so check request_id within a
-		// ±1 day window (pruning to 1-2 monthly partitions) and let the partial
-		// unique index catch two identical intents racing.
-		var seq *int64
+
+		// finalized_xid and finalized_seq are assigned automatically inside the
+		// SECURITY DEFINER BEFORE INSERT trigger when outcome <> 'pending', with
+		// zero global advisory locks (P4-1).
+		var insertedID string
 		err = tx.QueryRow(insertCtx, `
 			INSERT INTO audit_events (id, occurred_at, source, request_id, idempotency_key, action,
 				root_id, nodes, actor_type, actor_member_id, actor_user_id,
 				actor_auth_type, actor_key_id, actor_ref, service, method, route, params, ip, user_agent,
-				outcome, status, details, created_id, named_node_ids, named_member_id, finalized_seq)
+				outcome, status, details, created_id, named_node_ids, named_member_id)
 			SELECT $1::text, $2::timestamptz, 'gateway', $3::text, NULL, $4::text,
 				$5::text, $6::jsonb, $7::text, $8::text, $9::text,
 				$10::text, $11::text, $12::text, $13::text, $14::text, $15::text, $16::jsonb, $17::text, $18::text,
-				$19::text, $20::integer, $21::jsonb, $22::text, $23::text[], $24::text, `+finalizedExpr+`
+				$19::text, $20::integer, $21::jsonb, $22::text, $23::text[], $24::text
 			WHERE NOT EXISTS (
 				SELECT 1 FROM audit_events
 				WHERE source = 'gateway'
@@ -153,48 +152,40 @@ func (s *Store) CreateIntent(parentCtx context.Context, in *Intent, final *Outco
 				  AND occurred_at <= $2::timestamptz + interval '1 day'
 			)
 			ON CONFLICT DO NOTHING
-			RETURNING finalized_seq
+			RETURNING id
 		`, eventID, in.OccurredAt, reqID, in.Action,
 			in.RootID, string(nodes), actorType, in.Actor.MemberID, in.Actor.UserID,
 			in.Actor.AuthType, in.Actor.KeyID, in.Actor.Ref, in.Service, in.Method, in.Route, string(params), in.IP, in.UserAgent,
-			outcome, status, details, createdID, namedNodes, namedMemberID).Scan(&seq)
+			outcome, status, details, createdID, namedNodes, namedMemberID).Scan(&insertedID)
 		if dbx.IsNoRows(err) {
-			return false, 0, nil
+			return false, nil
 		}
 		if err != nil {
-			return false, 0, err
+			return false, err
 		}
 		if err := addLogs(insertCtx, tx, logs, eventID, in.OccurredAt); err != nil {
-			return false, 0, err
+			return false, err
 		}
 		if err := tx.Commit(insertCtx); err != nil {
-			return false, 0, err
+			return false, err
 		}
-		var finalized int64
-		if seq != nil {
-			finalized = *seq
-		}
-		return true, finalized, nil
+		return true, nil
 	}
 
-	var finalized int64
-	created, finalized, err = insert(ctx)
+	created, err = insert(ctx)
 	if isNoPartition(err) {
-		// Maintenance runs ahead of the clock; this is a boot or skew race.
-		// Detach from CreateIntent's 5s deadline so EnsurePartitions gets its full partitionTimeout,
-		// then retry the insert with a fresh timeout so DDL duration doesn't starve the retry.
 		if err := s.EnsurePartitions(context.WithoutCancel(ctx), in.OccurredAt, in.OccurredAt); err != nil {
 			return false, op.Fail(err)
 		}
 		retryCtx, retryCancel := context.WithTimeout(parentCtx, dbx.DefaultTimeout)
 		defer retryCancel()
-		created, finalized, err = insert(retryCtx)
+		created, err = insert(retryCtx)
 	}
 	if err != nil {
 		return false, op.Fail(err)
 	}
-	if created && finalized > 0 && s.exportNotifier != nil {
-		s.exportNotifier(finalized)
+	if created && final != nil && s.exportNotifier != nil {
+		s.exportNotifier()
 	}
 	op.OK("")
 	return created, nil
@@ -247,25 +238,38 @@ func (s *Store) RecordServiceEvent(parentCtx context.Context, in *Intent, out *O
 	}
 	newID := id.NewAt(in.OccurredAt)
 
-	insert := func(insertCtx context.Context) (string, bool, int64, error) {
+	lookupExisting := func(qCtx context.Context, q interface {
+		QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	}) (string, error) {
+		var existingID string
+		err := q.QueryRow(qCtx, `
+			SELECT id FROM audit_events
+			WHERE source = 'service'
+			  AND idempotency_key = $1::text
+			  AND occurred_at >= $2::timestamptz - interval '1 day'
+			  AND occurred_at <= $2::timestamptz + interval '1 day'
+			LIMIT 1
+		`, idemKey, in.OccurredAt).Scan(&existingID)
+		return existingID, err
+	}
+
+	insert := func(insertCtx context.Context) (string, bool, error) {
 		tx, err := s.pool.Begin(insertCtx)
 		if err != nil {
-			return "", false, 0, err
+			return "", false, err
 		}
 		defer tx.Rollback(insertCtx)
-		if _, err := tx.Exec(insertCtx, `SELECT pg_advisory_xact_lock(hashtext('audit.export_seq'))`); err != nil {
-			return "", false, 0, err
-		}
-		var finalizedSeq int64
+
+		var insertedID string
 		err = tx.QueryRow(insertCtx, `
 			INSERT INTO audit_events (id, occurred_at, source, request_id, idempotency_key, action,
 				root_id, nodes, actor_type, actor_member_id, actor_user_id,
 				actor_auth_type, actor_key_id, actor_ref, service, method, route, params, ip, user_agent,
-				outcome, status, details, created_id, named_node_ids, named_member_id, finalized_seq)
+				outcome, status, details, created_id, named_node_ids, named_member_id)
 			SELECT $1::text, $2::timestamptz, 'service', $3::text, $4::text, $5::text,
 				$6::text, $7::jsonb, $8::text, $9::text, $10::text,
 				$11::text, $12::text, $13::text, $14::text, $15::text, $16::text, $17::jsonb, $18::text, $19::text,
-				$20::text, NULL, $21::jsonb, $22::text, $23::text[], $24::text, nextval('export_seq')
+				$20::text, NULL, $21::jsonb, $22::text, $23::text[], $24::text
 			WHERE NOT EXISTS (
 				SELECT 1 FROM audit_events
 				WHERE source = 'service'
@@ -274,57 +278,75 @@ func (s *Store) RecordServiceEvent(parentCtx context.Context, in *Intent, out *O
 				  AND occurred_at <= $2::timestamptz + interval '1 day'
 			)
 			ON CONFLICT DO NOTHING
-			RETURNING finalized_seq
+			RETURNING id
 		`, newID, in.OccurredAt, in.RequestID, idemKey, in.Action,
 			in.RootID, string(nodes), in.Actor.Type, in.Actor.MemberID, in.Actor.UserID,
 			in.Actor.AuthType, in.Actor.KeyID, in.Actor.Ref, in.Service, in.Method, in.Route, string(params), in.IP, in.UserAgent,
-			out.Outcome, details, out.CreatedID, namedNodes, namedMemberID).Scan(&finalizedSeq)
+			out.Outcome, details, out.CreatedID, namedNodes, namedMemberID).Scan(&insertedID)
 		if dbx.IsNoRows(err) {
-			var existingID string
-			lookupErr := tx.QueryRow(insertCtx, `
-				SELECT id FROM audit_events
-				WHERE source = 'service'
-				  AND idempotency_key = $1::text
-				  AND occurred_at >= $2::timestamptz - interval '1 day'
-				  AND occurred_at <= $2::timestamptz + interval '1 day'
-				LIMIT 1
-			`, idemKey, in.OccurredAt).Scan(&existingID)
-			if lookupErr != nil && !dbx.IsNoRows(lookupErr) {
-				return "", false, 0, lookupErr
+			existingID, lookupErr := lookupExisting(insertCtx, tx)
+			if lookupErr == nil && existingID != "" {
+				return existingID, false, nil
 			}
-			return existingID, false, 0, nil
+			if lookupErr != nil && !dbx.IsNoRows(lookupErr) {
+				return "", false, lookupErr
+			}
+			// A concurrent transaction conflicted and either committed after our
+			// snapshot or rolled back. Roll back this tx and re-check on a fresh snapshot.
+			_ = tx.Rollback(insertCtx)
+			existingID, lookupErr = lookupExisting(insertCtx, s.pool)
+			if lookupErr == nil && existingID != "" {
+				return existingID, false, nil
+			}
+			if lookupErr != nil && !dbx.IsNoRows(lookupErr) {
+				return "", false, lookupErr
+			}
+			return "", false, errRaceUnresolved
 		}
 		if err != nil {
-			return "", false, 0, err
+			return "", false, err
 		}
 		if err := addLogs(insertCtx, tx, logs, newID, in.OccurredAt); err != nil {
-			return "", false, 0, err
+			return "", false, err
 		}
 		if err := tx.Commit(insertCtx); err != nil {
-			return "", false, 0, err
+			return "", false, err
 		}
-		return newID, true, finalizedSeq, nil
+		return newID, true, nil
 	}
 
-	var finalized int64
-	eventID, created, finalized, err = insert(ctx)
+	attempt := func(runCtx context.Context) (string, bool, error) {
+		idOut, isNew, runErr := insert(runCtx)
+		if stderrors.Is(runErr, errRaceUnresolved) {
+			// Concurrent racer rolled back; retry the insert once.
+			idOut, isNew, runErr = insert(runCtx)
+		}
+		return idOut, isNew, runErr
+	}
+
+	eventID, created, err = attempt(ctx)
 	if isNoPartition(err) {
 		if err := s.EnsurePartitions(context.WithoutCancel(ctx), in.OccurredAt, in.OccurredAt); err != nil {
 			return "", false, op.Fail(err)
 		}
 		retryCtx, retryCancel := context.WithTimeout(parentCtx, dbx.DefaultTimeout)
 		defer retryCancel()
-		eventID, created, finalized, err = insert(retryCtx)
+		eventID, created, err = attempt(retryCtx)
 	}
 	if err != nil {
 		return "", false, op.Fail(err)
 	}
-	if created && finalized > 0 && s.exportNotifier != nil {
-		s.exportNotifier(finalized)
+	if eventID == "" {
+		return "", false, op.Fail(fmt.Errorf("service event idempotency_key %q resolved to empty id", idemKey))
+	}
+	if created && s.exportNotifier != nil {
+		s.exportNotifier()
 	}
 	op.OK("")
 	return eventID, created, nil
 }
+
+var errRaceUnresolved = stderrors.New("concurrent service event conflict unresolved")
 
 // addLogs puts the event in each log. Empty keys are ignored; a log it's
 // already in is kept.
@@ -368,19 +390,13 @@ func (s *Store) ApplyOutcome(ctx context.Context, requestID string, out *Outcome
 	}
 	defer tx.Rollback(ctx)
 
-	// Serialize finalization on export_seq so finalized_seq values commit in
-	// strictly monotonic order for GET /internal/events readers.
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('audit.export_seq'))`); err != nil {
-		return "", op.Fail(err)
-	}
-
 	// Only a user route's event names nodes. A tree route's event is in its
 	// chain's logs, and named nodes sent for it are ignored. When the caller
 	// sends occurred_at, include it so Postgres prunes to a single partition.
+	// finalized_xid and finalized_seq are trigger-assigned (no global lock).
 	var eventID string
 	var at time.Time
 	var stored []string
-	var finalizedSeq int64
 	updateArgs := []any{requestID, out.Outcome, out.Status, details, out.CreatedID, named, out.NamedMemberID}
 	occurredCond := ""
 	if out.EventOccurredAt != nil {
@@ -391,11 +407,10 @@ func (s *Store) ApplyOutcome(ctx context.Context, requestID string, out *Outcome
 		UPDATE audit_events
 		SET outcome = $2, status = $3, details = $4::jsonb, created_id = $5,
 			named_node_ids = CASE WHEN root_id IS NULL THEN $6::text[] ELSE '{}' END,
-			named_member_id = CASE WHEN root_id IS NULL THEN $7::text END,
-			finalized_seq = nextval('export_seq')
+			named_member_id = CASE WHEN root_id IS NULL THEN $7::text END
 		WHERE source = 'gateway' AND request_id = $1`+occurredCond+` AND outcome = 'pending'
-		RETURNING id, occurred_at, named_node_ids, finalized_seq
-	`, updateArgs...).Scan(&eventID, &at, &stored, &finalizedSeq)
+		RETURNING id, occurred_at, named_node_ids
+	`, updateArgs...).Scan(&eventID, &at, &stored)
 	if dbx.IsNoRows(err) {
 		var exists bool
 		existsArgs := []any{requestID}
@@ -431,11 +446,124 @@ func (s *Store) ApplyOutcome(ctx context.Context, requestID string, out *Outcome
 	if err := tx.Commit(ctx); err != nil {
 		return "", op.Fail(err)
 	}
-	if finalizedSeq > 0 && s.exportNotifier != nil {
-		s.exportNotifier(finalizedSeq)
+	if s.exportNotifier != nil {
+		s.exportNotifier()
 	}
 	op.OK("")
 	return metrics.OutcomeApplied, nil
+}
+
+// SweepStalePending finalizes abandoned pending gateway intents older than
+// olderThan to outcome='no_response' so WORM/SIEM export never misses crashed
+// gateway requests (P4-2). Uses a non-blocking per-schema session advisory lock
+// so only one replica sweeps at a time.
+func (s *Store) SweepStalePending(ctx context.Context, olderThan time.Duration, batchSize int) (int64, error) {
+	if olderThan <= 0 {
+		return 0, nil
+	}
+	if batchSize <= 0 {
+		batchSize = defaultSweepBatchSize
+	}
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "sweep_stale_pending", partitionTimeout)
+	defer cancel()
+	defer op.End()
+
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return 0, op.Fail(err)
+	}
+	defer conn.Release()
+
+	var locked bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1, hashtext(current_schema() || '.sweeper'))`, sweeperLockSpace).Scan(&locked); err != nil {
+		return 0, op.Fail(err)
+	}
+	if !locked {
+		op.OK("skipped")
+		return 0, nil
+	}
+	defer func() {
+		unlockCtx, unlockCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer unlockCancel()
+		if _, err := conn.Exec(unlockCtx, `SELECT pg_advisory_unlock($1, hashtext(current_schema() || '.sweeper'))`, sweeperLockSpace); err != nil {
+			_ = conn.Conn().Close(unlockCtx)
+		}
+	}()
+
+	cutoff := time.Now().UTC().Add(-olderThan)
+	var total int64
+	for range maxSweepBatchesPerRun {
+		tag, err := conn.Exec(ctx, `
+			WITH doomed AS (
+				SELECT id, occurred_at
+				FROM audit_events
+				WHERE outcome = 'pending'
+				  AND occurred_at < $1
+				ORDER BY occurred_at ASC
+				LIMIT $2
+				FOR UPDATE SKIP LOCKED
+			)
+			UPDATE audit_events e
+			SET outcome = 'no_response',
+				status = NULL
+			FROM doomed d
+			WHERE e.id = d.id AND e.occurred_at = d.occurred_at
+		`, cutoff, batchSize)
+		if err != nil {
+			return total, op.Fail(err)
+		}
+		n := tag.RowsAffected()
+		total += n
+		if n < int64(batchSize) {
+			break
+		}
+	}
+
+	var remaining int64
+	if err := conn.QueryRow(ctx, `SELECT COUNT(*) FROM audit_events WHERE outcome = 'pending' AND occurred_at < $1`, cutoff).Scan(&remaining); err != nil {
+		return total, op.Fail(err)
+	}
+	metrics.SetStalePending(remaining)
+	metrics.AddStalePendingFinalized(total)
+	if total > 0 && s.exportNotifier != nil {
+		s.exportNotifier()
+	}
+	op.OK("")
+	return total, nil
+}
+
+// RunPendingSweeper periodically finalizes abandoned pending intents until ctx ends.
+func (s *Store) RunPendingSweeper(ctx context.Context, timeout time.Duration, logger *slog.Logger) {
+	if timeout <= 0 {
+		return
+	}
+	interval := min(timeout/4, time.Minute)
+	if interval < 15*time.Second {
+		interval = max(timeout/2, time.Second)
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	sweepOnce := func() {
+		n, err := s.SweepStalePending(ctx, timeout, defaultSweepBatchSize)
+		if err != nil && ctx.Err() == nil && logger != nil {
+			logger.Error("stale pending audit sweep failed", "error_message", err.Error())
+			return
+		}
+		if n > 0 && logger != nil {
+			logger.Warn("finalized stale pending audit intents", "count", n, "timeout", timeout.String())
+		}
+	}
+
+	sweepOnce()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			sweepOnce()
+		}
+	}
 }
 
 // List returns one page of a log, newest first. In a node's log a user
@@ -455,7 +583,7 @@ func (s *Store) List(ctx context.Context, f Filter) ([]*Event, bool, error) {
 	add("k.log = ?", f.Log)
 	actor := "e.actor_member_id"
 	if f.NodeRead {
-		actor = "CASE WHEN e.root_id IS NULL THEN e.named_member_id ELSE e.actor_member_id END"
+		actor = "COALESCE(CASE WHEN e.root_id IS NULL THEN e.named_member_id END, e.actor_member_id)"
 	}
 	if f.StartingAfter != "" {
 		add("k.event_id < ?", f.StartingAfter)
@@ -521,7 +649,7 @@ func (s *Store) List(ctx context.Context, f Filter) ([]*Event, bool, error) {
 
 	var out []*Event
 	for rows.Next() {
-		e, err := scanEvent(rows)
+		e, err := scanEventRow(rows, false)
 		if err != nil {
 			return nil, false, op.Fail(err)
 		}
@@ -545,27 +673,103 @@ func (s *Store) List(ctx context.Context, f Filter) ([]*Event, bool, error) {
 	return out, hasMore, nil
 }
 
-// ExportHead returns the newest finalized_seq (0 when nothing has finalized).
-func (s *Store) ExportHead(ctx context.Context) (int64, error) {
+// ExportStatus returns the current visible export head and pruning watermark in
+// one consistent Postgres snapshot (P4-1, B-2).
+func (s *Store) ExportStatus(ctx context.Context) (ExportStatus, error) {
 	ctx, cancel := context.WithTimeout(ctx, dbx.DefaultTimeout)
 	defer cancel()
-	var head int64
-	err := s.pool.QueryRow(ctx, `SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM export_seq`).Scan(&head)
-	return head, err
+
+	var timeline string
+	var headXidStr, prunedXidStr string
+	var headSeq, prunedSeq int64
+	var prunedThrough *time.Time
+	err := s.pool.QueryRow(ctx, `
+		SELECT
+			s.timeline_id,
+			COALESCE(head.finalized_xid::text, '0'),
+			COALESCE(head.finalized_seq, 0),
+			s.pruned_through,
+			COALESCE(s.pruned_xid::text, '0'),
+			COALESCE(s.pruned_seq, 0)
+		FROM audit_export_state s
+		LEFT JOIN LATERAL (
+			SELECT idx.finalized_xid, idx.finalized_seq
+			FROM audit_export_index idx
+			WHERE idx.finalized_xid < pg_snapshot_xmin(pg_current_snapshot())
+			ORDER BY idx.finalized_xid DESC, idx.finalized_seq DESC
+			LIMIT 1
+		) head ON true
+		WHERE s.id = true
+	`).Scan(&timeline, &headXidStr, &headSeq, &prunedThrough, &prunedXidStr, &prunedSeq)
+	if err != nil {
+		return ExportStatus{}, err
+	}
+	headXid, err := strconv.ParseUint(headXidStr, 10, 64)
+	if err != nil {
+		return ExportStatus{}, fmt.Errorf("parse head finalized_xid %q: %w", headXidStr, err)
+	}
+	prunedXid, err := strconv.ParseUint(prunedXidStr, 10, 64)
+	if err != nil {
+		return ExportStatus{}, fmt.Errorf("parse pruned_xid %q: %w", prunedXidStr, err)
+	}
+	st := ExportStatus{
+		Head:          feedhead.Cursor{Timeline: timeline, Xid: headXid, Seq: headSeq},
+		PrunedThrough: prunedThrough,
+	}
+	if prunedXid > 0 || prunedSeq > 0 {
+		st.PrunedCursor = feedhead.Cursor{Timeline: timeline, Xid: prunedXid, Seq: prunedSeq}
+		if st.PrunedCursor.Compare(st.Head) > 0 {
+			st.Head = st.PrunedCursor
+		}
+	}
+	return st, nil
 }
 
-// Export returns one page of finalized events past after, ascending by
-// finalized_seq, for deployment-wide SIEM / WORM export (GET /internal/events).
-func (s *Store) Export(ctx context.Context, after int64, limit int) ([]*Event, bool, error) {
+// ExportHead returns the newest committed and universally visible export cursor.
+func (s *Store) ExportHead(ctx context.Context) (feedhead.Cursor, error) {
+	st, err := s.ExportStatus(ctx)
+	if err != nil {
+		return feedhead.Cursor{}, err
+	}
+	return st.Head, nil
+}
+
+// Export returns one page of universally visible finalized events past after,
+// ascending by (finalized_xid, finalized_seq), for deployment-wide SIEM / WORM
+// archival (GET /internal/events).
+func (s *Store) Export(ctx context.Context, after feedhead.Cursor, limit int) ([]*Event, bool, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "export_events", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
 
-	rows, err := s.pool.Query(ctx, `SELECT e.finalized_seq, `+eventColumns+`
-		FROM audit_events e
-		WHERE e.finalized_seq > $1
-		ORDER BY e.finalized_seq ASC
-		LIMIT $2`, after, limit+1)
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if after.IsZero() {
+		rows, err = s.pool.Query(ctx, `
+			SELECT s.timeline_id, idx.finalized_xid::text, idx.finalized_seq, `+eventColumns+`
+			FROM audit_export_state s
+			JOIN audit_export_index idx ON true
+			JOIN audit_events e ON e.id = idx.event_id AND e.occurred_at = idx.occurred_at
+			WHERE s.id = true
+			  AND idx.finalized_xid < pg_snapshot_xmin(pg_current_snapshot())
+			ORDER BY idx.finalized_xid ASC, idx.finalized_seq ASC
+			LIMIT $1
+		`, limit+1)
+	} else {
+		rows, err = s.pool.Query(ctx, `
+			SELECT s.timeline_id, idx.finalized_xid::text, idx.finalized_seq, `+eventColumns+`
+			FROM audit_export_state s
+			JOIN audit_export_index idx ON true
+			JOIN audit_events e ON e.id = idx.event_id AND e.occurred_at = idx.occurred_at
+			WHERE s.id = true
+			  AND idx.finalized_xid < pg_snapshot_xmin(pg_current_snapshot())
+			  AND (idx.finalized_xid, idx.finalized_seq) > ($1::xid8, $2::bigint)
+			ORDER BY idx.finalized_xid ASC, idx.finalized_seq ASC
+			LIMIT $3
+		`, strconv.FormatUint(after.Xid, 10), after.Seq, limit+1)
+	}
 	if err != nil {
 		return nil, false, op.Fail(err)
 	}
@@ -573,7 +777,7 @@ func (s *Store) Export(ctx context.Context, after int64, limit int) ([]*Event, b
 
 	var out []*Event
 	for rows.Next() {
-		e, err := scanExportEvent(rows)
+		e, err := scanEventRow(rows, true)
 		if err != nil {
 			return nil, false, op.Fail(err)
 		}
@@ -590,17 +794,32 @@ func (s *Store) Export(ctx context.Context, after int64, limit int) ([]*Event, b
 	return out, hasMore, nil
 }
 
-func scanExportEvent(row dbx.Scannable) (*Event, error) {
+func scanEventRow(row dbx.Scannable, withExportCursor bool) (*Event, error) {
 	var e Event
+	var timeline, xidStr string
 	var seq int64
 	var nodes, params, details []byte
-	if err := row.Scan(&seq, &e.ID, &e.OccurredAt, &e.Source, &e.RequestID, &e.IdempotencyKey, &e.Action,
+
+	dest := make([]any, 0, 29)
+	if withExportCursor {
+		dest = append(dest, &timeline, &xidStr, &seq)
+	}
+	dest = append(dest,
+		&e.ID, &e.OccurredAt, &e.Source, &e.RequestID, &e.IdempotencyKey, &e.Action,
 		&e.RootID, &nodes, &e.Actor.Type, &e.Actor.MemberID, &e.Actor.UserID,
 		&e.Actor.AuthType, &e.Actor.KeyID, &e.Actor.Ref, &e.Service, &e.Method, &e.Route, &params, &e.IP,
-		&e.UserAgent, &e.Outcome.Outcome, &e.Status, &details, &e.CreatedID, &e.NamedNodeIDs, &e.NamedMemberID); err != nil {
+		&e.UserAgent, &e.Outcome.Outcome, &e.Status, &details, &e.CreatedID, &e.NamedNodeIDs, &e.NamedMemberID,
+	)
+	if err := row.Scan(dest...); err != nil {
 		return nil, err
 	}
-	e.FinalizedSeq = &seq
+	if withExportCursor {
+		xid, err := strconv.ParseUint(xidStr, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("finalized_xid %q: %w", xidStr, err)
+		}
+		e.ExportCursor = feedhead.Cursor{Timeline: timeline, Xid: xid, Seq: seq}
+	}
 	e.OccurredAt = e.OccurredAt.UTC()
 	if err := json.Unmarshal(nodes, &e.Nodes); err != nil {
 		return nil, fmt.Errorf("nodes: %w", err)
@@ -613,30 +832,6 @@ func scanExportEvent(row dbx.Scannable) (*Event, error) {
 	}
 	return &e, nil
 }
-
-func scanEvent(row dbx.Scannable) (*Event, error) {
-	var e Event
-	var nodes, params, details []byte
-	if err := row.Scan(&e.ID, &e.OccurredAt, &e.Source, &e.RequestID, &e.IdempotencyKey, &e.Action,
-		&e.RootID, &nodes, &e.Actor.Type, &e.Actor.MemberID, &e.Actor.UserID,
-		&e.Actor.AuthType, &e.Actor.KeyID, &e.Actor.Ref, &e.Service, &e.Method, &e.Route, &params, &e.IP,
-		&e.UserAgent, &e.Outcome.Outcome, &e.Status, &details, &e.CreatedID, &e.NamedNodeIDs, &e.NamedMemberID); err != nil {
-		return nil, err
-	}
-	e.OccurredAt = e.OccurredAt.UTC()
-	if err := json.Unmarshal(nodes, &e.Nodes); err != nil {
-		return nil, fmt.Errorf("nodes: %w", err)
-	}
-	if err := json.Unmarshal(params, &e.Params); err != nil {
-		return nil, fmt.Errorf("params: %w", err)
-	}
-	if details != nil {
-		e.Details = json.RawMessage(details)
-	}
-	return &e, nil
-}
-
-const partitionTimeout = 30 * time.Second
 
 // EnsurePartitions creates the monthly partitions of audit_events and
 // audit_log_keys covering from..to (inclusive months) via the SECURITY DEFINER
@@ -655,9 +850,8 @@ func (s *Store) EnsurePartitions(ctx context.Context, from, to time.Time) error 
 	return nil
 }
 
-// MaintainPartitions keeps last month through two months ahead in place, now
-// and every interval, until ctx ends. An intent outside them creates its
-// month.
+// MaintainPartitions keeps the current month through two months ahead in place,
+// every interval, until ctx ends.
 func (s *Store) MaintainPartitions(ctx context.Context, interval time.Duration, onErr func(error)) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -673,10 +867,11 @@ func (s *Store) MaintainPartitions(ctx context.Context, interval time.Duration, 
 	}
 }
 
-// EnsureAround creates partitions from the month before now to two months after.
+// EnsureAround creates partitions from the current month through two months
+// ahead. It intentionally omits prior months so pruned partitions stay dropped.
 func (s *Store) EnsureAround(ctx context.Context, now time.Time) error {
 	m := monthStart(now)
-	return s.EnsurePartitions(ctx, m.AddDate(0, -1, 0), m.AddDate(0, 2, 0))
+	return s.EnsurePartitions(ctx, m, m.AddDate(0, 2, 0))
 }
 
 func monthStart(t time.Time) time.Time {
@@ -684,8 +879,12 @@ func monthStart(t time.Time) time.Time {
 	return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC)
 }
 
-// isNoPartition is Postgres refusing a row no partition covers.
+// isNoPartition reports Postgres refusing a row no partition covers
+// (SQLSTATE 23514 check_violation without a named constraint).
 func isNoPartition(err error) bool {
 	var pgErr *pgconn.PgError
-	return stderrors.As(err, &pgErr) && pgErr.Code == "23514" && strings.Contains(pgErr.Message, "no partition")
+	if !stderrors.As(err, &pgErr) || pgErr.Code != "23514" || pgErr.ConstraintName != "" {
+		return false
+	}
+	return pgErr.TableName == "" || pgErr.TableName == "audit_events" || pgErr.TableName == "audit_log_keys"
 }

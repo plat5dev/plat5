@@ -56,7 +56,8 @@ type Store struct {
 	pdp          access.PDP
 	tracer       trace.Tracer
 	now          func() time.Time
-	onInvalidate func(int64)
+	onInvalidate func()
+	onEvent      func()
 }
 
 // NewStore needs SECRET_BRAND for the keys and invite tokens it mints and reads.
@@ -79,9 +80,15 @@ func (s *Store) WithPDP(pdp access.PDP) *Store {
 }
 
 // WithInvalidationNotifier registers a callback invoked after a transaction
-// commits admit invalidations with the highest committed invalidation id.
-func (s *Store) WithInvalidationNotifier(fn func(int64)) {
+// commits admit invalidations so local long-pollers wake immediately.
+func (s *Store) WithInvalidationNotifier(fn func()) {
 	s.onInvalidate = fn
+}
+
+// WithEventNotifier registers a callback invoked after a transaction commits
+// lifecycle events so local long-pollers wake immediately.
+func (s *Store) WithEventNotifier(fn func()) {
+	s.onEvent = fn
 }
 
 // WithClock is the store with a fixed notion of now, for tests of expiry. The
@@ -94,13 +101,13 @@ func (s *Store) WithClock(now func() time.Time) *Store {
 }
 
 // write is one transaction whose lifecycle events and admit invalidations are
-// recorded last, after every other write, since recording holds the log's lock
-// until commit.
+// recorded before commit and announced to local long-pollers after commit.
 type write struct {
 	tx            pgx.Tx
 	events        []lifecycle.Event
 	invalidations []lifecycle.Invalidation
-	onInvalidate  func(int64)
+	onInvalidate  func()
+	onEvent       func()
 }
 
 func (s *Store) begin(ctx context.Context) (*write, error) {
@@ -108,7 +115,7 @@ func (s *Store) begin(ctx context.Context) (*write, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &write{tx: tx, onInvalidate: s.onInvalidate}, nil
+	return &write{tx: tx, onInvalidate: s.onInvalidate, onEvent: s.onEvent}, nil
 }
 
 func (w *write) event(e lifecycle.Event) {
@@ -120,15 +127,18 @@ func (w *write) invalidate(invs ...lifecycle.Invalidation) {
 }
 
 func (w *write) commit(ctx context.Context) error {
-	invHead, err := lifecycle.RecordCommit(ctx, w.tx, w.events, w.invalidations)
+	res, err := lifecycle.RecordCommit(ctx, w.tx, w.events, w.invalidations)
 	if err != nil {
 		return err
 	}
 	if err := w.tx.Commit(ctx); err != nil {
 		return err
 	}
-	if w.onInvalidate != nil && invHead > 0 {
-		w.onInvalidate(invHead)
+	if w.onEvent != nil && res.WroteEvents {
+		w.onEvent()
+	}
+	if w.onInvalidate != nil && res.WroteInvalidations {
+		w.onInvalidate()
 	}
 	return nil
 }

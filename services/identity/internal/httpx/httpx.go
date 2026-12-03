@@ -1,16 +1,19 @@
 package httpx
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"fmt"
+	"io"
+	"log/slog"
 	"mime"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -23,6 +26,13 @@ import (
 const (
 	DefaultListLimit = 50
 	MaxListLimit     = 100
+	MaxBodyBytes     = errors.DefaultMaxBodyBytes
+)
+
+type (
+	loggerKey        struct{}
+	requestIDKey     struct{}
+	spanErrMarkedKey struct{}
 )
 
 // IsJSON reports whether the request says its body is JSON: a Content-Type
@@ -32,14 +42,53 @@ func IsJSON(c fiber.Ctx) bool {
 	return err == nil && mediaType == fiber.MIMEApplicationJSON
 }
 
-// Body decodes a required JSON body into out. A body not sent as
-// application/json, an empty one, or one that isn't JSON is 400
-// INVALID_REQUEST (docs/reference/errors.md).
+// Body decodes a required JSON body into out, rejecting unknown fields and
+// trailing JSON values. A body not sent as application/json, an empty one, or
+// malformed JSON is 400 INVALID_REQUEST; field type/unknown-field errors are 422.
 func Body(c fiber.Ctx, out any) error {
-	if !IsJSON(c) || len(c.Body()) == 0 {
+	return decodeJSONBody(c, out, true)
+}
+
+// InternalBody decodes a required JSON body on internal service-to-service
+// routes, ignoring unknown fields for forward-compatible rolling upgrades (B-1).
+func InternalBody(c fiber.Ctx, out any) error {
+	return decodeJSONBody(c, out, false)
+}
+
+func decodeJSONBody(c fiber.Ctx, out any, disallowUnknown bool) error {
+	raw := c.Body()
+	if !IsJSON(c) || len(raw) == 0 {
 		return errors.InvalidRequestError()
 	}
-	return c.Bind().Body(out)
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if disallowUnknown {
+		dec.DisallowUnknownFields()
+	}
+	if err := dec.Decode(out); err != nil {
+		return mapJSONDecodeError(err)
+	}
+	// Reject trailing garbage after the root JSON value.
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return errors.InvalidRequestMessage("Request body must contain a single JSON object.")
+	}
+	return nil
+}
+
+func mapJSONDecodeError(err error) error {
+	var typeErr *json.UnmarshalTypeError
+	if stderrors.As(err, &typeErr) {
+		if typeErr.Field != "" {
+			return errors.FieldError(typeErr.Field, fmt.Sprintf("Invalid type for %s.", typeErr.Field))
+		}
+		return errors.InvalidRequestMessage("Request body must be a JSON object.")
+	}
+	const unknownPrefix = "json: unknown field "
+	if msg := err.Error(); strings.HasPrefix(msg, unknownPrefix) {
+		field := strings.Trim(strings.TrimPrefix(msg, unknownPrefix), `"`)
+		return errors.FieldError(field, fmt.Sprintf("Unknown field %q.", field))
+	}
+	return errors.InvalidRequestMessage("Request body must be valid JSON.")
 }
 
 // OptionalBody is Body for a route whose body may be left out: an empty body
@@ -76,7 +125,7 @@ func DecodePatch[T any](f PatchField, field string) (*T, error) {
 	}
 	var v T
 	if err := json.Unmarshal(f.Raw, &v); err != nil {
-		return nil, errors.FieldError(field, errors.FallbackValidation)
+		return nil, errors.FieldError(field, fmt.Sprintf("Invalid value for %s.", field))
 	}
 	return &v, nil
 }
@@ -85,11 +134,11 @@ func DecodePatch[T any](f PatchField, field string) (*T, error) {
 func DecodeRequiredPatch[T any](f PatchField, field string) (T, error) {
 	var zero T
 	if f.IsNull() {
-		return zero, errors.FieldError(field, errors.FallbackValidation)
+		return zero, errors.FieldError(field, fmt.Sprintf("%s cannot be null.", field))
 	}
 	var v T
 	if err := json.Unmarshal(f.Raw, &v); err != nil {
-		return zero, errors.FieldError(field, errors.FallbackValidation)
+		return zero, errors.FieldError(field, fmt.Sprintf("Invalid value for %s.", field))
 	}
 	return v, nil
 }
@@ -100,8 +149,7 @@ func PathParam(c fiber.Ctx, name string) string {
 	return strings.Clone(c.Params(name))
 }
 
-// ParseListParams reads limit and starting_after, which must be an id
-// (docs/reference/lists.md).
+// ParseListParams reads limit and starting_after, which must be an id.
 func ParseListParams(c fiber.Ctx) (limit int, startingAfter string, err error) {
 	limit, err = ParseLimit(c)
 	if err != nil {
@@ -109,7 +157,7 @@ func ParseListParams(c fiber.Ctx) (limit int, startingAfter string, err error) {
 	}
 	startingAfter = strings.TrimSpace(c.Query("starting_after"))
 	if startingAfter != "" && !id.Valid(startingAfter) {
-		return 0, "", errors.FieldError("starting_after", errors.FallbackValidation)
+		return 0, "", errors.FieldError("starting_after", "starting_after must be a valid ULID.")
 	}
 	return limit, startingAfter, nil
 }
@@ -120,7 +168,7 @@ func ParseLimit(c fiber.Ctx) (int, error) {
 	if v := strings.TrimSpace(c.Query("limit")); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {
-			return 0, errors.FieldError("limit", errors.FallbackValidation)
+			return 0, errors.FieldError("limit", "limit must be a positive integer.")
 		}
 		limit = n
 	}
@@ -182,12 +230,44 @@ func ParseExpiry(expiresAt, expiresIn PatchField, now time.Time, parseDuration f
 	return true, &utc, nil
 }
 
-// Logger returns the request-scoped logger from ctx (see middleware.RequestLogger).
-func Logger(ctx context.Context) *zerolog.Logger {
-	return zerolog.Ctx(ctx)
+// WithLogger attaches a request-scoped *slog.Logger to ctx.
+func WithLogger(ctx context.Context, l *slog.Logger) context.Context {
+	return context.WithValue(ctx, loggerKey{}, l)
 }
 
-// LogError records span error state and logs.
+// Logger returns the request-scoped logger from ctx, falling back to slog.Default().
+func Logger(ctx context.Context) *slog.Logger {
+	if l, ok := ctx.Value(loggerKey{}).(*slog.Logger); ok && l != nil {
+		return l
+	}
+	return slog.Default()
+}
+
+// WithRequestID stores the inbound X-Request-ID in ctx so outbound calls
+// (such as AuthZEN PDP requests) can propagate it.
+func WithRequestID(ctx context.Context, requestID string) context.Context {
+	if requestID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, requestIDKey{}, requestID)
+}
+
+// RequestID retrieves the inbound X-Request-ID from ctx, if present.
+func RequestID(ctx context.Context) string {
+	if v, ok := ctx.Value(requestIDKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
+// WithSpanErrorFlag attaches a mutable flag so RequestLogger does not clobber a
+// more specific error.type already recorded on the active span.
+func WithSpanErrorFlag(ctx context.Context) (context.Context, *bool) {
+	recorded := false
+	return context.WithValue(ctx, spanErrMarkedKey{}, &recorded), &recorded
+}
+
+// LogError records span error state and emits a structured slog error line.
 func LogError(ctx context.Context, msg string, err error, kind errors.ErrorKind) {
 	span := trace.SpanFromContext(ctx)
 	if span.IsRecording() {
@@ -197,25 +277,25 @@ func LogError(ctx context.Context, msg string, err error, kind errors.ErrorKind)
 			attribute.String("error.message", err.Error()),
 		)
 		span.RecordError(err)
+		if flag, ok := ctx.Value(spanErrMarkedKey{}).(*bool); ok && flag != nil {
+			*flag = true
+		}
 	}
-	Logger(ctx).Error().
-		Str("error_type", kind.String()).
-		Str("error_message", err.Error()).
-		Msg(msg)
+	Logger(ctx).ErrorContext(ctx, msg,
+		"error_type", kind.String(),
+		"error_message", err.Error(),
+	)
 }
 
 // DBErr maps store sentinel errors to API errors.
-// NotFound is the package sentinel to match (e.g. nodes.ErrNotFound); when it
-// matches, Resource and ResourceID fill the API details.
 type DBErr struct {
 	NotFound   error
 	Resource   string
-	ResourceID interface{}
+	ResourceID any
 }
 
 // MapDB maps store sentinels and *errors.ApiError through. Anything else is
 // logged: Postgres unavailable is 503 SERVICE_UNAVAILABLE, the rest 500.
-// NotFound always maps when the sentinel matches (Resource defaults to "resource").
 func MapDB(ctx context.Context, err error, msg string, m DBErr) error {
 	if err == nil {
 		return nil

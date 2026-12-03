@@ -199,3 +199,39 @@ func TestParseAuthorizerEnv(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadFromHardeningChecks(t *testing.T) {
+	lookup := func(m map[string]string) func(string) (string, bool) {
+		return func(k string) (string, bool) {
+			v, ok := m[k]
+			return v, ok
+		}
+	}
+
+	// healthcheck only needs INTERNAL_PORT.
+	cfg, err := LoadFrom("healthcheck", lookup(map[string]string{"INTERNAL_PORT": "4001"}))
+	if err != nil || cfg.InternalPort != "4001" {
+		t.Fatalf("healthcheck: cfg=%+v err=%v", cfg, err)
+	}
+
+	// PORT == INTERNAL_PORT must fail boot.
+	_, err = LoadFrom("serve", lookup(map[string]string{
+		"DATABASE_URL":      "postgres://u:p@localhost:5432/db",
+		"CONTROL_PLANE_URL": "http://cp:3004",
+		"PORT":              "3000",
+		"INTERNAL_PORT":     "3000",
+	}))
+	if err == nil || !strings.Contains(err.Error(), "must differ") {
+		t.Fatalf("same port: got %v, want must differ error", err)
+	}
+
+	// REQUIRE_UPSTREAM_SIGNATURE=true without keys fails boot.
+	_, err = LoadFrom("serve", lookup(map[string]string{
+		"DATABASE_URL":               "postgres://u:p@localhost:5432/db",
+		"CONTROL_PLANE_URL":          "http://cp:3004",
+		"REQUIRE_UPSTREAM_SIGNATURE": "true",
+	}))
+	if err == nil || !strings.Contains(err.Error(), "REQUIRE_UPSTREAM_SIGNATURE") {
+		t.Fatalf("require sig without keys: got %v", err)
+	}
+}

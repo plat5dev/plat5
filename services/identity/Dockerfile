@@ -1,11 +1,14 @@
+# syntax=docker/dockerfile:1.7
+
 # ======================================================================
 # Local Stage for development
 FROM golang:1.25-bookworm AS local
 
-WORKDIR /app
+WORKDIR /plat5/services/identity
 
 RUN GOTOOLCHAIN=auto go install github.com/air-verse/air@v1.62.0
 
+COPY --from=plat5 internal/svc /plat5/internal/svc
 COPY go.mod go.sum ./
 RUN go mod download
 
@@ -15,29 +18,29 @@ CMD ["air", "-c", ".air.toml"]
 
 # ======================================================================
 # Builder Stage
-FROM golang:1.25-bookworm AS builder
+FROM golang:1.25-bookworm@sha256:3b4a11519ad929d1e1d261a12cff056f0c85b735253d7d861346b9c6f8b36437 AS builder
 
-WORKDIR /app
+WORKDIR /plat5/services/identity
 
+COPY --from=plat5 internal/svc /plat5/internal/svc
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod \
     go mod download
 
 COPY . .
 
-# The release this binary reports as service.version; dev without one.
 ARG VERSION=dev
 RUN --mount=type=cache,target=/go/pkg/mod \
-    CGO_ENABLED=0 GOOS=linux go build \
-    -ldflags "-X github.com/plat5dev/plat5/identity/telemetry.Version=${VERSION}" \
-    -o server ./
+    CGO_ENABLED=0 GOOS=linux go build -trimpath \
+    -ldflags="-s -w -X main.Version=${VERSION}" \
+    -o /out/identity ./
 
 # ======================================================================
-# Prod Stage
-FROM debian:bookworm-slim AS prod
+# Prod Stage (distroless static nonroot, UID 65532)
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS prod
 
 ARG VERSION=dev
-ARG REVISION=
+ARG REVISION=unknown
 ARG SOURCE=https://github.com/plat5dev/plat5
 
 LABEL org.opencontainers.image.title="identity" \
@@ -47,21 +50,11 @@ LABEL org.opencontainers.image.title="identity" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.licenses="Apache-2.0"
 
-WORKDIR /app
+COPY --from=builder /out/identity /usr/local/bin/identity
 
-# Install runtime dependencies:
-# - ca-certificates: Required for HTTPS certificate validation
-# - curl: Enables container healthchecks
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd -r app && useradd -r -g app app
-
-COPY --from=builder /app/server ./server
-
-USER app
+USER 65532:65532
 
 EXPOSE 3000 3001
 
-ENTRYPOINT ["./server"]
+ENTRYPOINT ["/usr/local/bin/identity"]
 CMD ["serve"]

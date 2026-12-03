@@ -15,14 +15,15 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use self::jwt::{
-    extract_kid, extract_unverified_issuer, is_unexpired, validate_token, JwtCache,
-    JwtValidatorState,
+    extract_kid, extract_unverified_issuer, is_unexpired, precheck_unverified_for_refresh,
+    validate_token, JwtCache, JwtValidatorState,
 };
 
 const JWT_CACHE_CAPACITY: u64 = 10_000;
 const JWT_CACHE_TTL_BUFFER_SECS: u64 = 60;
 const MAX_NAME_CHARS: usize = 128;
 const MAX_EMAIL_CHARS: usize = 254;
+const MAX_SUBJECT_BYTES: usize = 256;
 
 /// Credential kind, as logs and audit events name it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +74,8 @@ pub struct IssuerConfig {
     pub email_verified_claim: String,
     pub trust_email_claim: bool,
     pub scope_claim: Option<String>,
+    /// Optional allowlist of accepted JWT `typ` header values (`S-1`).
+    pub allowed_typ: Option<Vec<String>>,
     /// Logical `plat5.yml` `policy_claims` name -> IdP-specific JWT claim key.
     pub policy_claims: BTreeMap<String, String>,
 }
@@ -97,6 +100,7 @@ impl MultiIssuerValidator {
         let mut by_issuer = HashMap::with_capacity(configs.len());
         for (idx, cfg) in configs.into_iter().enumerate() {
             let state = JwtValidatorState::new(
+                cfg.name.clone(),
                 cfg.issuer.clone(),
                 cfg.jwks_uri.clone(),
                 cfg.audiences.clone(),
@@ -145,6 +149,7 @@ pub enum Presented {
         subject: String,
         name: Option<String>,
         email: Option<String>,
+        email_synced: bool,
         scopes: Option<Vec<String>>,
         policy_claims: BTreeMap<String, Vec<String>>,
         kid: Option<String>,
@@ -266,6 +271,14 @@ impl Authenticator {
                 let validator = self.validators.get(iss).ok_or(AuthError::InvalidToken {
                     reason: "invalid_issuer",
                 })?;
+                if let Some(ref kid) = cached.header.kid {
+                    if !validator.state.has_kid(kid) {
+                        self.jwt_cache.invalidate(token).await;
+                        return Err(AuthError::InvalidToken {
+                            reason: "invalid_signature",
+                        });
+                    }
+                }
                 let kid = cached.header.kid.clone();
                 (validator, cached.claims, kid)
             }
@@ -284,7 +297,14 @@ impl Authenticator {
                     .await
                     .map_err(|_| AuthError::JwtValidationUnavailable)?;
                 if let Some(kid) = extract_kid(token) {
-                    if jwks.find(&kid).is_none() {
+                    if jwks.find(&kid).is_none()
+                        && precheck_unverified_for_refresh(
+                            token,
+                            &validator.config.issuer,
+                            validator.state.get_allowed_audiences(),
+                            validator.config.allowed_typ.as_deref(),
+                        )
+                    {
                         if let Some(refreshed) = validator.state.refresh_for_unknown_kid(&kid).await
                         {
                             jwks = refreshed;
@@ -296,19 +316,28 @@ impl Authenticator {
                     validator.state.get_issuer(),
                     jwks,
                     validator.state.get_allowed_audiences().to_vec(),
+                    validator.config.allowed_typ.clone(),
                 )
                 .await
-                .map_err(|e| AuthError::InvalidToken {
-                    reason: jwt_error_reason(&e),
-                })?;
+                .map_err(|e| AuthError::InvalidToken { reason: e.reason() })?;
                 self.jwt_cache.put(token, data.clone()).await;
                 (validator, data.claims, Some(kid))
             }
         };
 
         let cfg = &validator.config;
-        let subject =
+        let raw_subject =
             extract_claim(&claims, &cfg.subject_claim).ok_or(AuthError::MissingSubject)?;
+        let subject = raw_subject.trim();
+        if subject.is_empty() {
+            return Err(AuthError::MissingSubject);
+        }
+        if subject.len() > MAX_SUBJECT_BYTES || subject.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(AuthError::InvalidToken {
+                reason: "invalid_subject",
+            });
+        }
+        let subject = subject.to_string();
         let name = first_name(&claims, &cfg.name_claims);
         let email = extract_verified_email(
             &claims,
@@ -316,10 +345,12 @@ impl Authenticator {
             &cfg.email_verified_claim,
             cfg.trust_email_claim,
         );
+        // S-1: fail closed (`Some(vec![])`) whenever `scope_claim` is configured on an issuer
+        // and the claim is absent, null, empty, or malformed.
         let scopes = cfg
             .scope_claim
             .as_deref()
-            .and_then(|key| extract_scopes(&claims, key));
+            .map(|key| extract_scopes(&claims, key).unwrap_or_default());
         let policy_claims = extract_policy_claims(&claims, policy_claims, &cfg.policy_claims);
 
         Ok(Presented::Jwt {
@@ -327,6 +358,7 @@ impl Authenticator {
             subject,
             name,
             email,
+            email_synced: cfg.email_claim.is_some(),
             scopes,
             policy_claims,
             kid,
@@ -518,6 +550,7 @@ mod tests {
             email_verified_claim: "email_verified".into(),
             trust_email_claim: false,
             scope_claim: None,
+            allowed_typ: None,
             policy_claims: BTreeMap::new(),
         }
     }
@@ -862,5 +895,139 @@ mod tests {
                 "{tok} must be evicted on expired hit"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn present_rejects_signed_id_token_fails_closed_on_missing_scope_and_checks_revoked_kid()
+    {
+        use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        const PRIV_DER: &[u8] = &[
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20, 0xbf, 0xb5, 0xcd, 0x6d, 0x82, 0xec, 0x0e, 0x21, 0x15, 0xe7, 0x6b, 0x03,
+            0x48, 0x76, 0xd0, 0x90, 0xf4, 0x3e, 0xb5, 0x28, 0x01, 0x8f, 0x36, 0x01, 0xf8, 0xae,
+            0xf9, 0x5d, 0xac, 0xc5, 0xa1, 0xef,
+        ];
+        const PUB_X: &str = "bXUj6dVFBJp4oH4PZBzpnTQAuK8oEtKDiftREsbKRFI";
+
+        let jwks_body = Arc::new(std::sync::Mutex::new(
+            json!({
+                "keys": [{
+                    "kty": "OKP", "crv": "Ed25519", "kid": "k1",
+                    "use": "sig", "alg": "EdDSA", "x": PUB_X
+                }]
+            })
+            .to_string(),
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve_body = jwks_body.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let payload = serve_body.lock().unwrap().clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut cfg = sample_issuer_config("test", "https://auth.example.com");
+        cfg.jwks_uri = Some(format!("http://{addr}/jwks"));
+        cfg.scope_claim = Some("scope".into());
+        let validators = MultiIssuerValidator::new(vec![cfg]);
+        let a = Authenticator::new(validators.clone());
+
+        let exp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 300;
+        let sign = |typ: Option<&str>, claims: Value| {
+            let mut h = Header::new(Algorithm::EdDSA);
+            h.kid = Some("k1".into());
+            h.typ = typ.map(str::to_string);
+            encode(&h, &claims, &EncodingKey::from_ed_der(PRIV_DER)).unwrap()
+        };
+
+        // 1. Real signed OIDC ID token (`nonce` without `at+jwt`) is rejected.
+        let id_tok = sign(
+            Some("JWT"),
+            json!({ "iss": "https://auth.example.com", "sub": "u1", "aud": "api", "exp": exp, "nonce": "n1" }),
+        );
+        assert_eq!(
+            a.present(&request(Some(&format!("Bearer {id_tok}"))), &[])
+                .await,
+            Err(AuthError::InvalidToken {
+                reason: "invalid_token_type"
+            })
+        );
+
+        // 2. Real signed `at+jwt` missing `scope` fails CLOSED (`Some(vec![])`), not unnarrowed (`None`),
+        //    and trims `sub` + carries `email_synced: true`.
+        let at_no_scope = sign(
+            Some("at+jwt"),
+            json!({ "iss": "https://auth.example.com", "sub": " u1 ", "aud": "api", "exp": exp }),
+        );
+        let got = a
+            .present(&request(Some(&format!("Bearer {at_no_scope}"))), &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            Presented::Jwt {
+                issuer: "https://auth.example.com".into(),
+                subject: "u1".into(),
+                name: None,
+                email: None,
+                email_synced: true,
+                scopes: Some(vec![]),
+                policy_claims: BTreeMap::new(),
+                kid: Some("k1".into()),
+            }
+        );
+
+        // 3. Overlong subject (>256 bytes) is rejected.
+        let long_sub = sign(
+            Some("at+jwt"),
+            json!({ "iss": "https://auth.example.com", "sub": "x".repeat(257), "aud": "api", "exp": exp }),
+        );
+        assert_eq!(
+            a.present(&request(Some(&format!("Bearer {long_sub}"))), &[])
+                .await,
+            Err(AuthError::InvalidToken {
+                reason: "invalid_subject"
+            })
+        );
+
+        // 4. Revoking `k1` from JWKS invalidates the cached `at_no_scope` JWT on cache hit.
+        *jwks_body.lock().unwrap() = json!({
+            "keys": [{
+                "kty": "OKP", "crv": "Ed25519", "kid": "k2",
+                "use": "sig", "alg": "EdDSA", "x": PUB_X
+            }]
+        })
+        .to_string();
+        let state = &validators.get("https://auth.example.com").unwrap().state;
+        assert!(state.refresh_for_unknown_kid("k2").await.is_some());
+        assert_eq!(
+            a.present(&request(Some(&format!("Bearer {at_no_scope}"))), &[])
+                .await,
+            Err(AuthError::InvalidToken {
+                reason: "invalid_signature"
+            })
+        );
     }
 }

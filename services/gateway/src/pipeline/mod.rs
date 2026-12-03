@@ -31,6 +31,7 @@ pub use permissions::permitted;
 
 pub const MEMBER_ID_HEADER: &str = "X-Plat5-Member-Id";
 pub const USER_ID_HEADER: &str = "X-Plat5-User-Id";
+pub const CREDENTIAL_PERMISSIONS_HEADER: &str = "X-Plat5-Credential-Permissions";
 
 /// The failed-auth limiter's bucket. `@` is in no policy name, so no policy shares it.
 const AUTH_FAILURE_BUCKET: &str = "@auth-failure";
@@ -347,7 +348,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         let route = &matched.route;
         let admitted = match &route.scope {
             Scope::Public => Admitted::Public,
-            _ => Admitted::Caller(self.admit(matched, ip, presented, cred).await?),
+            _ => Admitted::Caller(self.admit(matched, ip, presented, request_id, cred).await?),
         };
         let caller = || match &admitted {
             Admitted::Caller(c) => Some(Box::new(c.clone())),
@@ -427,10 +428,11 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         credential: AdmitCredential,
         kid: Option<String>,
         ip: &str,
+        request_id: &str,
     ) -> (AuthType, Option<String>, AdmitOutcome) {
         let fallback_auth_type = credential.auth_type();
         let req = admit_request(matched, credential);
-        let Ok(answer) = self.admit.get(&req).await else {
+        let Ok(answer) = self.admit.get(&req, request_id).await else {
             return (fallback_auth_type, None, AdmitOutcome::Unavailable);
         };
         let auth_type = AuthType::from_key_type(answer.key_type.as_deref(), fallback_auth_type);
@@ -479,6 +481,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         matched: &Matched,
         ip: &str,
         presented: Result<Presented, AuthError>,
+        request_id: &str,
         cred: &mut RequestCredential,
     ) -> Result<Caller, Rejection> {
         let route = &matched.route;
@@ -494,8 +497,9 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
                 p.into_admit()
             }
         };
-        let (auth_type, key_id, outcome) =
-            self.admit_credential(matched, credential, kid, ip).await;
+        let (auth_type, key_id, outcome) = self
+            .admit_credential(matched, credential, kid, ip, request_id)
+            .await;
         cred.auth_type = Some(auth_type);
         if key_id.is_some() {
             cred.key_id = key_id;
@@ -556,12 +560,19 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
             window_seconds: self.auth_failure.window_seconds,
         };
         match self.counter.check(&[bucket]).await {
-            Ok(Verdict::Allowed(_)) => None,
-            Ok(Verdict::Exceeded { retry_after, .. }) => Some(Rejection::RateLimited {
-                retry_after,
-                info: None,
-            }),
+            Ok(Verdict::Allowed(_)) => {
+                metrics::record_rate_limit_decision("auth_failure", "allowed");
+                None
+            }
+            Ok(Verdict::Exceeded { retry_after, .. }) => {
+                metrics::record_rate_limit_decision("auth_failure", "exceeded");
+                Some(Rejection::RateLimited {
+                    retry_after,
+                    info: None,
+                })
+            }
             Err(Unavailable) => {
+                metrics::record_rate_limit_decision("auth_failure", "fail_open");
                 metrics::record_rate_limit_fail_open("auth_failure");
                 None
             }
@@ -585,13 +596,23 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         buckets: &[Bucket],
         fail_open_label: &str,
     ) -> Result<Option<RateLimitInfo>, Rejection> {
+        if buckets.is_empty() {
+            return Ok(None);
+        }
         match self.counter.check(buckets).await {
-            Ok(Verdict::Allowed(infos)) => Ok(tightest(infos)),
-            Ok(Verdict::Exceeded { retry_after, infos }) => Err(Rejection::RateLimited {
-                retry_after,
-                info: tightest(infos),
-            }),
+            Ok(Verdict::Allowed(infos)) => {
+                metrics::record_rate_limit_decision(fail_open_label, "allowed");
+                Ok(tightest(infos))
+            }
+            Ok(Verdict::Exceeded { retry_after, infos }) => {
+                metrics::record_rate_limit_decision(fail_open_label, "exceeded");
+                Err(Rejection::RateLimited {
+                    retry_after,
+                    info: tightest(infos),
+                })
+            }
             Err(Unavailable) => {
+                metrics::record_rate_limit_decision(fail_open_label, "fail_open");
                 metrics::record_rate_limit_fail_open(fail_open_label);
                 Ok(None)
             }
@@ -644,7 +665,24 @@ pub(super) fn prepare_authorization(
         return Ok(AuthzDecision::Deny);
     }
     match &route.required {
-        Required::Nothing | Required::AnyMember => return Ok(AuthzDecision::Allow),
+        Required::Nothing => return Ok(AuthzDecision::Allow),
+        Required::AnyMember => {
+            if let Some(scopes) = caller.credential_permissions() {
+                // S-3: member-directory routes (`/members/lookup`, `/members/{member_id}`)
+                // require an unnarrowed credential or explicit read scope.
+                if let Some(ref read_perm) = route.member_directory_read_perm {
+                    if !scopes.iter().any(|s| s == read_perm) {
+                        return Ok(AuthzDecision::Deny);
+                    }
+                    return Ok(AuthzDecision::Allow);
+                }
+                // S-3: mutating `any_member` routes are refused for narrowed credentials.
+                if !matches!(route.method.as_str(), "GET" | "HEAD") {
+                    return Ok(AuthzDecision::Deny);
+                }
+            }
+            return Ok(AuthzDecision::Allow);
+        }
         Required::AnyOf(_) => {}
     }
     let actions = effective_actions(route, caller.credential_permissions());
@@ -696,6 +734,7 @@ impl Presented {
                 subject,
                 name,
                 email,
+                email_synced,
                 scopes,
                 policy_claims,
                 kid,
@@ -705,6 +744,7 @@ impl Presented {
                     subject,
                     name,
                     email,
+                    email_synced,
                     scopes,
                     claims: policy_claims,
                 },
@@ -806,6 +846,9 @@ pub fn forward(matched: &Matched, admitted: &Admitted) -> Result<Forward, Reject
         if let Some(user) = c.user_id() {
             headers.push((USER_ID_HEADER.to_string(), user.to_string()));
         }
+        if let Some(perms) = c.credential_permissions() {
+            headers.push((CREDENTIAL_PERMISSIONS_HEADER.to_string(), perms.join(",")));
+        }
     }
     Ok(Forward { path, headers })
 }
@@ -841,7 +884,7 @@ fn build_authzen_requests(
         Some(res) => {
             let filled = res
                 .id
-                .fill(Values {
+                .fill_resource_id(Values {
                     nodes: &nodes_slice,
                     member_id: caller.member_id(),
                     user_id: caller.user_id(),

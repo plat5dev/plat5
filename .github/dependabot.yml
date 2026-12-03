@@ -1,0 +1,38 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: gomod
+    directory: /internal/svc
+    schedule:
+      interval: weekly
+  - package-ecosystem: gomod
+    directory: /services/control-plane
+    schedule:
+      interval: weekly
+  - package-ecosystem: gomod
+    directory: /services/identity
+    schedule:
+      interval: weekly
+  - package-ecosystem: gomod
+    directory: /services/audit
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /services/gateway
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directories:
+      - /services/control-plane
+      - /services/identity
+      - /services/audit
+      - /services/gateway
+    schedule:
+      interval: weekly

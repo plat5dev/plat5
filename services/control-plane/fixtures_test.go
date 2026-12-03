@@ -7,11 +7,12 @@ import (
 	"testing"
 
 	"github.com/plat5dev/plat5/pkg/config"
+	"github.com/plat5dev/plat5/pkg/config/project"
 )
 
 func TestCatalogFixtures(t *testing.T) {
 	dir := filepath.Join("fixtures", "catalog")
-	lc, err := config.Load(filepath.Join(dir, "plat5.yml"))
+	lc, err := project.Load(filepath.Join(dir, "plat5.yml"))
 	if err != nil {
 		t.Fatalf("load catalog plat5.yml: %v", err)
 	}

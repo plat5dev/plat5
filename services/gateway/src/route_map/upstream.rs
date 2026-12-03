@@ -1,5 +1,11 @@
 //! A route's upstream template: compiled when the route is built, filled per
 //! request (docs/reference/config/services.md#upstream).
+//!
+//! Also provides unified path-segment percent-decoding, validation, and
+//! re-encoding so literal smuggling (`%73ettings`), traversal (`..`, `%2e%2e`),
+//! encoded delimiters (`%2f`, `%5c`, `%3f`, `%23`), double encoding (`%25`),
+//! backslashes, and control bytes are rejected identically before route match
+//! and during upstream fill.
 
 use std::collections::BTreeMap;
 
@@ -33,7 +39,7 @@ pub struct Values<'a> {
     pub params: &'a BTreeMap<String, String>,
 }
 
-/// A route param that would change the path the upstream sees: **400**.
+/// A path or route param that would alter routing or upstream paths: **400**.
 #[derive(Debug, PartialEq, Eq)]
 pub struct BadParam;
 
@@ -74,8 +80,19 @@ impl Upstream {
         Ok(Self { parts })
     }
 
-    /// The upstream path. Inserted values are not scanned again.
+    /// Fills the upstream HTTP path, validating and percent-encoding route params.
+    /// Inserted values are not scanned again.
     pub fn fill(&self, values: Values<'_>) -> Result<String, BadParam> {
+        self.fill_inner(values, true)
+    }
+
+    /// Fills an AuthZEN resource id template, validating segments without
+    /// URI percent-encoding.
+    pub fn fill_resource_id(&self, values: Values<'_>) -> Result<String, BadParam> {
+        self.fill_inner(values, false)
+    }
+
+    fn fill_inner(&self, values: Values<'_>, encode_uri: bool) -> Result<String, BadParam> {
         let mut out = String::new();
         for part in &self.parts {
             match part {
@@ -85,10 +102,12 @@ impl Upstream {
                 Part::User => out.push_str(values.user_id.unwrap_or_default()),
                 Part::Param(name) => {
                     let value = values.params.get(name).ok_or(BadParam)?;
-                    if !stays_one_segment(value) {
-                        return Err(BadParam);
+                    let decoded = validate_param_value(value)?;
+                    if encode_uri {
+                        out.push_str(&percent_encode_segment(&decoded));
+                    } else {
+                        out.push_str(&decoded);
                     }
-                    out.push_str(value);
                 }
             }
         }
@@ -96,33 +115,141 @@ impl Upstream {
     }
 }
 
-/// A param value, decoded, that is not `.` or `..` and holds no `/`, `?` or `#`.
-fn stays_one_segment(value: &str) -> bool {
-    let decoded = percent_decode(value.as_bytes());
-    decoded != b"." && decoded != b".." && !decoded.iter().any(|b| b"/?#".contains(b))
+/// Percent-decodes and validates every segment of a request path starting with `/`.
+///
+/// Rejects:
+/// - Paths not starting with `/`
+/// - Raw `\`, `?`, `#`, control bytes (`< 0x20` or `0x7f`)
+/// - Malformed `%` escapes or double-encoded `%25`
+/// - Encoded `/`, `\`, `?`, `#`, or control bytes (`%00`..=`%1f`, `%7f`)
+/// - Non-UTF-8 decoded bytes
+/// - Dot segments `.` and `..` (raw or percent-encoded, e.g. `%2e%2e`)
+pub fn canonicalize_path(raw_path: &str) -> Result<Vec<String>, BadParam> {
+    if !raw_path.starts_with('/') {
+        return Err(BadParam);
+    }
+    let mut segments = Vec::new();
+    for (idx, seg) in raw_path.split('/').enumerate() {
+        if idx == 0 {
+            segments.push(String::new());
+            continue;
+        }
+        if seg.is_empty() {
+            // Preserve empty segments so `/api/` and `//` stay non-matching on
+            // non-root routes while `/` keeps `["", ""]`.
+            segments.push(String::new());
+            continue;
+        }
+        segments.push(decode_and_validate_segment(seg)?);
+    }
+    Ok(segments)
 }
 
-fn percent_decode(raw: &[u8]) -> Vec<u8> {
-    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
-    let mut out = Vec::with_capacity(raw.len());
+/// Validates and percent-decodes one non-empty raw URL path segment.
+pub fn decode_and_validate_segment(raw: &str) -> Result<String, BadParam> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
-    while i < raw.len() {
-        let decoded = match raw.get(i..i + 3) {
-            Some([b'%', h, l]) => hex(*h).zip(hex(*l)).map(|(h, l)| h << 4 | l),
-            _ => None,
-        };
-        match decoded {
-            Some(b) => {
-                out.push(b);
-                i += 3;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b'\\' | b'/' | b'?' | b'#') || b < 0x20 || b == 0x7f {
+            return Err(BadParam);
+        }
+        if b == b'%' {
+            let Some(&[b'%', h, l]) = bytes.get(i..i + 3) else {
+                return Err(BadParam);
+            };
+            let (Some(h), Some(l)) = (hex_val(h), hex_val(l)) else {
+                return Err(BadParam);
+            };
+            let decoded = (h << 4) | l;
+            if matches!(decoded, b'%' | b'/' | b'\\' | b'?' | b'#')
+                || decoded < 0x20
+                || decoded == 0x7f
+            {
+                return Err(BadParam);
             }
-            None => {
-                out.push(raw[i]);
-                i += 1;
-            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    let s = String::from_utf8(out).map_err(|_| BadParam)?;
+    if s.is_empty() || s == "." || s == ".." {
+        return Err(BadParam);
+    }
+    Ok(s)
+}
+
+/// Validates a param value during `Upstream::fill` (defense in depth when called
+/// directly or after `canonicalize_path`).
+fn validate_param_value(value: &str) -> Result<String, BadParam> {
+    if value.is_empty() {
+        return Err(BadParam);
+    }
+    if value.contains('%') {
+        return decode_and_validate_segment(value);
+    }
+    if value == "."
+        || value == ".."
+        || value
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'\\' | b'?' | b'#') || b < 0x20 || b == 0x7f)
+    {
+        return Err(BadParam);
+    }
+    Ok(value.to_string())
+}
+
+/// Percent-encodes a decoded path segment for RFC 3986 path safety when
+/// forwarding to an upstream service.
+pub fn percent_encode_segment(decoded: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(decoded.len());
+    for &b in decoded.as_bytes() {
+        if is_unreserved_or_subdelim(b) {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
         }
     }
     out
+}
+
+fn is_unreserved_or_subdelim(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b':'
+                | b'@'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+        )
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -198,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn a_param_that_changes_the_path_is_refused() {
+    fn unified_segment_rejection_and_reencoding() {
         let up = Upstream::compile("/w/{id}", &Scope::Public, &[], &["id"]).unwrap();
         let fill = |v: &str| {
             let p = params(&[("id", v)]);
@@ -209,11 +336,57 @@ mod tests {
                 params: &p,
             })
         };
-        for bad in [".", "..", "%2e%2E", "%2E", "a%2Fb", "a%3fb", "a%23b"] {
-            assert_eq!(fill(bad), Err(BadParam), "{bad}");
+        for bad in [
+            "", ".", "..", "%2e", "%2E", "%2e%2E", ".%2e", "a%2Fb", "a%2fb", "a%5cb", "a%5Cb",
+            "a\\b", "a%3fb", "a%23b", "a%252e", "a%00b", "a%1fb", "a%7fb", "a\x00b", "a\nb", "a%2",
+            "%zz",
+        ] {
+            assert_eq!(fill(bad), Err(BadParam), "expected Err for {bad:?}");
         }
-        for ok in ["a.b", "...", "%41", "a%2", "%zz", "a%20b"] {
-            assert_eq!(fill(ok), Ok(format!("/w/{ok}")), "{ok}");
+        // Decoded spaces and UTF-8 are safely re-encoded upstream; plain unreserved chars stay literal.
+        assert_eq!(fill("a.b"), Ok("/w/a.b".into()));
+        assert_eq!(fill("..."), Ok("/w/...".into()));
+        assert_eq!(fill("a b"), Ok("/w/a%20b".into()));
+        assert_eq!(fill("a%20b"), Ok("/w/a%20b".into()));
+        assert_eq!(fill("%41"), Ok("/w/A".into()));
+
+        // Resource IDs stay decoded rather than URI-encoded.
+        let p = params(&[("id", "doc 1")]);
+        assert_eq!(
+            up.fill_resource_id(Values {
+                nodes: &[],
+                member_id: None,
+                user_id: None,
+                params: &p,
+            }),
+            Ok("/w/doc 1".into())
+        );
+    }
+
+    #[test]
+    fn canonicalize_path_decodes_literals_and_rejects_smuggling() {
+        assert_eq!(
+            canonicalize_path("/orgs/acme/%73ettings").unwrap(),
+            vec!["", "orgs", "acme", "settings"]
+        );
+        assert_eq!(
+            canonicalize_path("/orgs/acme/docs/my%20doc").unwrap(),
+            vec!["", "orgs", "acme", "docs", "my doc"]
+        );
+        for bad in [
+            "no-leading-slash",
+            "/orgs/..",
+            "/orgs/%2e%2e/secret",
+            "/orgs/a%2fb",
+            "/orgs/a%5cb",
+            "/orgs/a\\b",
+            "/orgs/a%3fb",
+            "/orgs/a%23b",
+            "/orgs/%252e%252e",
+            "/orgs/a%00b",
+            "/orgs/%2",
+        ] {
+            assert_eq!(canonicalize_path(bad), Err(BadParam), "{bad}");
         }
     }
 }

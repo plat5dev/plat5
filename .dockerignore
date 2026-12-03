@@ -2,6 +2,12 @@
 .github
 .claude
 .wrangler
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.jwk
 compose
 docs
 services

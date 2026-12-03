@@ -7,15 +7,19 @@ mod upstream;
 
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use bytes::Bytes;
+use opentelemetry::global;
+use opentelemetry::propagation::Extractor;
 use opentelemetry::trace::{Status, TraceContextExt};
-use pingora::http::ResponseHeader;
+use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::{FailToProxy, ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
 use pingora::{Error, ErrorSource, ErrorType, Result};
+use sha2::{Digest, Sha256};
 use tracing::{debug, warn, Instrument};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use uuid::Uuid;
@@ -29,18 +33,21 @@ use crate::client_ip::TrustedProxies;
 use crate::config::GatewayConfig;
 use crate::control_plane::Snapshot;
 use crate::cors::CorsPolicy;
-use crate::error::{ApiError, ErrorKind};
+use crate::error::ApiError;
 use crate::internal_http::InternalHttpClient;
 use crate::metrics;
 use crate::pipeline::{
     forward, Admitted, Caller, GatewayPipeline, Limit, Pipeline, Refused, Rejection,
 };
 use crate::rate_limit::RateLimiter;
-use crate::route_map::{Matched, Scope};
+use crate::route_map::{canonicalize_path, Matched, Scope};
 
 pub use context::GatewayContext;
 
 const ROUTE_CHECKS_PATH: &str = "/access/routes";
+/// Matches Pingora's `FixedBuffer` `BODY_BUF_LIMIT` (64 KiB) so prebuffered
+/// bodies are guaranteed to replay upstream without truncation.
+const MAX_DIGEST_BUFFER_BYTES: u64 = 64 * 1024;
 
 pub struct Gateway {
     authenticator: Authenticator,
@@ -67,7 +74,10 @@ impl Gateway {
         let admit = HttpAdmit::new(&cfg.identity_internal_url, InternalHttpClient::new());
         let upstream_resolver = upstream::PeerResolver::new();
         let authorizer_resolver = upstream::PeerResolver::new();
-        let authorizer = AuthorizerCache::new(HttpAuthorizer::new(authorizer_resolver));
+        let authorizer = AuthorizerCache::with_tracker(
+            HttpAuthorizer::new(authorizer_resolver),
+            invalidations.clone(),
+        );
         let cors = Arc::new(CorsPolicy::new(
             cfg.cors_allowed_origins.clone(),
             &cfg.cors_allowed_headers,
@@ -106,7 +116,7 @@ impl Gateway {
     /// response is complete after the headers and the connection can be reused.
     async fn handle_preflight(&self, session: &mut Session, ctx: &GatewayContext) -> Result<bool> {
         let mut header = ResponseHeader::build(204, None)?;
-        response::apply_security_headers(&mut header)?;
+        response::apply_security_headers(&mut header, ctx.is_https, false, false)?;
         self.cors()
             .apply_preflight(&mut header, ctx.request_origin.as_deref())?;
         session
@@ -156,21 +166,11 @@ impl Gateway {
         snapshot: &Snapshot,
         matched: &Matched,
         request_id: &str,
+        peer_trusted: bool,
     ) -> Result<bool> {
         let route = &matched.route;
         let cors = self.cors();
-        if let Err(err) = session
-            .req_header_mut()
-            .insert_header("X-Request-ID", request_id)
-        {
-            warn!(
-                error_type = ErrorKind::Internal.as_str(),
-                error_message = %err,
-                "failed to inject X-Request-ID header"
-            );
-            return response::write_json_error(cors, session, ctx, 500, ApiError::internal_error())
-                .await;
-        }
+        ctx.authenticated = route.scope != Scope::Public;
 
         let ip = client_ip(session, &self.trusted_proxies);
         let presented = match route.scope {
@@ -242,7 +242,6 @@ impl Gateway {
         let forwarding = match forward(matched, &admitted) {
             Ok(f) => f,
             Err(rejection) => {
-                // A refusal after admit is one background event.
                 if let (Some(caller), true) = (caller, audited) {
                     let intent = audit_intent(session, ctx, matched, caller, request_id, &ip);
                     self.audit
@@ -250,6 +249,27 @@ impl Gateway {
                 }
                 return response::write_rejection(cors, session, ctx, route, rejection).await;
             }
+        };
+
+        // When upstream signing v2 is enabled, compute SHA-256 Content-Digest
+        // for non-streaming bodies that fit inside Pingora's 64 KiB replay buffer.
+        let content_digest = if self.upstream_signer.is_some() {
+            match prebuffer_body_digest(session, ctx).await {
+                Ok(digest) => digest,
+                Err(BodyDigestError::TooLarge) => {
+                    return response::write_json_error(
+                        cors,
+                        session,
+                        ctx,
+                        413,
+                        ApiError::payload_too_large(ctx.max_body_bytes),
+                    )
+                    .await;
+                }
+                Err(BodyDigestError::Io(err)) => return Err(err),
+            }
+        } else {
+            None
         };
 
         // Audited: in sync mode nothing reaches the service unless the intent
@@ -285,13 +305,13 @@ impl Gateway {
             }
         }
 
-        if let Err(err) = upstream::build_and_store_upstream_peer(
+        if let Err(err) = upstream::prepare_upstream_peer(
             session,
             ctx,
             route,
             forwarding,
-            request_id,
-            self.upstream_signer.as_ref(),
+            content_digest,
+            peer_trusted,
             &self.upstream_resolver,
         )
         .await
@@ -306,11 +326,92 @@ impl Gateway {
     }
 }
 
+enum BodyDigestError {
+    TooLarge,
+    Io(Box<Error>),
+}
+
+/// Buffers non-streaming request bodies up to 64 KiB into Pingora's retry
+/// buffer to compute an RFC 9530 SHA-256 `Content-Digest` for `X-Plat5-Signature v2`.
+async fn prebuffer_body_digest(
+    session: &mut Session,
+    ctx: &mut GatewayContext,
+) -> std::result::Result<Option<String>, BodyDigestError> {
+    let has_te = session
+        .req_header()
+        .headers
+        .contains_key("transfer-encoding");
+    let content_length = session
+        .req_header()
+        .headers
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+
+    let should_buffer = if has_te {
+        ctx.max_body_bytes <= MAX_DIGEST_BUFFER_BYTES
+    } else {
+        match content_length {
+            Some(0) | None => false,
+            Some(len) => len <= MAX_DIGEST_BUFFER_BYTES && len <= ctx.max_body_bytes,
+        }
+    };
+    if !should_buffer {
+        return Ok(None);
+    }
+
+    session.as_mut().enable_retry_buffering();
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    while let Some(chunk) = session
+        .read_request_body()
+        .await
+        .map_err(BodyDigestError::Io)?
+    {
+        total = total.saturating_add(chunk.len() as u64);
+        ctx.body_bytes = total;
+        if total > ctx.max_body_bytes {
+            warn!(
+                body_bytes = total,
+                max_body_size = ctx.max_body_bytes,
+                "request body exceeded maximum during digest buffering"
+            );
+            return Err(BodyDigestError::TooLarge);
+        }
+        hasher.update(&chunk);
+    }
+    ctx.body_prebuffered = true;
+    if total == 0 || session.as_ref().retry_buffer_truncated() {
+        return Ok(None);
+    }
+    let sum: [u8; 32] = hasher.finalize().into();
+    Ok(Some(signing::content_digest_from_hash(sum)))
+}
+
+struct RequestHeaderExtractor<'a>(&'a pingora::http::HMap);
+
+impl Extractor for RequestHeaderExtractor<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).and_then(|v| v.to_str().ok())
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        self.0.keys().map(|k| k.as_str()).collect()
+    }
+}
+
 /// The request's trace, for a write that lands after the response.
 fn request_context(ctx: &GatewayContext) -> opentelemetry::Context {
     ctx.root_span()
         .map(|span| span.context())
         .unwrap_or_default()
+}
+
+fn peer_ip(session: &Session) -> Option<IpAddr> {
+    session
+        .client_addr()
+        .and_then(|addr| addr.as_inet())
+        .map(|sock| sock.ip())
 }
 
 /// The client IP for audit and the IP limits ([`client_ip`]). A peer that is
@@ -334,10 +435,7 @@ pub(super) fn client_ip(session: &Session, trusted: &TrustedProxies) -> String {
 
 /// `url.scheme` for the request's span ([`TrustedProxies::url_scheme`]).
 fn url_scheme(session: &Session, trusted: &TrustedProxies) -> &'static str {
-    let peer = session
-        .client_addr()
-        .and_then(|addr| addr.as_inet())
-        .map(|sock| sock.ip());
+    let peer = peer_ip(session);
     let tls = session
         .digest()
         .is_some_and(|digest| digest.ssl_digest.is_some());
@@ -409,8 +507,25 @@ impl ProxyHttp for Gateway {
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
         let query = session.req_header().uri.query().map(str::to_string);
+        let peer_trusted = self.trusted_proxies.trusts_peer(peer_ip(session));
         let scheme = url_scheme(session, &self.trusted_proxies);
-        let root_span = ctx.ensure_root_span(&method, scheme, &path, query.as_deref());
+        ctx.is_https = scheme == "https";
+
+        // B-3: extract inbound `traceparent` ONLY when the TCP peer is in TRUSTED_PROXIES.
+        let parent_cx = if peer_trusted {
+            let extracted = global::get_text_map_propagator(|propagator| {
+                propagator.extract(&RequestHeaderExtractor(&session.req_header().headers))
+            });
+            extracted
+                .span()
+                .span_context()
+                .is_valid()
+                .then_some(extracted)
+        } else {
+            None
+        };
+
+        let root_span = ctx.ensure_root_span(&method, scheme, &path, query.as_deref(), parent_cx);
         let span = tracing::info_span!(parent: &root_span, "gateway.request_filter");
 
         async {
@@ -423,6 +538,21 @@ impl ProxyHttp for Gateway {
             if session.req_header().method == http::Method::OPTIONS {
                 return self.handle_preflight(session, ctx).await;
             }
+
+            // Canonicalize and validate path segments BEFORE matching `/access/routes`
+            // or any snapshot route (closes `%73ettings` smuggling & traversal).
+            let Ok(segments) = canonicalize_path(&path) else {
+                warn!("rejected malformed or disallowed path segment");
+                return response::write_json_error(
+                    self.cors(),
+                    session,
+                    ctx,
+                    400,
+                    ApiError::invalid_request(),
+                )
+                .await;
+            };
+            let canonical_path = segments.join("/");
 
             let Some(snapshot) = self.snapshot.load_full() else {
                 warn!("control-plane snapshot not yet loaded");
@@ -437,12 +567,14 @@ impl ProxyHttp for Gateway {
             };
 
             // Route checks: the gateway's own answer. No route matches the path.
-            if session.req_header().method == http::Method::POST && path == ROUTE_CHECKS_PATH {
+            if session.req_header().method == http::Method::POST
+                && canonical_path == ROUTE_CHECKS_PATH
+            {
                 return self.handle_route_checks(session, ctx, &snapshot).await;
             }
 
             // Unmatched: 404, not counted by the failed-auth limiter.
-            let Some(matched) = snapshot.routes.find_route(&path, &method) else {
+            let Some(matched) = snapshot.routes.find_route_segments(&segments, &method) else {
                 warn!("no matching route");
                 return response::write_json_error(
                     self.cors(),
@@ -466,11 +598,34 @@ impl ProxyHttp for Gateway {
             if let Some(done) = self.reject_oversized_content_length(session, ctx).await? {
                 return Ok(done);
             }
-            self.prepare_upstream(session, ctx, &snapshot, &matched, &request_id)
+            self.prepare_upstream(session, ctx, &snapshot, &matched, &request_id, peer_trusted)
                 .await
         }
         .instrument(span)
         .await
+    }
+
+    async fn upstream_request_filter(
+        &self,
+        _session: &mut Session,
+        upstream_request: &mut RequestHeader,
+        ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        let root_span = ctx.root_span();
+        let _root_guard = root_span.as_ref().map(|span| span.enter());
+
+        let Some(pending) = ctx.pending_upstream.take() else {
+            warn!("upstream_request_filter called without staged upstream request");
+            return Err(Error::new(ErrorType::HTTPStatus(500)));
+        };
+        ctx.upstream_started_at = Some(Instant::now());
+        upstream::apply_upstream_request(
+            upstream_request,
+            ctx,
+            pending,
+            self.upstream_signer.as_ref(),
+        )
+        .map_err(|_| Error::new(ErrorType::HTTPStatus(500)))
     }
 
     async fn request_body_filter(
@@ -480,6 +635,9 @@ impl ProxyHttp for Gateway {
         _end_of_stream: bool,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
+        if ctx.body_prebuffered {
+            return Ok(());
+        }
         if let Some(chunk) = body {
             ctx.body_bytes = ctx.body_bytes.saturating_add(chunk.len() as u64);
             if ctx.body_bytes > ctx.max_body_bytes {
@@ -561,11 +719,20 @@ impl ProxyHttp for Gateway {
         let root_span = ctx.root_span();
         let _root_guard = root_span.as_ref().map(|span| span.enter());
 
+        let upstream_status = upstream_response.status.as_u16();
+        ctx.upstream_status = Some(upstream_status);
+
         if let Some(ref request_id) = ctx.request_id {
             upstream_response.insert_header("X-Request-ID", request_id)?;
         }
 
-        response::apply_security_headers(upstream_response)?;
+        let is_json = response::is_json_content_type(upstream_response);
+        response::apply_security_headers(
+            upstream_response,
+            ctx.is_https,
+            ctx.authenticated,
+            is_json,
+        )?;
         if let Some(ref info) = ctx.rate_limit {
             response::apply_rate_limit_headers(upstream_response, info)?;
         }
@@ -595,8 +762,7 @@ impl ProxyHttp for Gateway {
         let route_label = ctx.route_label().to_string();
         let user_route = ctx.audit_user_route;
         if let Some(state) = ctx.audit.as_mut() {
-            let status = upstream_response.status.as_u16();
-            state.upstream_status = Some(status);
+            state.upstream_status = Some(upstream_status);
             if let Some(raw) = details {
                 state.details = audit::parse_details(&raw);
                 if state.details.is_none() {
@@ -618,12 +784,12 @@ impl ProxyHttp for Gateway {
                     .as_deref()
                     .and_then(audit::parse_nodes)
                     .zip(named_member.as_deref().and_then(audit::parse_id));
-                if user_route && (200..300).contains(&status) && pair.is_some() {
+                if user_route && (200..300).contains(&upstream_status) && pair.is_some() {
                     state.named = pair;
                 } else {
                     warn!(
                         route = %route_label,
-                        status,
+                        status = upstream_status,
                         "ignoring audit nodes and member: not a pair on a user route's success"
                     );
                 }
@@ -654,6 +820,19 @@ impl ProxyHttp for Gateway {
         let duration = ctx.start.elapsed().as_secs_f64();
         let route = ctx.route_label().to_string();
         let method = ctx.method_label().to_string();
+
+        if ctx.forwarded {
+            if let Some(ref service) = ctx.upstream_service {
+                let up_duration = ctx
+                    .upstream_started_at
+                    .map_or(duration, |t| t.elapsed().as_secs_f64());
+                metrics::record_upstream_request(
+                    service,
+                    ctx.upstream_status.unwrap_or(0),
+                    up_duration,
+                );
+            }
+        }
 
         let error_type = logging::request_error_type(status, e.is_some());
         if let Some(ref span) = ctx.root_span {

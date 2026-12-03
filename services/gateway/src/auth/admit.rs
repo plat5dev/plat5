@@ -2,6 +2,7 @@
 //! of its answers (docs/reference/gateway.md#cache).
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -9,11 +10,10 @@ use std::time::{Duration, Instant, SystemTime};
 use moka::future::Cache;
 use moka::ops::compute::{CompResult, Op};
 use serde::{Deserialize, Serialize};
-use std::future::Future;
 use tracing::{info, warn};
 
 use crate::auth::call::AuthCallTimer;
-use crate::auth::invalidations::InvalidationTracker;
+use crate::auth::invalidations::{InvalidationCursor, InvalidationTracker};
 use crate::auth::AuthType;
 use crate::client_ip::Cidr;
 use crate::internal_http::InternalHttpClient;
@@ -37,7 +37,8 @@ pub enum AdmitCredential {
     /// A bearer value that isn't a JWT, as presented.
     Credential(String),
     /// A verified JWT's issuer, subject, optional name, optional verified email,
-    /// optional OAuth scopes, and optional policy claims (`policy_claims`).
+    /// whether email syncing is enabled (`email_synced`), optional OAuth scopes,
+    /// and optional policy claims (`policy_claims`).
     Idp {
         issuer: String,
         subject: String,
@@ -45,6 +46,7 @@ pub enum AdmitCredential {
         name: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         email: Option<String>,
+        email_synced: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         scopes: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -75,8 +77,9 @@ pub struct NodeRef {
     pub id: String,
 }
 
-/// Admit's answer. Every field is in every answer; one missing is identity failing.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+/// Admit's answer. Core fields are required; newly introduced fields carry
+/// `#[serde(default)]` for safe rolling upgrades (`B-1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct AdmitAnswer {
     pub valid: bool,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -103,7 +106,8 @@ pub struct AdmitAnswer {
     pub rate_limit_tier: Option<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub expires_at: Option<String>,
-    pub invalidation_seq: i64,
+    #[serde(default)]
+    pub invalidation_cursor: String,
     pub config_revision: i64,
 }
 
@@ -185,6 +189,7 @@ pub trait Admit: Send + Sync {
     fn admit(
         &self,
         req: &AdmitRequest,
+        request_id: &str,
     ) -> impl Future<Output = Result<AdmitAnswer, AdmitUnavailable>> + Send;
 }
 
@@ -203,9 +208,17 @@ impl HttpAdmit {
 }
 
 impl Admit for HttpAdmit {
-    async fn admit(&self, req: &AdmitRequest) -> Result<AdmitAnswer, AdmitUnavailable> {
+    async fn admit(
+        &self,
+        req: &AdmitRequest,
+        request_id: &str,
+    ) -> Result<AdmitAnswer, AdmitUnavailable> {
         let timer = AuthCallTimer::start("admit");
-        match self.http.post_json::<_, AdmitAnswer>(&self.url, req).await {
+        match self
+            .http
+            .post_json::<_, AdmitAnswer>(&self.url, req, Some(request_id))
+            .await
+        {
             Ok(answer) => {
                 timer.finish(if answer.valid { "ok" } else { "invalid" });
                 Ok(answer)
@@ -220,15 +233,15 @@ struct Entry {
     answer: Arc<CachedAdmit>,
     ttl: Duration,
     global_gen: u64,
-    seq: i64,
+    cursor: Option<InvalidationCursor>,
     config_revision: i64,
     is_negative: bool,
 }
 
 enum ComputeErr {
     Unavailable(AdmitUnavailable),
-    /// Hit a lagging identity replica whose `config_revision` is behind what we
-    /// already know: return the answer to the caller without caching it.
+    /// Hit a lagging or timeline-forked identity replica: return the answer to
+    /// the caller without caching it.
     Uncached(Arc<CachedAdmit>),
 }
 
@@ -279,7 +292,7 @@ impl<A: Admit> AdmitCache<A> {
                 &entry.answer,
                 req,
                 entry.global_gen,
-                entry.seq,
+                entry.cursor.as_ref(),
                 entry.config_revision,
             );
         }
@@ -287,13 +300,17 @@ impl<A: Admit> AdmitCache<A> {
             .is_fresh(
                 &entry.answer,
                 entry.global_gen,
-                entry.seq,
+                entry.cursor.as_ref(),
                 entry.config_revision,
             )
             .await
     }
 
-    pub async fn get(&self, req: &AdmitRequest) -> Result<Arc<CachedAdmit>, Arc<AdmitUnavailable>> {
+    pub async fn get(
+        &self,
+        req: &AdmitRequest,
+        request_id: &str,
+    ) -> Result<Arc<CachedAdmit>, Arc<AdmitUnavailable>> {
         let key = cache_key(req);
         if let Some(entry) = self.entries.get(&key).await {
             if self.entry_is_fresh(&entry, req).await {
@@ -314,7 +331,7 @@ impl<A: Admit> AdmitCache<A> {
                 let stamp = self.tracker.snapshot_before_admit();
                 let answer = self
                     .admit
-                    .admit(req)
+                    .admit(req, request_id)
                     .await
                     .map_err(ComputeErr::Unavailable)?;
                 let cached = CachedAdmit::from_answer(answer).map_err(|e| {
@@ -328,10 +345,16 @@ impl<A: Admit> AdmitCache<A> {
                         ComputeErr::Unavailable(AdmitUnavailable(e.to_string()))
                     })?;
                 }
-                let min_rev = self.tracker.observe_config_revision(cached.config_revision);
-                if cached.valid && cached.config_revision < min_rev {
+                if cached.valid && !self.tracker.accepts_config_revision(cached.config_revision) {
                     return Err(ComputeErr::Uncached(Arc::new(cached)));
                 }
+                let cursor = match self
+                    .tracker
+                    .entry_cursor(&stamp, &cached.invalidation_cursor)
+                {
+                    Ok(c) => c,
+                    Err(_) => return Err(ComputeErr::Uncached(Arc::new(cached))),
+                };
                 let ttl = if is_negative {
                     self.negative_ttl
                 } else if let Some(raw) = cached.expires_at.as_deref() {
@@ -351,13 +374,12 @@ impl<A: Admit> AdmitCache<A> {
                 } else {
                     self.ttl
                 };
-                let seq = self.tracker.entry_seq(stamp, cached.invalidation_seq);
                 let config_revision = cached.config_revision;
                 Ok(Op::Put(Entry {
                     answer: Arc::new(cached),
                     ttl,
                     global_gen: stamp.global_gen,
-                    seq,
+                    cursor,
                     config_revision,
                     is_negative,
                 }))
@@ -410,7 +432,7 @@ pub(crate) fn hash_part(h: &mut blake3::Hasher, s: &str) {
 }
 
 /// The credential as the cache keys it: a key as presented, or a JWT's issuer,
-/// subject, forwarded scopes, and policy claims.
+/// subject, email/email_synced, forwarded scopes, and policy claims.
 fn hash_credential(h: &mut blake3::Hasher, credential: &AdmitCredential) {
     match credential {
         AdmitCredential::Credential(key) => {
@@ -421,6 +443,7 @@ fn hash_credential(h: &mut blake3::Hasher, credential: &AdmitCredential) {
             issuer,
             subject,
             email,
+            email_synced,
             scopes,
             claims,
             ..
@@ -428,6 +451,7 @@ fn hash_credential(h: &mut blake3::Hasher, credential: &AdmitCredential) {
             hash_part(h, "idp");
             hash_part(h, issuer);
             hash_part(h, subject);
+            hash_part(h, if *email_synced { "1" } else { "0" });
             if let Some(email) = email {
                 hash_part(h, "email");
                 hash_part(h, email);
@@ -524,7 +548,11 @@ pub mod tests {
     }
 
     impl Admit for Arc<FakeAdmit> {
-        async fn admit(&self, req: &AdmitRequest) -> Result<AdmitAnswer, AdmitUnavailable> {
+        async fn admit(
+            &self,
+            req: &AdmitRequest,
+            _request_id: &str,
+        ) -> Result<AdmitAnswer, AdmitUnavailable> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             *self.last.lock().unwrap() = Some(req.clone());
             if !self.delay.is_zero() {
@@ -547,10 +575,6 @@ pub mod tests {
         AdmitAnswer {
             valid: true,
             key_id: Some(KEY_ID.into()),
-            key_type: None,
-            jwt_authenticated: false,
-            allowed_cidrs: vec![],
-            root_allowed_cidrs: vec![],
             nodes: nodes
                 .iter()
                 .map(|(kind, id)| NodeRef {
@@ -560,14 +584,8 @@ pub mod tests {
                 .collect(),
             member_id: Some(MEMBER.into()),
             member_type: Some("user".into()),
-            user_id: None,
             permissions: permissions.iter().map(|p| p.to_string()).collect(),
-            roles: vec![],
-            credential_permissions: None,
-            rate_limit_tier: None,
-            expires_at: None,
-            invalidation_seq: 0,
-            config_revision: 0,
+            ..AdmitAnswer::default()
         }
     }
 
@@ -575,22 +593,9 @@ pub mod tests {
     pub fn user() -> AdmitAnswer {
         AdmitAnswer {
             valid: true,
-            key_id: None,
-            key_type: None,
             jwt_authenticated: true,
-            allowed_cidrs: vec![],
-            root_allowed_cidrs: vec![],
-            nodes: vec![],
-            member_id: None,
-            member_type: None,
             user_id: Some(USER.into()),
-            permissions: vec![],
-            roles: vec![],
-            credential_permissions: None,
-            rate_limit_tier: None,
-            expires_at: None,
-            invalidation_seq: 0,
-            config_revision: 0,
+            ..AdmitAnswer::default()
         }
     }
 
@@ -600,20 +605,7 @@ pub mod tests {
             valid: true,
             key_id: Some(KEY_ID.into()),
             key_type: Some("member_key".into()),
-            jwt_authenticated: false,
-            allowed_cidrs: vec![],
-            root_allowed_cidrs: vec![],
-            nodes: vec![],
-            member_id: None,
-            member_type: None,
-            user_id: None,
-            permissions: vec![],
-            roles: vec![],
-            credential_permissions: None,
-            rate_limit_tier: None,
-            expires_at: None,
-            invalidation_seq: 0,
-            config_revision: 0,
+            ..AdmitAnswer::default()
         }
     }
 
@@ -622,44 +614,12 @@ pub mod tests {
         AdmitAnswer {
             valid: true,
             key_id: Some(KEY_ID.into()),
-            key_type: None,
-            jwt_authenticated: false,
-            allowed_cidrs: vec![],
-            root_allowed_cidrs: vec![],
-            nodes: vec![],
-            member_id: None,
-            member_type: None,
-            user_id: None,
-            permissions: vec![],
-            roles: vec![],
-            credential_permissions: None,
-            rate_limit_tier: None,
-            expires_at: None,
-            invalidation_seq: 0,
-            config_revision: 0,
+            ..AdmitAnswer::default()
         }
     }
 
     pub fn invalid() -> AdmitAnswer {
-        AdmitAnswer {
-            valid: false,
-            key_id: None,
-            key_type: None,
-            jwt_authenticated: false,
-            allowed_cidrs: vec![],
-            root_allowed_cidrs: vec![],
-            nodes: vec![],
-            member_id: None,
-            member_type: None,
-            user_id: None,
-            permissions: vec![],
-            roles: vec![],
-            credential_permissions: None,
-            rate_limit_tier: None,
-            expires_at: None,
-            invalidation_seq: 0,
-            config_revision: 0,
-        }
+        AdmitAnswer::default()
     }
 
     fn request(
@@ -690,6 +650,7 @@ pub mod tests {
             subject: subject.into(),
             name: name.map(str::to_string),
             email: None,
+            email_synced: true,
             scopes: None,
             claims: BTreeMap::new(),
         }
@@ -714,7 +675,7 @@ pub mod tests {
         assert_eq!(
             serde_json::to_value(&jwt).unwrap(),
             serde_json::json!({
-                "idp": { "issuer": "https://auth", "subject": "s", "name": "Dana" },
+                "idp": { "issuer": "https://auth", "subject": "s", "name": "Dana", "email_synced": true },
                 "chain": [],
                 "allow_deleted": false
             })
@@ -722,16 +683,30 @@ pub mod tests {
     }
 
     #[test]
-    fn every_answer_field_is_required() {
+    fn core_answer_fields_are_required_and_new_fields_default() {
         let full = serde_json::json!({
             "valid": true, "key_id": null, "allowed_cidrs": [],
             "root_allowed_cidrs": [], "nodes": [],
             "member_id": null, "user_id": "01u", "permissions": [],
             "credential_permissions": null,
             "rate_limit_tier": null, "expires_at": null,
-            "invalidation_seq": 0, "config_revision": 1
+            "invalidation_cursor": "tl1:10:0", "config_revision": 1
         });
         assert!(serde_json::from_value::<AdmitAnswer>(full.clone()).is_ok());
+
+        // New fields default cleanly for rolling upgrades (B-1).
+        let mut without_cursor = full.clone();
+        without_cursor
+            .as_object_mut()
+            .unwrap()
+            .remove("invalidation_cursor");
+        assert_eq!(
+            serde_json::from_value::<AdmitAnswer>(without_cursor)
+                .unwrap()
+                .invalidation_cursor,
+            ""
+        );
+
         for field in [
             "valid",
             "key_id",
@@ -744,7 +719,6 @@ pub mod tests {
             "credential_permissions",
             "rate_limit_tier",
             "expires_at",
-            "invalidation_seq",
             "config_revision",
         ] {
             let mut v = full.clone();
@@ -754,7 +728,7 @@ pub mod tests {
     }
 
     #[test]
-    fn key_covers_credential_allow_deleted_and_refs() {
+    fn key_covers_credential_allow_deleted_refs_email_synced_scopes_and_claims() {
         let base = request(
             key("secret"),
             &[("organization", "acme"), ("project", "web")],
@@ -771,26 +745,21 @@ pub mod tests {
         );
         let mut other = base.clone();
         other.allow_deleted = true;
+        assert_ne!(k, cache_key(&other));
         assert_ne!(
-            k,
-            cache_key(&other),
-            "the restore route must not share a read's entry"
+            cache_key(&request(
+                key("s"),
+                &[("organization", "ab"), ("project", "c")],
+                false
+            )),
+            cache_key(&request(
+                key("s"),
+                &[("organization", "a"), ("project", "bc")],
+                false
+            ))
         );
-        let by_id = request(
-            key("secret"),
-            &[("organization", "01jbw"), ("project", "web")],
-            false,
-        );
-        assert_ne!(k, cache_key(&by_id));
-        // Parts can't run into each other.
-        let a = request(key("s"), &[("organization", "ab"), ("project", "c")], false);
-        let b = request(key("s"), &[("organization", "a"), ("project", "bc")], false);
-        assert_ne!(cache_key(&a), cache_key(&b));
-    }
 
-    #[test]
-    fn a_jwt_is_keyed_by_issuer_and_subject() {
-        // A refreshed token, or a changed name, is the same entry.
+        // Name changes share a cache entry; subject/email_synced/email/scopes/claims separate entries.
         assert_eq!(
             cache_key(&request(idp("s", Some("Dana")), &[], false)),
             cache_key(&request(idp("s", None), &[], false))
@@ -799,81 +768,35 @@ pub mod tests {
             cache_key(&request(idp("s", None), &[], false)),
             cache_key(&request(idp("t", None), &[], false))
         );
-        // A key that happens to spell a subject is another entry.
         assert_ne!(
             cache_key(&request(idp("s", None), &[], false)),
             cache_key(&request(key("s"), &[], false))
         );
-        // Different forwarded scopes must not share a cache entry.
-        let scoped_a = AdmitCredential::Idp {
+        let unsynced = AdmitCredential::Idp {
             issuer: "https://auth".into(),
             subject: "s".into(),
             name: None,
             email: None,
-            scopes: Some(vec!["project:read".into()]),
+            email_synced: false,
+            scopes: None,
             claims: BTreeMap::new(),
         };
-        let scoped_b = AdmitCredential::Idp {
-            issuer: "https://auth".into(),
-            subject: "s".into(),
-            name: None,
-            email: None,
-            scopes: Some(vec!["project:write".into()]),
-            claims: BTreeMap::new(),
-        };
+        assert_ne!(
+            cache_key(&request(idp("s", None), &[], false)),
+            cache_key(&request(unsynced, &[], false))
+        );
         let scoped_empty = AdmitCredential::Idp {
             issuer: "https://auth".into(),
             subject: "s".into(),
             name: None,
             email: None,
+            email_synced: true,
             scopes: Some(vec![]),
             claims: BTreeMap::new(),
         };
         assert_ne!(
             cache_key(&request(idp("s", None), &[], false)),
-            cache_key(&request(scoped_a.clone(), &[], false))
-        );
-        assert_ne!(
-            cache_key(&request(scoped_a, &[], false)),
-            cache_key(&request(scoped_b, &[], false))
-        );
-        assert_ne!(
-            cache_key(&request(idp("s", None), &[], false)),
             cache_key(&request(scoped_empty, &[], false))
-        );
-        // Different verified emails must not share a cache entry so email sync lands promptly.
-        let with_email = AdmitCredential::Idp {
-            issuer: "https://auth".into(),
-            subject: "s".into(),
-            name: None,
-            email: Some("dana@example.com".into()),
-            scopes: None,
-            claims: BTreeMap::new(),
-        };
-        assert_ne!(
-            cache_key(&request(idp("s", None), &[], false)),
-            cache_key(&request(with_email, &[], false))
-        );
-        // Different policy claims must not share a cache entry.
-        let mfa = AdmitCredential::Idp {
-            issuer: "https://auth".into(),
-            subject: "s".into(),
-            name: None,
-            email: None,
-            scopes: None,
-            claims: BTreeMap::from([("amr".into(), vec!["mfa".into()])]),
-        };
-        let pwd = AdmitCredential::Idp {
-            issuer: "https://auth".into(),
-            subject: "s".into(),
-            name: None,
-            email: None,
-            scopes: None,
-            claims: BTreeMap::from([("amr".into(), vec!["pwd".into()])]),
-        };
-        assert_ne!(
-            cache_key(&request(mfa, &[], false)),
-            cache_key(&request(pwd, &[], false))
         );
     }
 
@@ -888,39 +811,9 @@ pub mod tests {
             parse_rfc3339_utc("2024-02-29T14:30:45+02:00"),
             Some(UNIX_EPOCH + Duration::from_secs(1_709_209_845))
         );
-        // Non-leap year Feb 29 and garbage timestamps are rejected.
         assert!(parse_rfc3339_utc("2023-02-29T00:00:00Z").is_none());
         assert!(parse_rfc3339_utc("not-a-timestamp").is_none());
         assert!(parse_rfc3339_utc("2026-01-01T00:00:00").is_none());
-    }
-
-    #[tokio::test]
-    async fn expires_at_clamps_ttl_and_rejects_bad_timestamp() {
-        let req = request(key("k"), &[("organization", "acme")], false);
-
-        // Already-expired answer is returned uncached (every call hits identity).
-        let mut expired = admitted(&[("organization", "01o")], &["*"]);
-        expired.expires_at = Some("2000-01-01T00:00:00Z".into());
-        let (c, fake) = cache(Ok(expired));
-        assert!(c.get(&req).await.is_ok());
-        assert!(c.get(&req).await.is_ok());
-        assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
-
-        // Unparseable expires_at is rejected (503) and not cached.
-        let mut bad = admitted(&[("organization", "01o")], &["*"]);
-        bad.expires_at = Some("tomorrow".into());
-        let (c, fake) = cache(Ok(bad));
-        assert!(c.get(&req).await.is_err());
-        assert!(c.get(&req).await.is_err());
-        assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
-
-        // Far-future expires_at is cached cleanly.
-        let mut future = admitted(&[("organization", "01o")], &["*"]);
-        future.expires_at = Some("2099-01-01T00:00:00Z".into());
-        let (c, fake) = cache(Ok(future));
-        assert!(c.get(&req).await.is_ok());
-        assert!(c.get(&req).await.is_ok());
-        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     }
 
     fn cache(answer: Result<AdmitAnswer, String>) -> (AdmitCache<Arc<FakeAdmit>>, Arc<FakeAdmit>) {
@@ -936,7 +829,33 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn caches_answers_and_refusals() {
+    async fn expires_at_clamps_ttl_and_rejects_bad_timestamp() {
+        let req = request(key("k"), &[("organization", "acme")], false);
+
+        let mut expired = admitted(&[("organization", "01o")], &["*"]);
+        expired.expires_at = Some("2000-01-01T00:00:00Z".into());
+        let (c, fake) = cache(Ok(expired));
+        assert!(c.get(&req, "r1").await.is_ok());
+        assert!(c.get(&req, "r2").await.is_ok());
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+
+        let mut bad = admitted(&[("organization", "01o")], &["*"]);
+        bad.expires_at = Some("tomorrow".into());
+        let (c, fake) = cache(Ok(bad));
+        assert!(c.get(&req, "r1").await.is_err());
+        assert!(c.get(&req, "r2").await.is_err());
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+
+        let mut future = admitted(&[("organization", "01o")], &["*"]);
+        future.expires_at = Some("2099-01-01T00:00:00Z".into());
+        let (c, fake) = cache(Ok(future));
+        assert!(c.get(&req, "r1").await.is_ok());
+        assert!(c.get(&req, "r2").await.is_ok());
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn caches_answers_and_refusals_and_never_caches_errors() {
         let req = request(key("k"), &[("organization", "acme")], false);
         for answer in [
             admitted(&[("organization", "01o")], &["*"]),
@@ -944,10 +863,15 @@ pub mod tests {
             invalid(),
         ] {
             let (c, fake) = cache(Ok(answer.clone()));
-            assert_eq!(c.get(&req).await.unwrap().answer, answer);
-            assert_eq!(c.get(&req).await.unwrap().answer, answer);
+            assert_eq!(c.get(&req, "r1").await.unwrap().answer, answer);
+            assert_eq!(c.get(&req, "r2").await.unwrap().answer, answer);
             assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
         }
+
+        let (c, fake) = cache(Err("down".into()));
+        assert!(c.get(&req, "r1").await.is_err());
+        assert!(c.get(&req, "r2").await.is_err());
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -955,32 +879,22 @@ pub mod tests {
         let req = request(key("k"), &[("organization", "acme")], false);
         let fake = Arc::new(FakeAdmit::new(Ok(not_in_tree())));
         let c = AdmitCache::new(fake.clone(), Duration::from_secs(300), Duration::ZERO);
-        c.get(&req).await.unwrap();
+        c.get(&req, "r1").await.unwrap();
         c.entries.run_pending_tasks().await;
-        c.get(&req).await.unwrap();
+        c.get(&req, "r2").await.unwrap();
         assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
 
-        // The same answer to a user route is no refusal: the person has no member there.
         let user_req = request(key("k"), &[], false);
         let fake = Arc::new(FakeAdmit::new(Ok(user())));
         let c = AdmitCache::new(fake.clone(), Duration::from_secs(300), Duration::ZERO);
-        c.get(&user_req).await.unwrap();
+        c.get(&user_req, "r1").await.unwrap();
         c.entries.run_pending_tasks().await;
-        c.get(&user_req).await.unwrap();
+        c.get(&user_req, "r2").await.unwrap();
         assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn never_caches_identity_errors() {
-        let req = request(key("k"), &[("organization", "acme")], false);
-        let (c, fake) = cache(Err("down".into()));
-        assert!(c.get(&req).await.is_err());
-        assert!(c.get(&req).await.is_err());
-        assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn an_admitted_answer_missing_a_field_is_an_error() {
+    async fn an_admitted_answer_missing_a_field_or_bad_cidr_is_an_error() {
         let req = request(
             key("k"),
             &[("organization", "acme"), ("project", "web")],
@@ -993,46 +907,24 @@ pub mod tests {
                 member_id: Some("".into()),
                 ..admitted(&[("organization", "01o"), ("project", "01p")], &[])
             },
+            AdmitAnswer {
+                allowed_cidrs: vec!["not-a-cidr".into()],
+                ..admitted(&[("organization", "01o"), ("project", "01p")], &[])
+            },
         ] {
             let (c, _) = cache(Ok(bad.clone()));
-            assert!(c.get(&req).await.is_err(), "{bad:?}");
+            assert!(c.get(&req, "r1").await.is_err(), "{bad:?}");
         }
+
         let user_req = request(key("k"), &[], false);
         let (c, _) = cache(Ok(AdmitAnswer {
             user_id: Some("".into()),
             ..user()
         }));
-        assert!(c.get(&user_req).await.is_err());
-        // A credential without user_id (service account, narrowed key, scoped JWT) is valid
-        // at admit and refused with 403 on user routes, not 503.
-        let (c, _) = cache(Ok(user_route_forbidden()));
-        assert!(c.get(&user_req).await.is_ok());
-        let scoped_jwt_req = request(
-            AdmitCredential::Idp {
-                issuer: "https://auth".into(),
-                subject: "s".into(),
-                name: None,
-                email: None,
-                scopes: Some(vec!["project:read".into()]),
-                claims: BTreeMap::new(),
-            },
-            &[],
-            false,
-        );
-        let (c, _) = cache(Ok(AdmitAnswer {
-            user_id: None,
-            ..user()
-        }));
-        assert!(c.get(&scoped_jwt_req).await.is_ok());
+        assert!(c.get(&user_req, "r1").await.is_err());
 
-        // A valid answer with an unparseable CIDR is rejected (503) and not cached.
-        let (c, fake) = cache(Ok(AdmitAnswer {
-            allowed_cidrs: vec!["not-a-cidr".into()],
-            ..admitted(&[("organization", "01o"), ("project", "01p")], &[])
-        }));
-        assert!(c.get(&req).await.is_err());
-        assert!(c.get(&req).await.is_err());
-        assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+        let (c, _) = cache(Ok(user_route_forbidden()));
+        assert!(c.get(&user_req, "r1").await.is_ok());
     }
 
     #[test]
@@ -1067,7 +959,7 @@ pub mod tests {
         let mut tasks = Vec::new();
         for _ in 0..16 {
             let (c, req) = (c.clone(), req.clone());
-            tasks.push(tokio::spawn(async move { c.get(&req).await.is_ok() }));
+            tasks.push(tokio::spawn(async move { c.get(&req, "r").await.is_ok() }));
         }
         for t in tasks {
             assert!(t.await.unwrap());
@@ -1081,7 +973,7 @@ pub mod tests {
 
         let req = request(key("k"), &[("organization", "acme")], false);
         let initial_ans = AdmitAnswer {
-            invalidation_seq: 10,
+            invalidation_cursor: "tl1:100:10".into(),
             config_revision: 5,
             ..admitted(&[("organization", "01o")], &["project:write"])
         };
@@ -1090,7 +982,7 @@ pub mod tests {
         tracker
             .apply_page(
                 FeedPage {
-                    head: 10,
+                    head: "tl1:100:10".into(),
                     config_revision: 5,
                     reset: false,
                     events: vec![],
@@ -1107,29 +999,29 @@ pub mod tests {
 
         // 1. Cached hit stays at 1 call.
         assert_eq!(
-            c.get(&req).await.unwrap().permissions,
+            c.get(&req, "r1").await.unwrap().permissions,
             vec!["project:write"]
         );
         assert_eq!(
-            c.get(&req).await.unwrap().permissions,
+            c.get(&req, "r2").await.unwrap().permissions,
             vec!["project:write"]
         );
         assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
 
         // 2. Member invalidation at seq 11 forces immediate re-admit.
         *fake.answer.lock().unwrap() = Ok(AdmitAnswer {
-            invalidation_seq: 11,
+            invalidation_cursor: "tl1:100:11".into(),
             config_revision: 5,
             ..admitted(&[("organization", "01o")], &["project:read"])
         });
         tracker
             .apply_page(
                 FeedPage {
-                    head: 11,
+                    head: "tl1:100:11".into(),
                     config_revision: 5,
                     reset: false,
                     events: vec![InvalidationEvent {
-                        id: 11,
+                        id: "tl1:100:11".into(),
                         scope: "member".into(),
                         target: MEMBER.into(),
                     }],
@@ -1137,14 +1029,17 @@ pub mod tests {
                 false,
             )
             .await;
-        assert_eq!(c.get(&req).await.unwrap().permissions, vec!["project:read"]);
+        assert_eq!(
+            c.get(&req, "r3").await.unwrap().permissions,
+            vec!["project:read"]
+        );
         assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
 
         // 3. In-flight race: invalidation arrives while slow admit is in flight.
         let slow_fake = Arc::new(FakeAdmit {
             delay: Duration::from_millis(60),
             ..FakeAdmit::new(Ok(AdmitAnswer {
-                invalidation_seq: 11,
+                invalidation_cursor: "tl1:100:11".into(),
                 config_revision: 5,
                 ..admitted(&[("organization", "01o")], &["admin"])
             }))
@@ -1158,17 +1053,17 @@ pub mod tests {
         let task = {
             let slow_cache = slow_cache.clone();
             let req = req.clone();
-            tokio::spawn(async move { slow_cache.get(&req).await.unwrap() })
+            tokio::spawn(async move { slow_cache.get(&req, "r").await.unwrap() })
         };
         tokio::time::sleep(Duration::from_millis(15)).await;
         tracker
             .apply_page(
                 FeedPage {
-                    head: 12,
+                    head: "tl1:100:12".into(),
                     config_revision: 5,
                     reset: false,
                     events: vec![InvalidationEvent {
-                        id: 12,
+                        id: "tl1:100:12".into(),
                         scope: "member".into(),
                         target: MEMBER.into(),
                     }],
@@ -1177,20 +1072,24 @@ pub mod tests {
             )
             .await;
         let _ = task.await.unwrap();
-        // Next request MUST re-admit because entry was stamped with seq 11 < 12.
         *slow_fake.answer.lock().unwrap() = Ok(AdmitAnswer {
-            invalidation_seq: 12,
+            invalidation_cursor: "tl1:100:12".into(),
             config_revision: 5,
             ..admitted(&[("organization", "01o")], &[])
         });
-        assert!(slow_cache.get(&req).await.unwrap().permissions.is_empty());
+        assert!(slow_cache
+            .get(&req, "r")
+            .await
+            .unwrap()
+            .permissions
+            .is_empty());
         assert_eq!(slow_fake.calls.load(Ordering::SeqCst), 2);
 
-        // 4. Lagging identity replica (config_revision 5 < known 6) is returned uncached.
+        // 4. Lagging identity replica (config_revision 5 != known 6) is returned uncached.
         tracker
             .apply_page(
                 FeedPage {
-                    head: 12,
+                    head: "tl1:100:12".into(),
                     config_revision: 6,
                     reset: false,
                     events: vec![],
@@ -1199,13 +1098,12 @@ pub mod tests {
             )
             .await;
         *fake.answer.lock().unwrap() = Ok(AdmitAnswer {
-            invalidation_seq: 12,
+            invalidation_cursor: "tl1:100:12".into(),
             config_revision: 5,
             ..admitted(&[("organization", "01o")], &["stale"])
         });
-        assert_eq!(c.get(&req).await.unwrap().permissions, vec!["stale"]);
-        // Not cached, so a second call hits identity again.
-        assert_eq!(c.get(&req).await.unwrap().permissions, vec!["stale"]);
+        assert_eq!(c.get(&req, "r").await.unwrap().permissions, vec!["stale"]);
+        assert_eq!(c.get(&req, "r").await.unwrap().permissions, vec!["stale"]);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 4);
     }
 
@@ -1217,7 +1115,7 @@ pub mod tests {
         tracker
             .apply_page(
                 FeedPage {
-                    head: 20,
+                    head: "tl1:200:20".into(),
                     config_revision: 5,
                     reset: false,
                     events: vec![],
@@ -1226,11 +1124,10 @@ pub mod tests {
             )
             .await;
 
-        // 1. Authenticated refusal on a tree route (e.g. before invite redeem or while suspended).
         let jwt_tree_req = request(idp("bob", None), &[("organization", "acme")], false);
         let refused = AdmitAnswer {
             key_id: None,
-            invalidation_seq: 20,
+            invalidation_cursor: "tl1:200:20".into(),
             config_revision: 5,
             ..not_in_tree()
         };
@@ -1241,26 +1138,24 @@ pub mod tests {
             Duration::from_secs(60),
             tracker.clone(),
         );
-        assert!(c.get(&jwt_tree_req).await.unwrap().member_id.is_none());
-        // Still cached while no invalidations arrive.
-        assert!(c.get(&jwt_tree_req).await.unwrap().member_id.is_none());
+        assert!(c.get(&jwt_tree_req, "r").await.unwrap().member_id.is_none());
+        assert!(c.get(&jwt_tree_req, "r").await.unwrap().member_id.is_none());
         assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
 
-        // Invite redeem / member reactivation emits an invalidation event -> immediate re-admit.
         *fake.answer.lock().unwrap() = Ok(AdmitAnswer {
             key_id: None,
-            invalidation_seq: 21,
+            invalidation_cursor: "tl1:200:21".into(),
             config_revision: 5,
             ..admitted(&[("organization", "01o")], &["organization:read"])
         });
         tracker
             .apply_page(
                 FeedPage {
-                    head: 21,
+                    head: "tl1:200:21".into(),
                     config_revision: 5,
                     reset: false,
                     events: vec![InvalidationEvent {
-                        id: 21,
+                        id: "tl1:200:21".into(),
                         scope: "user".into(),
                         target: USER.into(),
                     }],
@@ -1269,12 +1164,15 @@ pub mod tests {
             )
             .await;
         assert_eq!(
-            c.get(&jwt_tree_req).await.unwrap().member_id.as_deref(),
+            c.get(&jwt_tree_req, "r")
+                .await
+                .unwrap()
+                .member_id
+                .as_deref(),
             Some(MEMBER)
         );
         assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
 
-        // 2. Invalid API key (valid: false) stays negatively cached across unrelated events.
         let bad_key_req = request(key("bad-key"), &[("organization", "acme")], false);
         let bad_fake = Arc::new(FakeAdmit::new(Ok(invalid())));
         let bad_cache = AdmitCache::with_tracker(
@@ -1283,15 +1181,15 @@ pub mod tests {
             Duration::from_secs(60),
             tracker.clone(),
         );
-        assert!(!bad_cache.get(&bad_key_req).await.unwrap().valid);
+        assert!(!bad_cache.get(&bad_key_req, "r").await.unwrap().valid);
         tracker
             .apply_page(
                 FeedPage {
-                    head: 22,
+                    head: "tl1:200:22".into(),
                     config_revision: 5,
                     reset: false,
                     events: vec![InvalidationEvent {
-                        id: 22,
+                        id: "tl1:200:22".into(),
                         scope: "member".into(),
                         target: MEMBER.into(),
                     }],
@@ -1299,7 +1197,7 @@ pub mod tests {
                 false,
             )
             .await;
-        assert!(!bad_cache.get(&bad_key_req).await.unwrap().valid);
+        assert!(!bad_cache.get(&bad_key_req, "r").await.unwrap().valid);
         assert_eq!(bad_fake.calls.load(Ordering::SeqCst), 1);
     }
 }

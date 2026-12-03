@@ -9,7 +9,6 @@ import (
 
 func TestFromErrorNeverTurnsAClientErrorInto500(t *testing.T) {
 	for _, code := range []int{
-		fiber.StatusMethodNotAllowed,
 		fiber.StatusUnsupportedMediaType,
 		fiber.StatusUnprocessableEntity,
 		fiber.StatusRequestHeaderFieldsTooLarge,
@@ -18,6 +17,9 @@ func TestFromErrorNeverTurnsAClientErrorInto500(t *testing.T) {
 		if got.Status != fiber.StatusBadRequest || got.Code != "INVALID_REQUEST" {
 			t.Errorf("fiber %d: got %d %s, want 400 INVALID_REQUEST", code, got.Status, got.Code)
 		}
+	}
+	if got := FromError(fiber.NewError(fiber.StatusMethodNotAllowed)); got.Status != fiber.StatusMethodNotAllowed || got.Code != "METHOD_NOT_ALLOWED" {
+		t.Errorf("fiber 405: got %d %s, want 405 METHOD_NOT_ALLOWED", got.Status, got.Code)
 	}
 	if got := FromError(fiber.ErrUnprocessableEntity); got.Status != fiber.StatusBadRequest {
 		t.Errorf("Bind().Body's 422: got %d", got.Status)
@@ -28,6 +30,7 @@ func TestFromErrorKeepsTheStatusesItKnows(t *testing.T) {
 	for code, want := range map[int]string{
 		fiber.StatusBadRequest:            "INVALID_REQUEST",
 		fiber.StatusNotFound:              "NOT_FOUND",
+		fiber.StatusMethodNotAllowed:      "METHOD_NOT_ALLOWED",
 		fiber.StatusRequestEntityTooLarge: "PAYLOAD_TOO_LARGE",
 		fiber.StatusServiceUnavailable:    "SERVICE_UNAVAILABLE",
 	} {

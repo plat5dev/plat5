@@ -3,50 +3,37 @@ package db
 import (
 	"context"
 	"fmt"
-	"regexp"
-	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/plat5dev/plat5/internal/svc/dbmigrate"
 )
 
-const Schema = "identity"
-
-var schemaNameRe = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+const (
+	Schema                  = "identity"
+	defaultStatementTimeout = 15 * time.Second
+	defaultIdleInTxTimeout  = 5 * time.Second
+)
 
 func Connect(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	return ConnectSchema(ctx, databaseURL, Schema)
 }
 
 func ConnectSchema(ctx context.Context, databaseURL, schema string) (*pgxpool.Pool, error) {
-	if !schemaNameRe.MatchString(schema) {
-		return nil, fmt.Errorf("invalid schema name %q", schema)
-	}
 	if databaseURL == "" {
 		return nil, fmt.Errorf("database URL is required")
 	}
-
+	afterConnect, err := dbmigrate.AfterConnectSetup(schema, defaultStatementTimeout, defaultIdleInTxTimeout)
+	if err != nil {
+		return nil, err
+	}
 	cfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("parse DATABASE_URL: %w", err)
 	}
-
-	if !strings.Contains(databaseURL, "pool_max_conns") {
-		cfg.MaxConns = 10
-	}
-	if !strings.Contains(databaseURL, "pool_min_conns") {
-		cfg.MinConns = 1
-	}
-	if !strings.Contains(databaseURL, "pool_max_conn_lifetime") {
-		cfg.MaxConnLifetime = time.Hour
-	}
-
-	quoted := pgx.Identifier{schema}.Sanitize()
-	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
-		_, err := conn.Exec(ctx, "SET search_path TO "+quoted)
-		return err
-	}
+	dbmigrate.ApplyPoolConfig(cfg, databaseURL, 10, 1)
+	cfg.AfterConnect = afterConnect
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {

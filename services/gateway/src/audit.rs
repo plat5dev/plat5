@@ -47,6 +47,7 @@ const INTENT_BUDGET: Duration = Duration::from_secs(1);
 
 const BACKGROUND_QUEUE: usize = 10_000;
 const BACKGROUND_IN_FLIGHT: usize = 64;
+const BACKGROUND_MAX_TASKS: usize = 1_024;
 const BACKGROUND_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Wait before each background retry. About five minutes in all, then it's dropped.
 const BACKGROUND_BACKOFF: &[Duration] = &[
@@ -355,7 +356,7 @@ impl Audit {
         let _ = tokio::time::timeout(timeout, done.wait_for(|&finished| finished)).await;
     }
 
-    /// Write the intent, retrying within [`INTENT_BUDGET`]. Err = the gateway did not
+    /// Write the intent, retrying within the intent budget. Err = the gateway did not
     /// see it written; the caller answers 503 and does not forward.
     pub async fn write_intent(&self, intent: &Intent) -> Result<(), IntentNotWritten> {
         let Some(inner) = &self.inner else {
@@ -374,7 +375,7 @@ impl Audit {
             let timeout = left.min(INTENT_ATTEMPT_TIMEOUT);
             match inner
                 .http
-                .send_json(Method::PUT, &url, intent, timeout)
+                .send_json(Method::PUT, &url, intent, timeout, Some(&intent.request_id))
                 .await
             {
                 Ok(200 | 201) => {
@@ -488,36 +489,47 @@ async fn run_background(
     queue_depth: Arc<AtomicI64>,
     done: watch::Sender<bool>,
 ) {
-    let permits = Arc::new(Semaphore::new(BACKGROUND_IN_FLIGHT));
+    let http_permits = Arc::new(Semaphore::new(BACKGROUND_IN_FLIGHT));
+    let task_permits = Arc::new(Semaphore::new(BACKGROUND_MAX_TASKS));
     while let Some((request_id, write, parent)) = rx.recv().await {
         let depth = (queue_depth.fetch_sub(1, Ordering::Relaxed) - 1).max(0);
         metrics::record_audit_queue_depth(depth);
-        let Ok(permit) = permits.clone().acquire_owned().await else {
+        let Ok(task_permit) = task_permits.clone().acquire_owned().await else {
             break;
         };
         let http = http.clone();
+        let http_permits = Arc::clone(&http_permits);
         let url = event_url(&base_url, &request_id);
         let span = tracing::info_span!("audit.write", write = write.write());
         // Err only when the span is disabled: nothing to trace then.
         let _ = span.set_parent(parent);
         tokio::spawn(
             async move {
-                write_background(&http, &url, &request_id, &write, BACKGROUND_BACKOFF).await;
-                drop(permit);
+                write_background(
+                    &http,
+                    &http_permits,
+                    &url,
+                    &request_id,
+                    &write,
+                    BACKGROUND_BACKOFF,
+                )
+                .await;
+                drop(task_permit);
             }
             .instrument(span),
         );
     }
     // Wait for all in-flight tasks before signaling drain completion.
-    let _ = permits.acquire_many(BACKGROUND_IN_FLIGHT as u32).await;
+    let _ = task_permits.acquire_many(BACKGROUND_MAX_TASKS as u32).await;
     let _ = done.send(true);
 }
 
 /// Send a background write until audit takes it, refuses it, or the backoff runs
-/// out. Every write is idempotent by `request_id`, so a retry after a lost reply is
-/// harmless.
+/// out. Acquires an HTTP concurrency permit only around the network call and
+/// releases it before sleeping so retrying writes never starve healthy ones.
 async fn write_background(
     http: &InternalHttpClient,
+    http_permits: &Semaphore,
     url: &str,
     request_id: &str,
     write: &Background,
@@ -526,18 +538,41 @@ async fn write_background(
     let label = write.write();
     let mut waits = backoff.iter();
     loop {
-        let sent = match write {
-            Background::Outcome(outcome) => {
-                http.send_json(Method::PATCH, url, outcome, BACKGROUND_ATTEMPT_TIMEOUT)
+        let sent = {
+            let Ok(_permit) = http_permits.acquire().await else {
+                return;
+            };
+            match write {
+                Background::Outcome(outcome) => {
+                    http.send_json(
+                        Method::PATCH,
+                        url,
+                        outcome,
+                        BACKGROUND_ATTEMPT_TIMEOUT,
+                        Some(request_id),
+                    )
                     .await
-            }
-            Background::Rejected(rejected) => {
-                http.send_json(Method::PUT, url, rejected, BACKGROUND_ATTEMPT_TIMEOUT)
+                }
+                Background::Rejected(rejected) => {
+                    http.send_json(
+                        Method::PUT,
+                        url,
+                        rejected,
+                        BACKGROUND_ATTEMPT_TIMEOUT,
+                        Some(request_id),
+                    )
                     .await
-            }
-            Background::Completed(completed) => {
-                http.send_json(Method::PUT, url, completed, BACKGROUND_ATTEMPT_TIMEOUT)
+                }
+                Background::Completed(completed) => {
+                    http.send_json(
+                        Method::PUT,
+                        url,
+                        completed,
+                        BACKGROUND_ATTEMPT_TIMEOUT,
+                        Some(request_id),
+                    )
                     .await
+                }
             }
         };
         match sent {
@@ -897,8 +932,9 @@ mod tests {
     #[tokio::test]
     async fn intent_gives_up_within_the_budget() {
         let (url, hits) = fake_audit(vec![0]).await;
+        let audit = audit_at(url);
         let start = Instant::now();
-        assert!(audit_at(url).write_intent(&intent()).await.is_err());
+        assert!(audit.write_intent(&intent()).await.is_err());
         let took = start.elapsed();
         assert!(
             took < INTENT_BUDGET + Duration::from_millis(250),
@@ -925,19 +961,20 @@ mod tests {
     #[tokio::test]
     async fn outcome_retries_until_taken_and_stops_on_404() {
         let http = InternalHttpClient::new();
+        let permits = Semaphore::new(4);
         let out = Background::Outcome(outcome_for(AuditState::default(), false, Some(503)));
         let quick = [Duration::from_millis(1); 4];
 
         let (url, hits) = fake_audit(vec![503, 503, 204]).await;
-        write_background(&http, &format!("{url}/x"), "req-1", &out, &quick).await;
+        write_background(&http, &permits, &format!("{url}/x"), "req-1", &out, &quick).await;
         assert_eq!(hits.load(Ordering::SeqCst), 3);
 
         let (url, hits) = fake_audit(vec![404]).await;
-        write_background(&http, &format!("{url}/x"), "req-1", &out, &quick).await;
+        write_background(&http, &permits, &format!("{url}/x"), "req-1", &out, &quick).await;
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         let (url, hits) = fake_audit(vec![503]).await;
-        write_background(&http, &format!("{url}/x"), "req-1", &out, &quick).await;
+        write_background(&http, &permits, &format!("{url}/x"), "req-1", &out, &quick).await;
         assert_eq!(
             hits.load(Ordering::SeqCst),
             5,
@@ -946,8 +983,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn backoff_sleep_releases_http_semaphore_for_other_writes() {
+        let http = InternalHttpClient::new();
+        let permits = Arc::new(Semaphore::new(1));
+        let (fail_url, _) = fake_audit(vec![503]).await;
+        let (ok_url, ok_hits) = fake_audit(vec![204]).await;
+
+        let failing_out = Background::Outcome(outcome_for(AuditState::default(), false, Some(503)));
+        let ok_out = Background::Outcome(outcome_for(AuditState::default(), false, Some(200)));
+
+        let p1 = Arc::clone(&permits);
+        let h1 = http.clone();
+        let slow_retry = tokio::spawn(async move {
+            write_background(
+                &h1,
+                &p1,
+                &format!("{fail_url}/slow"),
+                "req-slow",
+                &failing_out,
+                &[Duration::from_secs(10)],
+            )
+            .await;
+        });
+
+        // Give the failing write a moment to fail its first attempt and enter the 10s sleep.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let start = Instant::now();
+        write_background(
+            &http,
+            &permits,
+            &format!("{ok_url}/fast"),
+            "req-fast",
+            &ok_out,
+            &[],
+        )
+        .await;
+        assert_eq!(ok_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "semaphore must be released during backoff sleep"
+        );
+        slow_retry.abort();
+    }
+
+    #[tokio::test]
     async fn a_rejected_write_retries_until_taken_and_stops_on_a_4xx() {
         let http = InternalHttpClient::new();
+        let permits = Semaphore::new(4);
         let rejected = Background::Rejected(Box::new(Rejected {
             intent: intent(),
             outcome: OutcomeKind::Rejected,
@@ -956,11 +1038,27 @@ mod tests {
         let quick = [Duration::from_millis(1); 4];
 
         let (url, hits) = fake_audit(vec![503, 201]).await;
-        write_background(&http, &format!("{url}/x"), "req-1", &rejected, &quick).await;
+        write_background(
+            &http,
+            &permits,
+            &format!("{url}/x"),
+            "req-1",
+            &rejected,
+            &quick,
+        )
+        .await;
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
         let (url, hits) = fake_audit(vec![422]).await;
-        write_background(&http, &format!("{url}/x"), "req-1", &rejected, &quick).await;
+        write_background(
+            &http,
+            &permits,
+            &format!("{url}/x"),
+            "req-1",
+            &rejected,
+            &quick,
+        )
+        .await;
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 

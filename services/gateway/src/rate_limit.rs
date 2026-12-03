@@ -1,23 +1,14 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use arc_swap::ArcSwap;
+use arc_swap::ArcSwapOption;
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::{Client, RedisError, Script};
-use std::sync::LazyLock;
 use tokio::sync::{watch, Notify};
 use tracing::{info, warn};
 
 use crate::metrics;
-
-/// Install a process-wide rustls CryptoProvider if none is set yet. Both
-/// `ring` (via `redis`) and `aws-lc-rs` (via `pingora`) are present in the
-/// dependency graph, so rustls 0.23 requires an explicit default before opening
-/// `rediss://` TLS connections.
-fn ensure_rustls_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
+use crate::net::install_rustls_provider;
 
 /// Default counter key prefix (`VALKEY_KEY_PREFIX`), so a Valkey shared with other software is safe.
 pub const DEFAULT_KEY_PREFIX: &str = "plat5:rl:";
@@ -38,19 +29,30 @@ const RECONNECT_BACKOFF: &[Duration] = &[
 /// `RATE_LIMIT_ENABLED=false`. A request's buckets are checked together in one
 /// round trip and counted only if every one passes.
 ///
-/// Clones share one connection. When Valkey becomes unreachable, the limiter
-/// marks itself down so subsequent checks return [`Unavailable`] immediately
-/// (0ms) for the pipeline to fail open, while a single background loop
-/// reconnects with capped backoff and restores enforcement once Valkey answers.
+/// Clones share one connection. When Valkey becomes unreachable (or returns a
+/// fatal server error such as `READONLY`/`OOM`/`LOADING`/`CLUSTERDOWN`), the
+/// limiter trips its generation-guarded breaker so subsequent checks return
+/// [`Unavailable`] immediately (0ms) for the pipeline to fail open, while a
+/// single background loop reconnects with capped backoff.
 #[derive(Clone)]
 pub struct RateLimiter {
     inner: Option<Arc<Inner>>,
 }
 
+struct ActiveConn {
+    conn: ConnectionManager,
+    generation: u64,
+}
+
+struct BreakerState {
+    up: bool,
+    generation: u64,
+}
+
 struct Inner {
     client: Client,
-    conn: ArcSwap<Option<ConnectionManager>>,
-    up: AtomicBool,
+    conn: ArcSwapOption<ActiveConn>,
+    breaker: Mutex<BreakerState>,
     reconnect: Arc<Notify>,
     key_prefix: String,
     #[cfg(test)]
@@ -93,15 +95,21 @@ impl RateLimiter {
     /// Connect eagerly, failing if `url` is invalid or Valkey does not answer.
     #[cfg(test)]
     pub async fn connect(url: &str, key_prefix: String) -> Result<Self, RedisError> {
-        ensure_rustls_provider();
+        install_rustls_provider();
         let client = Client::open(url)?;
         let conn = open_manager(client.clone()).await?;
         metrics::record_valkey_up(true);
         let (tx, rx) = watch::channel(false);
         let inner = Arc::new(Inner {
             client,
-            conn: ArcSwap::from_pointee(Some(conn)),
-            up: AtomicBool::new(true),
+            conn: ArcSwapOption::from(Some(Arc::new(ActiveConn {
+                conn,
+                generation: 1,
+            }))),
+            breaker: Mutex::new(BreakerState {
+                up: true,
+                generation: 1,
+            }),
             reconnect: Arc::new(Notify::new()),
             key_prefix,
             _shutdown: Some(tx),
@@ -119,12 +127,19 @@ impl RateLimiter {
         runtime: &tokio::runtime::Handle,
         shutdown: watch::Receiver<bool>,
     ) -> Result<Self, RedisError> {
-        ensure_rustls_provider();
+        install_rustls_provider();
         let client = Client::open(url)?;
-        let (conn, up) = match open_manager(client.clone()).await {
+        let (active, up, generation) = match open_manager(client.clone()).await {
             Ok(conn) => {
                 metrics::record_valkey_up(true);
-                (Some(conn), true)
+                (
+                    Some(Arc::new(ActiveConn {
+                        conn,
+                        generation: 1,
+                    })),
+                    true,
+                    1,
+                )
             }
             Err(err) => {
                 warn!(
@@ -132,13 +147,13 @@ impl RateLimiter {
                     "valkey unavailable at startup; rate limiting failing open until reconnected"
                 );
                 metrics::record_valkey_up(false);
-                (None, false)
+                (None, false, 0)
             }
         };
         let inner = Arc::new(Inner {
             client,
-            conn: ArcSwap::from_pointee(conn),
-            up: AtomicBool::new(up),
+            conn: ArcSwapOption::from(active),
+            breaker: Mutex::new(BreakerState { up, generation }),
             reconnect: Arc::new(Notify::new()),
             key_prefix,
             #[cfg(test)]
@@ -165,23 +180,25 @@ impl RateLimiter {
         let Some(inner) = self.inner.as_ref() else {
             return Ok(());
         };
-        if !inner.up.load(Ordering::Acquire) {
+        if !is_up(inner) {
             return Err(RedisError::from(std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
                 "valkey disconnected",
             )));
         }
-        let guard = inner.conn.load();
-        let Some(existing) = guard.as_ref().as_ref() else {
+        let Some(active) = inner.conn.load_full() else {
             return Err(RedisError::from(std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
                 "valkey disconnected",
             )));
         };
-        let mut conn = existing.clone();
+        let mut conn = active.conn.clone();
+        let start = Instant::now();
         let result = redis::cmd("PING").query_async(&mut conn).await;
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        metrics::record_valkey_command("ping", outcome, start.elapsed().as_secs_f64());
         if let Err(ref err) = result {
-            note_disconnect(inner, err);
+            note_disconnect(inner, active.generation, err);
         }
         result
     }
@@ -196,11 +213,10 @@ impl RateLimiter {
         if buckets.is_empty() {
             return Ok(Verdict::Allowed(Vec::new()));
         }
-        if !inner.up.load(Ordering::Acquire) {
+        if !is_up(inner) {
             return Err(Unavailable);
         }
-        let guard = inner.conn.load();
-        let Some(existing) = guard.as_ref().as_ref() else {
+        let Some(active) = inner.conn.load_full() else {
             return Err(Unavailable);
         };
         let mut invocation = CHECK.prepare_invoke();
@@ -210,32 +226,72 @@ impl RateLimiter {
                 .arg(bucket.requests)
                 .arg(bucket.window_seconds);
         }
-        let mut conn = existing.clone();
+        let mut conn = active.conn.clone();
+        let start = Instant::now();
         match invocation.invoke_async::<Vec<i64>>(&mut conn).await {
             Ok(vals) if vals.len() == 1 + 2 * buckets.len() => {
+                metrics::record_valkey_command("check", "ok", start.elapsed().as_secs_f64());
                 Ok(verdict(buckets, vals[0] == 1, &vals[1..], now_epoch()))
             }
             Ok(_) => {
+                metrics::record_valkey_command("check", "error", start.elapsed().as_secs_f64());
                 warn!("rate limit script returned unexpected value");
                 Err(Unavailable)
             }
             Err(err) => {
-                note_disconnect(inner, &err);
+                metrics::record_valkey_command("check", "error", start.elapsed().as_secs_f64());
+                note_disconnect(inner, active.generation, &err);
                 Err(Unavailable)
             }
         }
     }
 }
 
-/// A response timeout or broken socket flips the breaker to down (logging once
-/// on the transition) and wakes the single background reconnect loop.
-fn note_disconnect(inner: &Arc<Inner>, err: &RedisError) {
-    if err.is_io_error() || err.is_unrecoverable_error() || err.is_timeout() {
-        if inner.up.swap(false, Ordering::AcqRel) {
+fn is_up(inner: &Inner) -> bool {
+    inner.breaker.lock().unwrap_or_else(|e| e.into_inner()).up
+}
+
+/// Returns true for fatal Valkey/Redis server errors that should trip the
+/// circuit breaker so requests fail open immediately rather than hitting
+/// repeated server errors (`READONLY`, `OOM`, `LOADING`, `CLUSTERDOWN`, etc.).
+fn is_breaker_server_error(err: &RedisError) -> bool {
+    let code = err.code().unwrap_or_default();
+    if matches!(
+        code,
+        "READONLY" | "OOM" | "LOADING" | "CLUSTERDOWN" | "MASTERDOWN" | "TRYAGAIN"
+    ) {
+        return true;
+    }
+    let msg = err.to_string();
+    ["READONLY", "OOM", "LOADING", "CLUSTERDOWN", "MASTERDOWN"]
+        .iter()
+        .any(|prefix| msg.contains(prefix))
+}
+
+/// A response timeout, broken socket, or fatal Valkey server error flips the
+/// breaker to down if and only if `failed_gen` is still the current connection
+/// generation (preventing a stale in-flight failure from tripping a freshly
+/// reconnected connection).
+fn note_disconnect(inner: &Arc<Inner>, failed_gen: u64, err: &RedisError) {
+    if err.is_io_error()
+        || err.is_unrecoverable_error()
+        || err.is_timeout()
+        || is_breaker_server_error(err)
+    {
+        let tripped = {
+            let mut st = inner.breaker.lock().unwrap_or_else(|e| e.into_inner());
+            if st.generation == failed_gen && st.up {
+                st.up = false;
+                true
+            } else {
+                false
+            }
+        };
+        if tripped {
             warn!(error = %err, "valkey unavailable; rate limiting failing open");
             metrics::record_valkey_up(false);
+            inner.reconnect.notify_one();
         }
-        inner.reconnect.notify_one();
     } else {
         warn!(error = %err, "rate limit valkey error");
     }
@@ -257,11 +313,11 @@ fn spawn_reconnect_loop(
     let reconnect = Arc::clone(&inner.reconnect);
     runtime.spawn(async move {
         loop {
-            let is_up = match weak.upgrade() {
-                Some(inner) => inner.up.load(Ordering::Acquire),
+            let up = match weak.upgrade() {
+                Some(inner) => is_up(&inner),
                 None => return,
             };
-            if is_up {
+            if up {
                 tokio::select! {
                     biased;
                     _ = wait_shutdown(&mut shutdown) => return,
@@ -284,7 +340,7 @@ fn spawn_reconnect_loop(
                 let Some(inner) = weak.upgrade() else {
                     return;
                 };
-                if inner.up.load(Ordering::Acquire) {
+                if is_up(&inner) {
                     break;
                 }
                 let opened = tokio::select! {
@@ -299,8 +355,15 @@ fn spawn_reconnect_loop(
                             .await
                             .is_ok()
                         {
-                            inner.conn.store(Arc::new(Some(conn)));
-                            inner.up.store(true, Ordering::Release);
+                            let mut st = inner.breaker.lock().unwrap_or_else(|e| e.into_inner());
+                            st.generation = st.generation.wrapping_add(1);
+                            let next_gen = st.generation;
+                            inner.conn.store(Some(Arc::new(ActiveConn {
+                                conn,
+                                generation: next_gen,
+                            })));
+                            st.up = true;
+                            drop(st);
                             metrics::record_valkey_up(true);
                             info!("valkey reconnected; rate limiting restored");
                             break;
@@ -331,7 +394,8 @@ async fn open_manager(client: Client) -> Result<ConnectionManager, RedisError> {
 
 /// KEYS are the buckets; ARGV holds each one's limit and window, in order.
 /// Returns `{allowed, count1, ttl1, count2, ttl2, ...}`: every bucket is read
-/// first, and incremented only when none is full.
+/// first, and incremented only when none is full. Self-heals keys with
+/// `TTL == -1` (missing expiry after a crash between `INCR` and `EXPIRE`).
 const CHECK_SCRIPT: &str = r#"
 local allowed = 1
 for i, key in ipairs(KEYS) do
@@ -349,7 +413,12 @@ for i, key in ipairs(KEYS) do
     n = tonumber(redis.call('GET', key) or '0')
   end
   local ttl = redis.call('TTL', key)
-  if ttl < 0 then ttl = window end
+  if ttl == -1 then
+    redis.call('EXPIRE', key, window)
+    ttl = window
+  elseif ttl < 0 then
+    ttl = window
+  end
   table.insert(out, n)
   table.insert(out, ttl)
 end
@@ -396,17 +465,22 @@ fn now_epoch() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
-    use std::time::Instant;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::AsyncReadExt;
     use tokio::net::{TcpListener, TcpStream};
+    use uuid::Uuid;
 
-    fn bucket() -> Bucket {
-        Bucket {
-            key: "bucket".into(),
-            requests: 10,
-            window_seconds: 60,
+    fn valkey_test_url() -> Option<String> {
+        if let Ok(url) = std::env::var("VALKEY_TEST_URL") {
+            let trimmed = url.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
         }
+        if std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false" && v != "0") {
+            panic!("CI is set but VALKEY_TEST_URL is unset; refusing to skip Valkey tests");
+        }
+        None
     }
 
     #[test]
@@ -438,7 +512,6 @@ mod tests {
                 },
             ])
         );
-        // b is full: nothing was counted, and a's count is as it was.
         assert_eq!(
             verdict(&buckets, false, &[1, 1, 2, 9], 100),
             Verdict::Exceeded {
@@ -457,6 +530,45 @@ mod tests {
                 ]
             }
         );
+    }
+
+    #[test]
+    fn breaker_trips_on_fatal_valkey_server_errors_and_ignores_stale_generation() {
+        for msg in [
+            "READONLY You can't write against a read only replica.",
+            "OOM command not allowed when used memory > 'maxmemory'.",
+            "LOADING Valkey is loading the dataset in memory",
+            "CLUSTERDOWN The cluster is down",
+        ] {
+            let err =
+                RedisError::from((redis::ErrorKind::ResponseError, "server error", msg.into()));
+            assert!(is_breaker_server_error(&err), "{msg}");
+        }
+        let benign = RedisError::from((redis::ErrorKind::TypeError, "type error"));
+        assert!(!is_breaker_server_error(&benign));
+
+        // Stale generation failure must NOT flip breaker on a newer healthy generation.
+        let client = Client::open("redis://127.0.0.1:6379").unwrap();
+        let inner = Arc::new(Inner {
+            client,
+            conn: ArcSwapOption::empty(),
+            breaker: Mutex::new(BreakerState {
+                up: true,
+                generation: 2,
+            }),
+            reconnect: Arc::new(Notify::new()),
+            key_prefix: DEFAULT_KEY_PREFIX.into(),
+            _shutdown: None,
+        });
+        let io_err = RedisError::from(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "stale timeout",
+        ));
+        note_disconnect(&inner, 1, &io_err);
+        assert!(is_up(&inner), "stale gen 1 failure must not trip gen 2");
+
+        note_disconnect(&inner, 2, &io_err);
+        assert!(!is_up(&inner), "matching gen 2 failure must trip breaker");
     }
 
     #[tokio::test]
@@ -489,8 +601,6 @@ mod tests {
 
     #[tokio::test]
     async fn rediss_url_is_accepted_with_tls_enabled() {
-        // Without `tokio-rustls-comp`, Client::open rejects `rediss://` URLs with
-        // an InvalidClientConfig error before attempting to connect.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
@@ -507,203 +617,159 @@ mod tests {
         assert!(limiter.is_enabled());
     }
 
+    /// Real Valkey integration test (Q-5): executes the real Lua `CHECK_SCRIPT`
+    /// for multi-bucket atomic enforcement, verifies `TTL == -1` self-healing,
+    /// and exercises real disconnect + reconnect through a transparent TCP proxy.
     #[tokio::test]
-    async fn dropped_valkey_times_out_and_recovers() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let live = Arc::new(AtomicBool::new(true));
-        let accept_live = Arc::clone(&live);
-        tokio::spawn(async move {
-            loop {
-                let Ok((sock, _)) = listener.accept().await else {
-                    return;
-                };
-                let live = Arc::clone(&accept_live);
-                tokio::spawn(handle_conn(sock, live));
+    async fn real_valkey_lua_script_ttl_self_heal_and_disconnect_recovery() {
+        let Some(url) = valkey_test_url() else {
+            eprintln!("skipping real_valkey_lua_script test: VALKEY_TEST_URL unset");
+            return;
+        };
+
+        let prefix = format!("test:{}:", Uuid::new_v4());
+        let limiter = RateLimiter::connect(&url, prefix.clone())
+            .await
+            .expect("connect to real valkey");
+        limiter.ping().await.expect("ping real valkey");
+
+        // 1. Multi-bucket atomicity: bucket `b` limit 1, bucket `a` limit 5.
+        // First request passes and counts both; second exceeds `b` and MUST NOT increment `a`.
+        let buckets = [
+            Bucket {
+                key: "a".into(),
+                requests: 5,
+                window_seconds: 60,
+            },
+            Bucket {
+                key: "b".into(),
+                requests: 1,
+                window_seconds: 60,
+            },
+        ];
+        match limiter.check(&buckets).await.expect("first check") {
+            Verdict::Allowed(infos) => {
+                assert_eq!(infos[0].remaining, 4);
+                assert_eq!(infos[1].remaining, 0);
             }
-        });
-
-        let limiter =
-            RateLimiter::connect(&format!("redis://{addr}"), DEFAULT_KEY_PREFIX.to_string())
-                .await
-                .expect("connect");
-        limiter.ping().await.expect("ping");
-        let verdict = limiter.check(&[bucket()]).await.expect("check");
-        assert!(matches!(verdict, Verdict::Allowed(ref infos) if infos[0].remaining == 9));
-
-        live.store(false, Ordering::SeqCst);
-        let started = Instant::now();
-        let ping_err = limiter.ping().await.expect_err("blackhole ping");
-        assert!(
-            ping_err.is_timeout() || ping_err.is_io_error(),
-            "expected timeout, got {ping_err}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "ping hung for {:?}",
-            started.elapsed()
-        );
-        let allow_started = Instant::now();
-        let allow_err = limiter.check(&[bucket()]).await;
-        assert_eq!(allow_err, Err(Unavailable));
-        assert!(
-            allow_started.elapsed() < Duration::from_secs(2),
-            "allow hung for {:?}",
-            allow_started.elapsed()
-        );
-
-        live.store(true, Ordering::SeqCst);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if limiter.ping().await.is_ok() && limiter.check(&[bucket()]).await.is_ok() {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "did not recover after valkey answered again"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            other => panic!("expected Allowed, got {other:?}"),
         }
-    }
+        match limiter.check(&buckets).await.expect("second check") {
+            Verdict::Exceeded { retry_after, infos } => {
+                assert!((1..=60).contains(&retry_after));
+                assert_eq!(
+                    infos[0].remaining, 4,
+                    "a must NOT be incremented when b is full"
+                );
+                assert_eq!(infos[1].remaining, 0);
+            }
+            other => panic!("expected Exceeded, got {other:?}"),
+        }
 
-    #[tokio::test]
-    async fn connect_or_start_degrades_and_recovers_with_zero_ms_checks() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        // 2. TTL == -1 self-heal: create a key with NO expiry, run check, verify EXPIRE was applied.
+        let raw_client = Client::open(url.as_str()).unwrap();
+        let mut raw_conn = raw_client.get_multiplexed_async_connection().await.unwrap();
+        let immortal_key = format!("{prefix}immortal");
+        redis::cmd("SET")
+            .arg(&immortal_key)
+            .arg(10)
+            .query_async::<()>(&mut raw_conn)
+            .await
+            .unwrap();
+        let ttl_before: i64 = redis::cmd("TTL")
+            .arg(&immortal_key)
+            .query_async(&mut raw_conn)
+            .await
+            .unwrap();
+        assert_eq!(ttl_before, -1);
+
+        let immortal_bucket = [Bucket {
+            key: "immortal".into(),
+            requests: 5,
+            window_seconds: 30,
+        }];
+        assert!(matches!(
+            limiter
+                .check(&immortal_bucket)
+                .await
+                .expect("immortal check"),
+            Verdict::Exceeded { .. }
+        ));
+        let ttl_after: i64 = redis::cmd("TTL")
+            .arg(&immortal_key)
+            .query_async(&mut raw_conn)
+            .await
+            .unwrap();
+        assert!(
+            (1..=30).contains(&ttl_after),
+            "TTL == -1 key must self-heal EXPIRE, got ttl={ttl_after}"
+        );
+
+        // 3. Transparent TCP blackhole proxy in front of real Valkey tests real
+        // disconnect timeout, 0ms fail-open while down, and automatic reconnect.
+        let target_addr = url
+            .strip_prefix("redis://")
+            .expect("VALKEY_TEST_URL must be redis://host:port")
+            .split('/')
+            .next()
+            .unwrap()
+            .to_string();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
         let live = Arc::new(AtomicBool::new(false));
-        let accept_live = Arc::clone(&live);
+        let live_accept = Arc::clone(&live);
         tokio::spawn(async move {
             loop {
-                let Ok((sock, _)) = listener.accept().await else {
+                let Ok((mut client_sock, _)) = proxy_listener.accept().await else {
                     return;
                 };
-                let live = Arc::clone(&accept_live);
-                tokio::spawn(handle_conn(sock, live));
+                if !live_accept.load(Ordering::SeqCst) {
+                    // Blackhole until dropped.
+                    tokio::spawn(async move {
+                        let mut b = [0u8; 64];
+                        let _ = client_sock.read(&mut b).await;
+                        std::future::pending::<()>().await;
+                    });
+                    continue;
+                }
+                let target = target_addr.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut server_sock) = TcpStream::connect(&target).await {
+                        let _ =
+                            tokio::io::copy_bidirectional(&mut client_sock, &mut server_sock).await;
+                    }
+                });
             }
         });
 
         let (_tx, rx) = watch::channel(false);
-        let limiter = RateLimiter::connect_or_start(
-            &format!("redis://{addr}"),
-            DEFAULT_KEY_PREFIX.to_string(),
+        let degraded = RateLimiter::connect_or_start(
+            &format!("redis://{proxy_addr}"),
+            format!("test:{}:", Uuid::new_v4()),
             &tokio::runtime::Handle::current(),
             rx,
         )
         .await
-        .expect("connect_or_start succeeds even when valkey is down");
+        .expect("connect_or_start degrades cleanly");
 
-        // While down, check() fails open immediately without waiting 500ms.
         let started = Instant::now();
-        assert_eq!(limiter.check(&[bucket()]).await, Err(Unavailable));
+        assert_eq!(degraded.check(&buckets).await, Err(Unavailable));
         assert!(
             started.elapsed() < Duration::from_millis(50),
-            "check blocked while down: {:?}",
-            started.elapsed()
+            "check must fail open in 0ms while breaker is tripped"
         );
-        assert!(limiter.ping().await.is_err());
 
         live.store(true, Ordering::SeqCst);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            if limiter.ping().await.is_ok() && limiter.check(&[bucket()]).await.is_ok() {
+            if degraded.ping().await.is_ok() && degraded.check(&buckets).await.is_ok() {
                 break;
             }
-            assert!(Instant::now() < deadline, "did not reconnect");
+            assert!(
+                Instant::now() < deadline,
+                "did not reconnect to real valkey"
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-    }
-
-    async fn handle_conn(mut sock: TcpStream, live: Arc<AtomicBool>) {
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 4096];
-        loop {
-            let n = match sock.read(&mut tmp).await {
-                Ok(0) | Err(_) => return,
-                Ok(n) => n,
-            };
-            if !live.load(Ordering::SeqCst) {
-                loop {
-                    if sock.read(&mut tmp).await.unwrap_or(0) == 0 {
-                        return;
-                    }
-                }
-            }
-            buf.extend_from_slice(&tmp[..n]);
-            let (names, consumed) = parse_commands(&buf);
-            if consumed == 0 {
-                continue;
-            }
-            buf.drain(..consumed);
-            for name in names {
-                let reply = match name.as_str() {
-                    "PING" => "+PONG\r\n",
-                    "EVAL" | "EVALSHA" => "*3\r\n:1\r\n:1\r\n:60\r\n",
-                    _ => "+OK\r\n",
-                };
-                if sock.write_all(reply.as_bytes()).await.is_err() {
-                    return;
-                }
-            }
-        }
-    }
-
-    fn parse_commands(buf: &[u8]) -> (Vec<String>, usize) {
-        let mut i = 0;
-        let mut names = Vec::new();
-        while i < buf.len() {
-            if buf[i] != b'*' {
-                break;
-            }
-            let Some(header_end) = find_crlf(buf, i) else {
-                break;
-            };
-            let Some(n) = std::str::from_utf8(&buf[i + 1..header_end])
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-            else {
-                break;
-            };
-            let mut pos = header_end + 2;
-            let mut args = Vec::new();
-            let mut complete = true;
-            for _ in 0..n {
-                if pos >= buf.len() || buf[pos] != b'$' {
-                    complete = false;
-                    break;
-                }
-                let Some(len_end) = find_crlf(buf, pos) else {
-                    complete = false;
-                    break;
-                };
-                let Some(len) = std::str::from_utf8(&buf[pos + 1..len_end])
-                    .ok()
-                    .and_then(|s| s.parse::<usize>().ok())
-                else {
-                    complete = false;
-                    break;
-                };
-                let data_start = len_end + 2;
-                let data_end = data_start + len;
-                if data_end + 2 > buf.len() {
-                    complete = false;
-                    break;
-                }
-                args.push(String::from_utf8_lossy(&buf[data_start..data_end]).into_owned());
-                pos = data_end + 2;
-            }
-            if !complete {
-                break;
-            }
-            names.push(args.first().cloned().unwrap_or_default());
-            i = pos;
-        }
-        (names, i)
-    }
-
-    fn find_crlf(buf: &[u8], from: usize) -> Option<usize> {
-        buf[from..]
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .map(|p| from + p)
     }
 }

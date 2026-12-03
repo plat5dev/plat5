@@ -75,7 +75,7 @@ impl ApiError {
     pub fn validation(fields: &[(String, String)]) -> Self {
         let message = fields
             .first()
-            .map_or("That doesn't look right.", |(_, m)| m.as_str())
+            .map_or("Validation failed.", |(_, m)| m.as_str())
             .to_string();
         let fields: Vec<serde_json::Value> = fields
             .iter()

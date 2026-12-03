@@ -66,11 +66,11 @@ GET /users/{user_id}/audit-events
 
 On audit's public port. The first is a node's log: every event whose `nodes` or `named_node_ids` contain it, or whose `created_id` is it, so the node and everything below it. In it, a named event's `actor.member_id` is `named_member_id`, its `actor.user_id` is `null`, and `actor_member_id` filters on the named member: a user id never appears outside the user's own log. The second is a user's own log: the user-route events whose actor is that user.
 
-Built-in audit routes (`audit: true`) publish them: `GET …/audit-events` at every kind with `audit:read`, and `GET /user/audit-events` for the caller's own ([built-in services](../config/builtin-services.md#audits-routes)). Reading a project's history takes `audit:read` at the project, or at the org.
+Built-in audit routes (`audit: true`) publish them: `GET …/audit-events` at every kind with `audit:read`, and `GET /user/audit-events` for the caller's own ([built-in services](../config/plat5-yml.md#audits-routes)). Reading a project's history takes `audit:read` at the project, or at the org.
 
 | Query | |
 |-------|--|
-| `limit`, `starting_after` | As [`reference/lists.md`](../lists.md) |
+| `limit`, `starting_after` | As [list pagination](../standards.md#list-pagination) |
 | `source` | `gateway` or `service` |
 | `action` | Exact domain action name (service events) |
 | `actor_member_id` | The acting member |

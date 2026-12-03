@@ -91,6 +91,7 @@
       "bindable_at": []
     }
   },
+  "permission_separator": ":",
   "reserved_slugs": [
     "new",
     "settings",

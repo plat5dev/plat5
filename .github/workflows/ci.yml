@@ -22,12 +22,17 @@ jobs:
       control-plane: ${{ steps.filter.outputs.control-plane }}
       identity: ${{ steps.filter.outputs.identity }}
       audit: ${{ steps.filter.outputs.audit }}
+      docs: ${{ steps.filter.outputs.docs }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dorny/paths-filter@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
         id: filter
         with:
           filters: |
+            docs:
+              - '**/*.md'
+              - 'scripts/check-doc-links.py'
+              - '.github/workflows/ci.yml'
             gateway:
               - '.github/workflows/ci.yml'
               - 'services/gateway/**'
@@ -37,15 +42,17 @@ jobs:
               - 'go.mod'
               - 'go.sum'
               - 'pkg/config/**'
+              - 'internal/svc/**'
               - 'services/control-plane/**'
               - 'schema/**'
-              - 'docs/**'
             identity:
               - '.github/workflows/ci.yml'
+              - 'internal/svc/**'
               - 'services/identity/**'
               - 'services/control-plane/fixtures/catalog/**'
             audit:
               - '.github/workflows/ci.yml'
+              - 'internal/svc/**'
               - 'services/audit/**'
               - 'services/control-plane/fixtures/catalog/**'
 
@@ -56,17 +63,31 @@ jobs:
     defaults:
       run:
         working-directory: services/gateway
+    services:
+      valkey:
+        image: valkey/valkey:8.1-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      CI: "true"
+      VALKEY_TEST_URL: redis://127.0.0.1:6379
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: services/gateway
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --all-targets
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all-targets
+      - name: cargo audit
+        run: |
+          cargo install --locked cargo-audit
+          cargo audit
 
   control-plane:
     needs: changes
@@ -74,7 +95,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17
+        image: postgres:17.5-alpine
         env:
           POSTGRES_PASSWORD: test
         ports:
@@ -82,24 +103,41 @@ jobs:
         options: >-
           --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
+      CI: "true"
+      TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/postgres?sslmode=disable
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: services/control-plane/go.mod
-          cache-dependency-path: services/control-plane/go.sum
-      - name: test pkg/config
+          cache-dependency-path: |
+            go.sum
+            internal/svc/go.sum
+            services/control-plane/go.sum
+      - name: test root pkg/config
         run: |
           test -z "$(gofmt -l schema pkg)"
           go vet ./...
-          go test ./...
+          go test -race -count=1 ./...
+      - name: test internal/svc
+        working-directory: internal/svc
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race -count=1 ./...
       - name: test control-plane
         working-directory: services/control-plane
         run: |
           test -z "$(gofmt -l .)"
           go vet ./...
-          go test ./...
+          go test -race -count=1 ./...
+      - name: lint control-plane
+        uses: golangci/golangci-lint-action@4afd733a84b1f43292c63897423277bb7f4313a9 # v8
+        with:
+          working-directory: services/control-plane
+      - name: govulncheck
+        working-directory: services/control-plane
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
   identity:
     needs: changes
@@ -110,7 +148,7 @@ jobs:
         working-directory: services/identity
     services:
       postgres:
-        image: postgres:17
+        image: postgres:17.5-alpine
         env:
           POSTGRES_PASSWORD: test
         ports:
@@ -118,17 +156,24 @@ jobs:
         options: >-
           --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
+      CI: "true"
+      TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/postgres?sslmode=disable
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: services/identity/go.mod
           cache-dependency-path: services/identity/go.sum
       - name: format check
         run: test -z "$(gofmt -l .)"
       - run: go vet ./...
-      - run: go test ./...
+      - run: go test -race -count=1 ./...
+      - name: lint identity
+        uses: golangci/golangci-lint-action@4afd733a84b1f43292c63897423277bb7f4313a9 # v8
+        with:
+          working-directory: services/identity
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
   audit:
     needs: changes
@@ -140,7 +185,7 @@ jobs:
     # The append-only rules are SQL. Store tests run against Postgres.
     services:
       postgres:
-        image: postgres:17
+        image: postgres:17.5-alpine
         env:
           POSTGRES_USER: test
           POSTGRES_PASSWORD: test
@@ -153,33 +198,51 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
+      CI: "true"
+      TEST_DATABASE_URL: postgres://test:test@localhost:5432/test?sslmode=disable
       AUDIT_TEST_DATABASE_URL: postgres://test:test@localhost:5432/test?sslmode=disable
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: services/audit/go.mod
           cache-dependency-path: services/audit/go.sum
       - name: format check
         run: test -z "$(gofmt -l .)"
       - run: go vet ./...
-      - run: go test ./...
+      - run: go test -race -count=1 ./...
+      - name: lint audit
+        uses: golangci/golangci-lint-action@4afd733a84b1f43292c63897423277bb7f4313a9 # v8
+        with:
+          working-directory: services/audit
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
   security:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Scan dependencies and config with Trivy
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
           scan-ref: .
           format: table
           exit-code: "1"
           ignore-unfixed: true
-          severity: CRITICAL
+          severity: HIGH,CRITICAL
 
   # Single required check for branch protection. Skipped jobs count as ok.
+  docs-links:
+    needs: changes
+    if: needs.changes.outputs.docs == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: python3 scripts/check-doc-links.py .
+
   ci:
     needs:
       - changes
@@ -188,6 +251,7 @@ jobs:
       - identity
       - audit
       - security
+      - docs-links
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -200,6 +264,7 @@ jobs:
             "${{ needs.identity.result }}"
             "${{ needs.audit.result }}"
             "${{ needs.security.result }}"
+            "${{ needs.docs-links.result }}"
           )
           for r in "${results[@]}"; do
             case "$r" in

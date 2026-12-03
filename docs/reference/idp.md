@@ -39,7 +39,7 @@ issuers:
 | Scope claim key | `scope_claim` (optional; space-delimited string or string array intersected with member permissions on kind routes) | `AUTH_SCOPE_CLAIM` (optional) |
 | Logical policy claim mapping | `policy_claims` (optional map of `plat5.yml` logical name → IdP-specific claim key) | Logical names from `plat5.yml` `policy_claims` looked up directly |
 
-Policy claim logical names forwarded to admit for per-org `required_idp_claims` checks are declared in control-plane config via top-level `policy_claims` ([settings](config/settings.md)).
+Policy claim logical names forwarded to admit for per-org `required_idp_claims` checks are declared in control-plane config via top-level `policy_claims` ([settings](config/plat5-yml.md#settings)).
 
 Each token is checked for an allowed asymmetric signature algorithm (`RS256/384/512`, `PS256/384/512`, `ES256/384`, `EdDSA`), an `iss` matching a configured issuer, an `aud` matching one of that issuer's explicit `audiences`, `exp`, `nbf` (when present, 60 seconds of clock leeway), a `kid` header matching a key in that issuer's JWKS, signature validity, and a non-empty subject claim.
 

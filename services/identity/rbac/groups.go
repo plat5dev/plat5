@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/plat5dev/plat5/identity/access"
 	"github.com/plat5dev/plat5/identity/errors"
 	"github.com/plat5dev/plat5/identity/feed"
 	"github.com/plat5dev/plat5/identity/internal/dbx"
@@ -285,9 +286,15 @@ func (s *Store) AddGroupMember(ctx context.Context, snap *feed.Snapshot, rootID,
 	if err := checkActiveMember(ctx, w.tx, root, memberID); err != nil {
 		return nil, op.Reject(err)
 	}
+	now := s.now().UTC()
+	if caller := access.CallerFromContext(ctx); caller.Active() && !snap.ExternalAuthz() {
+		if err := checkGroupBindingsCeilingTx(ctx, w.tx, snap, g.ID, caller, now); err != nil {
+			return nil, op.Expected("forbidden", err)
+		}
+	}
 	if _, err := w.tx.Exec(ctx, `
 		INSERT INTO group_members (group_id, member_id, created_at) VALUES ($1, $2, $3)
-	`, g.ID, memberID, s.now().UTC()); err != nil {
+	`, g.ID, memberID, now); err != nil {
 		if dbx.IsUniqueViolation(err) {
 			return nil, op.Expected("exists", errors.ConflictError("This member is already in this group.", "member_id", memberID))
 		}
@@ -351,6 +358,56 @@ func (s *Store) RemoveGroupMember(ctx context.Context, snap *feed.Snapshot, root
 	}
 	op.OK("removed")
 	return true, nil
+}
+
+// checkGroupBindingsCeilingTx ensures caller holds every permission granted by
+// groupID's active bindings before adding a member to the group (S-3).
+func checkGroupBindingsCeilingTx(
+	ctx context.Context,
+	q dbx.Querier,
+	snap *feed.Snapshot,
+	groupID string,
+	caller access.CallerCeiling,
+	now time.Time,
+) error {
+	kinds, roles := snap.BindablePairs()
+	rows, err := q.Query(ctx, `
+		SELECT b.node_id, b.role, COALESCE(cr.permissions, '{}')
+		FROM bindings b
+		JOIN nodes bn ON bn.id = b.node_id
+		LEFT JOIN custom_roles cr
+		  ON $5 AND cr.id = b.role AND cr.root_id = bn.root_id AND bn.kind = ANY(cr.bindable_at)
+		WHERE b.group_id = $1
+		  AND bn.status = 'active'
+		  AND (b.expires_at IS NULL OR b.expires_at > $4)
+		  AND `+access.CountsWithCustomSQL("$2", "$3", "cr"),
+		groupID, kinds, roles, now, snap.CustomRoles)
+	if err != nil {
+		return err
+	}
+	rolesByNode := map[string][]string{}
+	customByNode := map[string][]string{}
+	var nid, role string
+	var cperms []string
+	if _, err := pgx.ForEachRow(rows, []any{&nid, &role, &cperms}, func() error {
+		rolesByNode[nid] = append(rolesByNode[nid], role)
+		if len(cperms) > 0 {
+			customByNode[nid] = append(customByNode[nid], cperms...)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if len(rolesByNode) == 0 {
+		return nil
+	}
+	perNode := make(map[string][]string, len(rolesByNode))
+	for bnID, rs := range rolesByNode {
+		if perms := access.ResolveWithCustom(snap, rs, customByNode[bnID]).List(); len(perms) > 0 {
+			perNode[bnID] = perms
+		}
+	}
+	return access.CheckNodePermissionMapTx(ctx, q, snap, perNode, caller, now)
 }
 
 // checkGroupInTree refuses a binding for a group that doesn't belong to n's tree.

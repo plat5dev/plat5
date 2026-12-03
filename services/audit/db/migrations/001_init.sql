@@ -2,9 +2,25 @@
 -- (docs/concepts/audit.md). Monthly partitions on occurred_at are created by
 -- the service (events.EnsurePartitions), not by migrations.
 --
--- root_id is nodes[0].id, null on a user route or a service event without a
--- node chain.
+-- Lock-free Postgres 17 commit-visibility export (P4-1, B-2):
+-- Every finalization assigns (finalized_xid, finalized_seq) inside a
+-- SECURITY DEFINER trigger and appends a slim pointer to audit_export_index.
+-- Readers order by (finalized_xid, finalized_seq) gated by
+-- finalized_xid < pg_snapshot_xmin(pg_current_snapshot()), guaranteeing zero
+-- skipped concurrent transactions with zero global advisory locks.
 CREATE SEQUENCE export_seq;
+
+-- Singleton export metadata row: DB-generated timeline_id (for deterministic
+-- PITR fork detection) and pruned_through retention watermark.
+CREATE TABLE audit_export_state (
+    id             BOOLEAN     PRIMARY KEY DEFAULT true CHECK (id),
+    timeline_id    TEXT        NOT NULL DEFAULT replace(gen_random_uuid()::text, '-', ''),
+    pruned_through TIMESTAMPTZ,
+    pruned_xid     XID8,
+    pruned_seq     BIGINT
+);
+
+INSERT INTO audit_export_state (id) VALUES (true) ON CONFLICT (id) DO NOTHING;
 
 CREATE TABLE audit_events (
     id                TEXT        NOT NULL,  -- lowercase ULID on occurred_at
@@ -33,6 +49,7 @@ CREATE TABLE audit_events (
     created_id        TEXT,
     named_node_ids    TEXT[]      NOT NULL DEFAULT '{}',
     named_member_id   TEXT,
+    finalized_xid     XID8,
     finalized_seq     BIGINT,
     PRIMARY KEY (id, occurred_at),
     CHECK (
@@ -55,9 +72,31 @@ CREATE UNIQUE INDEX audit_events_service_idempotency_key
 
 CREATE INDEX audit_events_params ON audit_events USING GIN (params jsonb_path_ops);
 
-CREATE INDEX audit_events_finalized_seq
-    ON audit_events (finalized_seq)
-    WHERE finalized_seq IS NOT NULL;
+-- Fast scan for the stale-pending WORM sweeper (P4-2).
+CREATE INDEX audit_events_pending_occurred_at
+    ON audit_events (occurred_at)
+    WHERE outcome = 'pending';
+
+-- Hot node-list filter indexes.
+CREATE INDEX audit_events_root_service_occurred_at
+    ON audit_events (root_id, service, occurred_at DESC)
+    WHERE root_id IS NOT NULL;
+
+CREATE INDEX audit_events_root_actor_occurred_at
+    ON audit_events (root_id, actor_member_id, occurred_at DESC)
+    WHERE root_id IS NOT NULL;
+
+-- Slim unpartitioned export index populated strictly by SECURITY DEFINER
+-- trigger on finalization, avoiding scanning N monthly partitions on export.
+CREATE TABLE audit_export_index (
+    finalized_xid XID8        NOT NULL,
+    finalized_seq BIGINT      NOT NULL,
+    event_id      TEXT        NOT NULL,
+    occurred_at   TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (finalized_xid, finalized_seq)
+);
+
+CREATE INDEX audit_export_index_occurred_at ON audit_export_index (occurred_at);
 
 -- One row per log an event is in. log is a node id (each node in nodes, each
 -- in named_node_ids, and created_id) or 'user:' and a user id. Every read is one
@@ -68,42 +107,6 @@ CREATE TABLE audit_log_keys (
     occurred_at  TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (log, event_id, occurred_at)
 ) PARTITION BY RANGE (occurred_at);
-
--- Append-only, except one pending -> final transition that sets outcome,
--- status, details, created_id, named nodes/member, and finalized_seq. Nothing
--- else ever changes. Service events arrive final ('recorded') and can never be
--- updated. Dropping a partition (retention) is not a row delete and does not
--- fire this.
-CREATE FUNCTION audit_events_guard() RETURNS trigger
-LANGUAGE plpgsql AS $$
-BEGIN
-    IF TG_OP = 'DELETE' THEN
-        RAISE EXCEPTION 'audit events are not deleted';
-    END IF;
-    IF OLD.outcome <> 'pending' THEN
-        RAISE EXCEPTION 'audit event % already has an outcome', COALESCE(OLD.request_id, OLD.id);
-    END IF;
-    IF NEW.outcome = 'pending'
-        OR NEW.finalized_seq IS NULL
-        OR (NEW.id, NEW.occurred_at, NEW.source, NEW.request_id, NEW.idempotency_key, NEW.action,
-            NEW.root_id, NEW.nodes, NEW.actor_type, NEW.actor_member_id, NEW.actor_user_id,
-            NEW.actor_auth_type, NEW.actor_key_id, NEW.actor_ref,
-            NEW.service, NEW.method, NEW.route, NEW.params, NEW.ip, NEW.user_agent)
-           IS DISTINCT FROM
-           (OLD.id, OLD.occurred_at, OLD.source, OLD.request_id, OLD.idempotency_key, OLD.action,
-            OLD.root_id, OLD.nodes, OLD.actor_type, OLD.actor_member_id, OLD.actor_user_id,
-            OLD.actor_auth_type, OLD.actor_key_id, OLD.actor_ref,
-            OLD.service, OLD.method, OLD.route, OLD.params, OLD.ip, OLD.user_agent)
-    THEN
-        RAISE EXCEPTION 'audit event % may only gain an outcome', COALESCE(OLD.request_id, OLD.id);
-    END IF;
-    RETURN NEW;
-END;
-$$;
-
-CREATE TRIGGER audit_events_guard
-    BEFORE UPDATE OR DELETE ON audit_events
-    FOR EACH ROW EXECUTE FUNCTION audit_events_guard();
 
 -- Keys are only added: by the intent/service write, and by the outcome for the
 -- nodes it names.
@@ -118,13 +121,84 @@ CREATE TRIGGER audit_log_keys_guard
     BEFORE UPDATE OR DELETE ON audit_log_keys
     FOR EACH ROW EXECUTE FUNCTION audit_log_keys_guard();
 
--- Creates both monthly partitions (audit_events and audit_log_keys) for p_at.
--- Created dynamically against current_schema() with a locked-down search_path
--- so both the production 'audit' schema and isolated test schemas work safely.
+-- Schema-scoped SECURITY DEFINER functions and triggers so both production
+-- 'audit' and isolated test schemas work identically without exposing
+-- export_seq or audit_export_index write privileges to audit_writer.
 DO $$
 DECLARE
     s text := current_schema();
 BEGIN
+    EXECUTE format($fmt$
+        CREATE OR REPLACE FUNCTION %I.audit_events_guard() RETURNS trigger
+        LANGUAGE plpgsql SECURITY DEFINER
+        SET search_path = %I, pg_temp
+        AS $fn$
+        BEGIN
+            IF TG_OP = 'DELETE' THEN
+                RAISE EXCEPTION 'audit events are not deleted';
+            END IF;
+
+            IF TG_OP = 'INSERT' THEN
+                IF NEW.finalized_xid IS NOT NULL OR NEW.finalized_seq IS NOT NULL THEN
+                    RAISE EXCEPTION 'finalized_xid and finalized_seq are trigger-assigned';
+                END IF;
+                IF NEW.outcome <> 'pending' THEN
+                    NEW.finalized_xid := pg_current_xact_id();
+                    NEW.finalized_seq := nextval('export_seq');
+                END IF;
+                RETURN NEW;
+            END IF;
+
+            -- UPDATE: only a single pending -> final transition is permitted.
+            IF OLD.outcome <> 'pending' THEN
+                RAISE EXCEPTION 'audit event %% already has an outcome', COALESCE(OLD.request_id, OLD.id);
+            END IF;
+            IF NEW.finalized_xid IS DISTINCT FROM OLD.finalized_xid
+                OR NEW.finalized_seq IS DISTINCT FROM OLD.finalized_seq
+            THEN
+                RAISE EXCEPTION 'finalized_xid and finalized_seq are trigger-assigned';
+            END IF;
+            IF NEW.outcome = 'pending'
+                OR (NEW.id, NEW.occurred_at, NEW.source, NEW.request_id, NEW.idempotency_key, NEW.action,
+                    NEW.root_id, NEW.nodes, NEW.actor_type, NEW.actor_member_id, NEW.actor_user_id,
+                    NEW.actor_auth_type, NEW.actor_key_id, NEW.actor_ref,
+                    NEW.service, NEW.method, NEW.route, NEW.params, NEW.ip, NEW.user_agent)
+                   IS DISTINCT FROM
+                   (OLD.id, OLD.occurred_at, OLD.source, OLD.request_id, OLD.idempotency_key, OLD.action,
+                    OLD.root_id, OLD.nodes, OLD.actor_type, OLD.actor_member_id, OLD.actor_user_id,
+                    OLD.actor_auth_type, OLD.actor_key_id, OLD.actor_ref,
+                    OLD.service, OLD.method, OLD.route, OLD.params, OLD.ip, OLD.user_agent)
+            THEN
+                RAISE EXCEPTION 'audit event %% may only gain an outcome', COALESCE(OLD.request_id, OLD.id);
+            END IF;
+
+            NEW.finalized_xid := pg_current_xact_id();
+            NEW.finalized_seq := nextval('export_seq');
+            RETURN NEW;
+        END;
+        $fn$;
+    $fmt$, s, s);
+
+    EXECUTE format($fmt$
+        CREATE OR REPLACE FUNCTION %I.audit_events_index_sync() RETURNS trigger
+        LANGUAGE plpgsql SECURITY DEFINER
+        SET search_path = %I, pg_temp
+        AS $fn$
+        BEGIN
+            INSERT INTO audit_export_index (finalized_xid, finalized_seq, event_id, occurred_at)
+            VALUES (NEW.finalized_xid, NEW.finalized_seq, NEW.id, NEW.occurred_at);
+            RETURN NULL;
+        END;
+        $fn$;
+    $fmt$, s, s);
+
+    EXECUTE format(
+        'CREATE TRIGGER audit_events_guard BEFORE INSERT OR UPDATE OR DELETE ON %I.audit_events FOR EACH ROW EXECUTE FUNCTION %I.audit_events_guard()',
+        s, s);
+    EXECUTE format(
+        'CREATE TRIGGER audit_events_index_sync AFTER INSERT OR UPDATE ON %I.audit_events FOR EACH ROW WHEN (NEW.finalized_xid IS NOT NULL) EXECUTE FUNCTION %I.audit_events_index_sync()',
+        s, s);
+
     EXECUTE format($fmt$
         CREATE OR REPLACE FUNCTION %I.ensure_partitions(p_at timestamptz) RETURNS void
         LANGUAGE plpgsql SECURITY DEFINER
@@ -133,11 +207,18 @@ BEGIN
         AS $fn$
         DECLARE
             month_start timestamptz := date_trunc('month', p_at);
+            now_month   timestamptz := date_trunc('month', now());
             suffix text := '_y' || to_char(month_start, 'YYYY') || 'm' || to_char(month_start, 'MM');
             events_part text := 'audit_events' || suffix;
             keys_part text := 'audit_log_keys' || suffix;
         BEGIN
-            PERFORM pg_advisory_xact_lock(hashtext('audit.audit_events.partitions'));
+            IF month_start < now_month - interval '10 years'
+                OR month_start > now_month + interval '1 year'
+            THEN
+                RAISE EXCEPTION 'occurred_at %% is outside allowed partition window', p_at
+                    USING ERRCODE = '22008';
+            END IF;
+            PERFORM pg_advisory_xact_lock(1886151024, hashtext(current_schema() || '.partitions'));
             EXECUTE format(
                 'CREATE TABLE IF NOT EXISTS %I.%%I PARTITION OF %I.audit_events FOR VALUES FROM (%%L) TO (%%L)',
                 events_part, month_start, month_start + interval '1 month');
@@ -147,6 +228,9 @@ BEGIN
         END;
         $fn$;
     $fmt$, s, s, s, s, s, s);
+
     EXECUTE format('REVOKE ALL ON FUNCTION %I.ensure_partitions(timestamptz) FROM PUBLIC', s);
+    EXECUTE format('REVOKE ALL ON FUNCTION %I.audit_events_guard() FROM PUBLIC', s);
+    EXECUTE format('REVOKE ALL ON FUNCTION %I.audit_events_index_sync() FROM PUBLIC', s);
 END;
 $$;

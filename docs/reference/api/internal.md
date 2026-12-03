@@ -67,25 +67,25 @@ The order of these steps, and which answers the failed-auth IP limiter counts: [
 Long-poll feed of commit-ordered access invalidations for gateway admit caches (`GET {IDENTITY_INTERNAL_URL}/internal/admit-invalidations`). Never exposes a `principal_id`; every target is an id the gateway already receives from admit.
 
 ```
-GET /internal/admit-invalidations?after=41&config_revision=7
+GET /internal/admit-invalidations?after=9b3c…:1042:41&config_revision=7
 → 200
 {
-  "head": 43,
+  "head": "9b3c…:1044:43",
   "config_revision": 7,
   "reset": false,
   "events": [
-    { "id": 42, "scope": "key", "target": "01jbz…" },
-    { "id": 43, "scope": "member", "target": "01jby…" }
+    { "id": "9b3c…:1043:42", "scope": "key", "target": "01jbz…" },
+    { "id": "9b3c…:1044:43", "scope": "member", "target": "01jby…" }
   ]
 }
 ```
 
 | Field | |
 |-------|--|
-| `head` | Newest invalidation sequence id in identity (`0` when empty) |
+| `head` | Opaque Postgres 17 commit-visibility cursor (`<timeline_id>:<xid8>:<seq>`) of the newest visible invalidation in identity |
 | `config_revision` | Control-plane revision this identity replica currently serves |
-| `reset` | `true` when `after` was pruned or ahead of `head` (DB reset); gateway flushes cached entries and advances its cursor to `head` |
-| `events` | Invalidation entries past `after`, ascending by `id`, up to `limit` (default 500, max 1000). Each carries `scope` (`key`, `user`, `member`, `root`) and `target` (`key_id`, `user_id`, `member_id`, `root_id`) |
+| `reset` | `true` when `after` has a mismatched `timeline_id` (PITR restore), is behind the pruned watermark, or is ahead of `head`; gateway flushes cached entries and advances its cursor to `head` |
+| `events` | Invalidation entries past `after`, ascending in commit visibility order, up to `limit` (default 500, max 1000). Each carries opaque `id`, `scope` (`key`, `user`, `member`, `root`), and `target` (`key_id`, `user_id`, `member_id`, `root_id`) |
 
 - Without `after`: answers immediately with `head`, `config_revision`, `reset: false`, and empty `events` (initial sync).
 - With `after` (and optional `config_revision`): waits up to 25 seconds until either an invalidation past `after` commits or identity's `config_revision` differs from the caller's. Nothing in that time is **204**.
@@ -106,13 +106,13 @@ The control plane calls it on a dry run and again on the apply, only when the pl
 Identity's one log of what's created and what ends. When each event is written, what the log guarantees, and what a service does with it: [lifecycle](../../concepts/lifecycle.md#lifecycle-events).
 
 ```
-GET /internal/events?after=812&limit=50&types=node.purged,member.removed,user.deleted
+GET /internal/events?after=9b3c…:1040:812&limit=50&types=node.purged,member.removed,user.deleted
 → 200
 {
   "events": [
-    { "id": "813", "type": "node.purged", "kind": "project", "node_id": "01jbx…", "root_id": "01jbw…", "occurred_at": "2026-10-27T09:14:03Z" },
-    { "id": "815", "type": "member.removed", "member_id": "01jby…", "root_id": "01jbw…", "occurred_at": "2026-10-27T09:15:40Z" },
-    { "id": "816", "type": "user.deleted", "user_id": "01jbz…", "occurred_at": "2026-10-27T09:15:40Z" }
+    { "id": "9b3c…:1041:813", "type": "node.purged", "kind": "project", "node_id": "01jbx…", "root_id": "01jbw…", "occurred_at": "2026-10-27T09:14:03Z" },
+    { "id": "9b3c…:1042:815", "type": "member.removed", "member_id": "01jby…", "root_id": "01jbw…", "occurred_at": "2026-10-27T09:15:40Z" },
+    { "id": "9b3c…:1042:816", "type": "user.deleted", "user_id": "01jbz…", "occurred_at": "2026-10-27T09:15:40Z" }
   ],
   "has_more": false
 }
@@ -120,7 +120,7 @@ GET /internal/events?after=812&limit=50&types=node.purged,member.removed,user.de
 
 | Field | |
 |-------|--|
-| `id` | A decimal string from the log's one sequence |
+| `id` | Opaque Postgres 17 commit-visibility cursor (`<timeline_id>:<xid8>:<seq>`) |
 | `type` | `node.created`, `node.deleted`, `node.restored`, `node.purged`, `member.created`, `member.suspended`, `member.reactivated`, `member.removed`, `user.created`, `user.suspended`, `user.reactivated`, or `user.deleted` |
 | `kind`, `node_id`, `parent_id` | Node events only: the node's kind, id, and nullable parent id (`null` on roots) |
 | `member_id`, `member_type` | Member events only: the member id and `"user"` or `"service_account"` |
@@ -132,17 +132,17 @@ A field an event doesn't carry is absent, not `null`. A node or member event nev
 
 | Param | |
 |-------|--|
-| `after` | Optional. The last `id` read; omitted, the log starts from its first event. Anything but a positive decimal integer with no leading zero: **422** |
+| `after` | Optional. Last opaque `id` cursor returned by a previous response; omitted, the log starts from its first event. Malformed → **422** |
 | `limit` | Optional. Default **50**, max **100**; over the max is clamped. Below 1, or not an integer: **422** |
 | `types` | Optional. A comma-separated list of types; only those are answered, and only those end a wait. Omitted, every type. A type not in the list above, or an empty item: **422** |
 
-A **422** is `VALIDATION_ERROR` in the [error envelope](../errors.md), naming the param. A **409** `CURSOR_AHEAD` has `null` details.
+A **422** is `VALIDATION_ERROR` in the [error envelope](../standards.md#error-responses), naming the param. A **409** `CURSOR_AHEAD` carries `details.reason` (`ahead` or `timeline_mismatch` with `details.timeline`; [standards](../standards.md#standard-codes)).
 
-`events` are in `id` order, ascending, which is commit order. Ids increase but can skip numbers: don't do arithmetic on an id. `has_more` is `true` when more events matching `types` follow the last one in `events`; ask again at once with its `id` as `after`.
+`events` are in ascending commit-visibility order (`(txid, id)`). Treat `id` as an opaque cursor string: never parse or do arithmetic on it. `has_more` is `true` when more events matching `types` follow the last one in `events`; ask again at once with its `id` as `after`.
 
 With or without `after`, a read with nothing to answer waits until an event past `after` (or any event, without one) that matches `types` exists, for up to 25 seconds. Nothing in that time is **204**, and the reader asks again with the same `after`. So a **200** always has at least one event, and a reader needs no pacing of its own: after a 200 or a 204 it asks again at once. An event reaches waiting readers on every identity replica within about a second.
 
-An `after` past the newest event is **409** `CURSOR_AHEAD`, at once: identity's log was reset (its database restored or replaced), so the events the reader saved a cursor past no longer exist. The reader starts over from the log's first event ([lifecycle](../../concepts/lifecycle.md#following-the-log)).
+An `after` past the newest event (`details.reason: "ahead"`) or carrying a mismatched database `timeline_id` (`details.reason: "timeline_mismatch"`, e.g. after a PITR restore) returns **409** `CURSOR_AHEAD` at once. The reader resets its cursor and starts over from the log's first event ([lifecycle](../../concepts/lifecycle.md#following-the-log)).
 
 Reads stay off traces and request metrics, like health checks. A 5xx is still logged. Postgres unavailable: **503** `SERVICE_UNAVAILABLE`.
 
@@ -175,7 +175,7 @@ POST /access/v1/evaluation
 
 1. **Node.** The node exists, its kind is `resource.type`, and it and every node above it are live.
 2. **Member.** The member is active and unsuspended in the node's tree, and admit would accept its owner: a user who isn't suspended, or a service account whose node is live.
-3. **Permission.** In built-in RBAC mode, the union of the roles (predefined and, when `custom_roles` is enabled, custom) of the member's unexpired direct bindings and group bindings on the node and its ancestors grants `action.name`: `includes` resolved, `*` granting every permission ([resolution](../../concepts/access.md#resolution)). When top-level `authorizer` is configured ([authorizer](../config/authorizer.md)), identity evaluates `(member, action.name, resource)` against the external AuthZEN PDP instead of built-in bindings, batching multiple items.
+3. **Permission.** In built-in RBAC mode, the union of the roles (predefined and, when `custom_roles` is enabled, custom) of the member's unexpired direct bindings and group bindings on the node and its ancestors grants `action.name`: `includes` resolved, `*` granting every permission ([resolution](../../concepts/access.md#resolution)). When top-level `authorizer` is configured ([authorizer](../config/plat5-yml.md#authorizer)), identity evaluates `(member, action.name, resource)` against the external AuthZEN PDP instead of built-in bindings, batching multiple items.
 
 Anything else is `false`, never an error: a deleted, purged or unknown node, a `resource.type` that isn't the node's kind, a removed, suspended or unknown member, a member of another tree, or no binding/authorizer grant. Identity keeps no cache for these answers: each one reads the bindings as they are, and roles as identity has them ([config](../../concepts/config.md#how-a-change-reaches-readers)). An unavailable external authorizer answers **503** `SERVICE_UNAVAILABLE`.
 
@@ -255,7 +255,7 @@ POST /access/v1/search/resource
 | Result | Response |
 |--------|----------|
 | Answered | **200**, whatever the decisions |
-| A body identity can't read: not sent as `application/json`, or not a JSON object; a `subject`, `resource` or `action` missing, after defaults; a `subject.type` other than `member`; an id that isn't a lowercase ULID; an empty `resource.type` or `action.name`; a field of the wrong type; an unknown `evaluations_semantic`; more than 100 items; or invalid `scope.node_id`, `page.limit` (outside 1–1000) or `page.token` | **400** `INVALID_REQUEST`, in the [error envelope](../errors.md). `message` says which field, with its path (`evaluations[2].subject.id`) |
+| A body identity can't read: not sent as `application/json`, or not a JSON object; a `subject`, `resource` or `action` missing, after defaults; a `subject.type` other than `member`; an id that isn't a lowercase ULID; an empty `resource.type` or `action.name`; a field of the wrong type; an unknown `evaluations_semantic`; more than 100 items; or invalid `scope.node_id`, `page.limit` (outside 1–1000) or `page.token` | **400** `INVALID_REQUEST`, in the [error envelope](../standards.md#error-responses). `message` says which field, with its path (`evaluations[2].subject.id`) |
 | Postgres or external authorizer unavailable | **503** `SERVICE_UNAVAILABLE`. No decision: the caller acts as if it were `false`, and retries later |
 
 AuthZEN gives an error status and a message string, with no shape for the body; the message is the envelope's `message`. An `X-Request-ID` on the request comes back on the response, as AuthZEN asks.
@@ -380,11 +380,11 @@ A gateway refusal after admit (a permission **403**, a **400** on a param, a **5
 Deployment-wide long-polled cursor feed of finalized audit events in strictly monotonic commit order, for external SIEM shipping and WORM archival (`GET {AUDIT_URL}/internal/events`). Follows the same long-poll contract as identity's [lifecycle events](#lifecycle-events) (off traces and request metrics; only a 5xx is logged).
 
 ```
-GET /internal/events?after=40&limit=100
+GET /internal/events?after=7a4f…:2010:40&limit=100
 → 200
 {
   "audit_events": [
-    { "seq": "41", "id": "01ja2z6q…", "occurred_at": "…", "request_id": "…", "outcome": "responded", ... }
+    { "seq": "7a4f…:2011:41", "id": "01ja2z6q…", "occurred_at": "…", "request_id": "…", "outcome": "responded", ... }
   ],
   "has_more": false
 }
@@ -392,11 +392,11 @@ GET /internal/events?after=40&limit=100
 
 | Param | |
 |-------|--|
-| `after` | Optional. Last `seq` cursor read (positive decimal integer, no leading zero); omitted starts from the beginning. Malformed → **422** |
+| `after` | Optional. Last opaque `seq` cursor (`<timeline_id>:<xid8>:<seq>`) returned by a previous export response; omitted starts from the beginning. Malformed → **422** |
 | `limit` | Optional. Default **100**, max **1000** (over-max clamped). Below 1 or non-integer → **422** |
 
-- Only finalized events (`responded`, `rejected`, `no_response`, `recorded`) are exported; `pending` events appear once finalized, ordered by their finalization `seq` so slow requests that finish after faster ones are never missed.
-- Each item carries all fields of the [audit event](audit.md#event) plus `"seq"` (decimal string). A **200** always has at least one event; use the last item's `seq` as the next `after`.
+- Only finalized events (`responded`, `rejected`, `no_response`, `recorded`) are exported; `pending` events appear once finalized, ordered by Postgres 17 commit visibility `(finalized_xid, finalized_seq)` so slow requests that finish after faster ones are never missed.
+- Each item carries all fields of the [audit event](audit.md#event) plus opaque `"seq"` (`<timeline_id>:<xid8>:<seq>`). A **200** always has at least one event; pass the last item's `seq` unchanged as the next `after`.
 - When nothing newer has finalized past `after`, the server waits up to 25 seconds for a new event and answers **204 No Content** if none arrives; poll again with the same `after`.
-- An `after` past the sequence head (e.g., database reset/recreate) answers **409** `CURSOR_AHEAD` (`details: null`); reset the reader's cursor and start from the beginning. Partition pruning does not reset the sequence head.
+- Returns **409** `CURSOR_AHEAD` immediately with structured `details.reason` ([standards](../standards.md#standard-codes)) when `after` is ahead of the head (`ahead`), carries a different database timeline after PITR restore (`timeline_mismatch`, with `details.timeline`), or points behind the `audit prune` retention watermark (`pruned`, with `details.pruned_through`).
 - Unknown or repeated query params → **422**. Postgres unavailable → **503**.

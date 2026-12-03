@@ -363,7 +363,7 @@ func checkAuthzMode(c *Config, errs *[]FieldError) {
 			}
 		}
 		for _, slug := range sortedMapKeys(c.Roles) {
-			if len(c.Roles[slug].Permissions) > 0 {
+			if c.Roles[slug].Permissions != nil {
 				*errs = append(*errs, FieldError{
 					Path:    fmt.Sprintf("roles.%s.permissions", slug),
 					Message: "cannot be set when authorizer is configured (external authorizer evaluates role permissions)",
@@ -544,9 +544,15 @@ func checkSpec(c *Config, spec routeSpec, errs *[]FieldError) bool {
 	}
 
 	if spec.prefix != nil {
+		if msg := checkUpstreamPath(spec.prefix.value); msg != "" {
+			*errs = append(*errs, FieldError{Path: spec.prefix.at, Message: msg})
+		}
 		checkTemplate(c, spec.scope, scope, spec.prefix.value, nil, spec.prefix.at, errs)
 	}
 	if spec.upstream != nil {
+		if msg := checkUpstreamPath(spec.upstream.value); msg != "" {
+			*errs = append(*errs, FieldError{Path: spec.upstream.at, Message: msg})
+		}
 		checkTemplate(c, spec.scope, scope, spec.upstream.value, params, spec.upstream.at, errs)
 	}
 
@@ -564,7 +570,7 @@ func checkSpec(c *Config, spec routeSpec, errs *[]FieldError) bool {
 			}
 			*errs = append(*errs, FieldError{
 				Path:    at,
-				Message: fmt.Sprintf("upstream %q in a %s scope must include a %s path segment", up, spec.scope, wantSeg),
+				Message: fmt.Sprintf("upstream %q in a %s scope must include a %s path segment; set upstream_prefix: /<collection>/%s on the scope or specify upstream on the route", up, spec.scope, wantSeg, wantSeg),
 			})
 		}
 	}
@@ -655,6 +661,14 @@ func checkTemplate(c *Config, scopeName string, scope scopeKind, tpl string, own
 		}
 		body := after[:end]
 		rest = after[end+1:]
+		if body == "" {
+			*errs = append(*errs, FieldError{Path: at, Message: "empty placeholder {}"})
+			continue
+		}
+		if strings.ContainsRune(body, '{') {
+			*errs = append(*errs, FieldError{Path: at, Message: fmt.Sprintf("nested { in {%s}", body)})
+			continue
+		}
 
 		var problem string
 		if prefix, field, hasDot := strings.Cut(body, "."); hasDot {
@@ -746,6 +760,49 @@ func checkRateLimit(c *Config, scopeName string, scope scopeKind, rl RateLimit, 
 	}
 }
 
+func checkForbiddenPathChars(path string) string {
+	for i := 0; i < len(path); i++ {
+		b := path[i]
+		if b < 0x21 || b > 0x7e {
+			return "must be visible ASCII: no spaces; percent-encode anything else"
+		}
+		if b == '?' || b == '#' || b == '\\' {
+			return fmt.Sprintf("must not contain %q", string(b))
+		}
+	}
+	lower := strings.ToLower(path)
+	for _, enc := range []string{"%2f", "%5c", "%00", "%3f", "%23"} {
+		if strings.Contains(lower, enc) {
+			return fmt.Sprintf("must not contain percent-encoded %s", enc)
+		}
+	}
+	return ""
+}
+
+func checkUpstreamPath(tpl string) string {
+	if !strings.HasPrefix(tpl, "/") {
+		return "must start with /"
+	}
+	if tpl == "/" {
+		return ""
+	}
+	if msg := checkForbiddenPathChars(tpl); msg != "" {
+		return msg
+	}
+	if strings.HasSuffix(tpl, "/") {
+		return fmt.Sprintf("must not end with / (use %s)", strings.TrimRight(tpl, "/"))
+	}
+	for _, seg := range strings.Split(tpl[1:], "/") {
+		if seg == "" {
+			return "has an empty segment (//)"
+		}
+		if seg == "." || seg == ".." {
+			return fmt.Sprintf("must not contain dot segment %q", seg)
+		}
+	}
+	return ""
+}
+
 // CheckPath checks a canonical route path and returns its `{param}` names.
 func CheckPath(path string) ([]string, string) {
 	if !strings.HasPrefix(path, "/") {
@@ -754,10 +811,8 @@ func CheckPath(path string) ([]string, string) {
 	if path == "/" {
 		return nil, ""
 	}
-	for i := 0; i < len(path); i++ {
-		if path[i] < 0x21 || path[i] > 0x7e {
-			return nil, "must be visible ASCII: no spaces; percent-encode anything else"
-		}
+	if msg := checkForbiddenPathChars(path); msg != "" {
+		return nil, msg
 	}
 	if strings.HasSuffix(path, "/") {
 		return nil, fmt.Sprintf("must not end with / (use %s)", strings.TrimRight(path, "/"))
@@ -765,7 +820,10 @@ func CheckPath(path string) ([]string, string) {
 	var params []string
 	for _, seg := range strings.Split(path[1:], "/") {
 		if seg == "" {
-			return nil, "has an empty segment"
+			return nil, "has an empty segment (//)"
+		}
+		if seg == "." || seg == ".." {
+			return nil, fmt.Sprintf("must not contain dot segment %q", seg)
 		}
 		if !strings.ContainsAny(seg, "{}") {
 			for i := 0; i < len(seg); i++ {

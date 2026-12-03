@@ -4,24 +4,34 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/rs/zerolog"
 
-	"github.com/plat5dev/plat5/audit/errors"
 	"github.com/plat5dev/plat5/audit/internal/dbx"
 	"github.com/plat5dev/plat5/audit/internal/httpx"
 	"github.com/plat5dev/plat5/audit/internal/id"
 	"github.com/plat5dev/plat5/audit/metrics"
+	"github.com/plat5dev/plat5/internal/svc/apierr"
+	"github.com/plat5dev/plat5/internal/svc/feedhead"
 )
 
 const (
+	// ExportPath is the internal deployment-wide SIEM / WORM export feed.
+	ExportPath = "/internal/events"
+	// LongPollWait bounds how long GET /internal/events waits before returning 204.
+	LongPollWait = 25 * time.Second
+	// PollInterval is how often Follow polls Postgres when no local wakeup occurs.
+	PollInterval = feedhead.DefaultPollInterval
+
 	defaultExportLimit = 100
 	maxExportLimit     = 1000
+	maxTextLen         = 1024
 )
 
 type store interface {
@@ -29,35 +39,39 @@ type store interface {
 	RecordServiceEvent(ctx context.Context, in *Intent, out *Outcome) (string, bool, error)
 	ApplyOutcome(ctx context.Context, requestID string, out *Outcome) (string, error)
 	List(ctx context.Context, f Filter) ([]*Event, bool, error)
-	ExportHead(ctx context.Context) (int64, error)
-	Export(ctx context.Context, after int64, limit int) ([]*Event, bool, error)
+	ExportHead(ctx context.Context) (feedhead.Cursor, error)
+	ExportStatus(ctx context.Context) (ExportStatus, error)
+	Export(ctx context.Context, after feedhead.Cursor, limit int) ([]*Event, bool, error)
 }
 
 type Handler struct {
 	store store
-	head  *Head
+	head  *feedhead.Head
 	wait  time.Duration
 }
 
 func NewHandler(s *Store, wait time.Duration) *Handler {
-	h := &Handler{store: s, head: NewHead(), wait: wait}
+	h := &Handler{store: s, head: feedhead.New(), wait: wait}
 	if s != nil {
 		s.WithExportNotifier(h.Notify)
 	}
 	return h
 }
 
-// Follow polls export_seq's head every interval until ctx ends, waking waiting
-// long-poll readers on multi-replica writes and releasing them on shutdown.
-func (h *Handler) Follow(ctx context.Context, interval time.Duration, log zerolog.Logger) {
+// Follow polls the visible export head every interval (and on local commits)
+// until ctx ends, waking long-poll readers on writes and releasing them on shutdown.
+func (h *Handler) Follow(ctx context.Context, interval time.Duration, log *slog.Logger) {
 	h.head.Follow(ctx, h.store.ExportHead, interval, log)
 }
 
-// Notify wakes local long-poll readers immediately when a finalized event commits.
-func (h *Handler) Notify(seq int64) {
-	if seq > 0 {
-		h.head.Advance(seq)
-	}
+// Notify coalesces an immediate export-head poll after a local finalized commit.
+func (h *Handler) Notify() {
+	h.head.Notify()
+}
+
+// Close releases all waiting long-poll readers immediately during shutdown.
+func (h *Handler) Close() {
+	h.head.Close()
 }
 
 // MountInternal registers the gateway and opt-in service outbox write routes on
@@ -70,8 +84,7 @@ func (h *Handler) MountInternal(router fiber.Router) {
 }
 
 // MountPublic registers the reads. Declarative audit: true in plat5.yml
-// publishes them as …/audit-events at every kind and /user/audit-events
-// (docs/reference/api/audit.md#reading).
+// publishes them as …/audit-events at every kind and /user/audit-events.
 func (h *Handler) MountPublic(router fiber.Router) {
 	router.Get("/nodes/:node_id/audit-events", h.ListNode)
 	router.Get("/users/:user_id/audit-events", h.ListUser)
@@ -125,7 +138,7 @@ func (h *Handler) PatchOutcome(c fiber.Ctx) error {
 	result, err := h.store.ApplyOutcome(c.Context(), requestID, out)
 	if stderrors.Is(err, ErrNotFound) {
 		metrics.RecordOutcome(metrics.OutcomeNotFound)
-		return errors.NotFoundError("audit_event", requestID)
+		return apierr.NotFound("audit_event", requestID)
 	}
 	if err != nil {
 		return dbError(c.Context(), "apply audit outcome", err)
@@ -229,8 +242,7 @@ func toResponse(e *Event) eventResponse {
 }
 
 // ListNode is one page of a node's log, newest first: the events on it and
-// below it, those that named it, and the one that created it. Audit doesn't
-// know which nodes exist: one with no events is an empty list.
+// below it, those that named it, and the one that created it.
 func (h *Handler) ListNode(c fiber.Ctx) error {
 	f, err := parseFilter(c)
 	if err != nil {
@@ -264,7 +276,7 @@ func (h *Handler) list(c fiber.Ctx, f Filter) error {
 }
 
 // Export is GET /internal/events: deployment-wide finalized audit events in
-// commit order for SIEM / WORM archival (docs/reference/api/internal.md#export).
+// commit-visibility order for SIEM / WORM archival (P4-1, B-2).
 // Long-polls up to h.wait and answers 204 when no newer event commits.
 func (h *Handler) Export(c fiber.Ctx) error {
 	ctx := c.Context()
@@ -275,15 +287,37 @@ func (h *Handler) Export(c fiber.Ctx) error {
 	wait, cancel := context.WithTimeout(ctx, h.wait)
 	defer cancel()
 	for {
-		epoch := h.head.Epoch()
-		head, err := h.store.ExportHead(ctx)
+		epoch := h.head.AdvanceEpoch()
+		st, err := h.store.ExportStatus(ctx)
 		if err != nil {
-			return dbError(ctx, "read audit export head", err)
+			return dbError(ctx, "read audit export status", err)
 		}
-		h.head.Sync(head, epoch)
-		if after > head {
-			return errors.CursorAheadError()
+		h.head.SyncIfEpoch(st.Head, epoch)
+		if !after.IsZero() {
+			if after.Timeline != st.Head.Timeline {
+				return apierr.State("CURSOR_AHEAD",
+					"Cursor timeline does not match the current database timeline (the database may have been restored or reset).",
+					map[string]any{"reason": "timeline_mismatch", "timeline": st.Head.Timeline},
+				)
+			}
+			if after.Compare(st.Head) > 0 {
+				return apierr.State("CURSOR_AHEAD",
+					"Cursor is ahead of the audit export log.",
+					map[string]any{"reason": "ahead"},
+				)
+			}
+			if !st.PrunedCursor.IsZero() && after.Compare(st.PrunedCursor) < 0 {
+				details := map[string]any{"reason": "pruned"}
+				if st.PrunedThrough != nil {
+					details["pruned_through"] = st.PrunedThrough.UTC().Format(time.RFC3339)
+				}
+				return apierr.State("CURSOR_AHEAD",
+					"Cursor points to audit history that has already been pruned.",
+					details,
+				)
+			}
 		}
+
 		list, hasMore, err := h.store.Export(ctx, after, limit)
 		if err != nil {
 			return dbError(ctx, "export audit events", err)
@@ -294,26 +328,22 @@ func (h *Handler) Export(c fiber.Ctx) error {
 				HasMore:     hasMore,
 			}
 			for _, e := range list {
-				seq := ""
-				if e.FinalizedSeq != nil {
-					seq = strconv.FormatInt(*e.FinalizedSeq, 10)
-				}
 				resp.AuditEvents = append(resp.AuditEvents, exportEventResponse{
-					Seq:           seq,
+					Seq:           e.ExportCursor.String(),
 					eventResponse: toResponse(e),
 				})
 			}
 			c.Set("Cache-Control", "no-store")
 			return c.JSON(resp)
 		}
-		if !h.head.WaitPast(wait, head) {
+		if !h.head.WaitPast(wait, st.Head) {
 			return c.SendStatus(fiber.StatusNoContent)
 		}
 	}
 }
 
-func parseExportQuery(c fiber.Ctx) (int64, int, error) {
-	var after int64
+func parseExportQuery(c fiber.Ctx) (feedhead.Cursor, int, error) {
+	var after feedhead.Cursor
 	limit := defaultExportLimit
 	var bad fieldErrs
 	seen := map[string]bool{}
@@ -321,59 +351,44 @@ func parseExportQuery(c fiber.Ctx) (int64, int, error) {
 	for k, v := range c.Request().URI().QueryArgs().All() {
 		key, value := string(k), strings.TrimSpace(string(v))
 		if seen[key] {
-			bad.add(key)
+			bad.add(key, fmt.Sprintf("duplicate query parameter %q", key))
 			continue
 		}
 		seen[key] = true
 		switch key {
 		case "after":
-			n, ok := parseSeq(value)
-			if !ok {
-				bad.add(key)
+			cur, err := feedhead.ParseCursor(value)
+			if err != nil {
+				bad.add(key, "after must be a valid opaque cursor returned by a previous export response")
 				continue
 			}
-			after = n
+			after = cur
 		case "limit":
 			n, err := strconv.Atoi(value)
 			if err != nil || n < 1 {
-				bad.add(key)
+				bad.add(key, "limit must be a positive integer")
 				continue
 			}
 			limit = min(n, maxExportLimit)
 		default:
-			bad.add(key)
+			bad.add(key, fmt.Sprintf("unknown query parameter %q", key))
 		}
 	}
 	if err := bad.err(); err != nil {
-		return 0, 0, err
+		return feedhead.Cursor{}, 0, err
 	}
 	return after, limit, nil
 }
 
-// parseSeq accepts a positive decimal integer with no leading zero.
-func parseSeq(v string) (int64, bool) {
-	if v == "" || v[0] < '1' || v[0] > '9' {
-		return 0, false
-	}
-	for i := 0; i < len(v); i++ {
-		if v[i] < '0' || v[i] > '9' {
-			return 0, false
-		}
-	}
-	n, err := strconv.ParseInt(v, 10, 64)
-	return n, err == nil
-}
-
 func dbError(ctx context.Context, msg string, err error) error {
-	httpx.LogError(ctx, msg, err, errors.KindDB)
+	httpx.LogError(ctx, msg, err, apierr.KindDB)
 	if dbx.Unavailable(err) {
-		return errors.ServiceUnavailableError()
+		return apierr.ServiceUnavailable()
 	}
-	return errors.InternalError()
+	return apierr.Internal()
 }
 
-// parseFilter reads the list query. Unknown, repeated, or malformed params are
-// 422 (docs/reference/api/audit.md#reading).
+// parseFilter reads the list query. Unknown, repeated, or malformed params are 422.
 func parseFilter(c fiber.Ctx) (Filter, error) {
 	f := Filter{Limit: httpx.DefaultListLimit}
 	var bad fieldErrs
@@ -382,14 +397,14 @@ func parseFilter(c fiber.Ctx) (Filter, error) {
 	for k, v := range c.Request().URI().QueryArgs().All() {
 		key, value := string(k), strings.TrimSpace(string(v))
 		if seen[key] {
-			bad.add(key)
+			bad.add(key, fmt.Sprintf("duplicate query parameter %q", key))
 			continue
 		}
 		seen[key] = true
 
 		if name, ok := paramFilterName(key); ok {
 			if !validParamName(name) || value == "" || len(value) > maxTextLen || !utf8.ValidString(value) || strings.ContainsRune(value, 0) {
-				bad.add(key)
+				bad.add(key, "params filter must name an alphanumeric/underscore route param with a non-empty UTF-8 value")
 				continue
 			}
 			if f.Params == nil {
@@ -403,19 +418,19 @@ func parseFilter(c fiber.Ctx) (Filter, error) {
 		case "limit":
 			n, err := strconv.Atoi(value)
 			if err != nil || n < 1 {
-				bad.add(key)
+				bad.add(key, "limit must be a positive integer")
 				continue
 			}
 			f.Limit = min(n, httpx.MaxListLimit)
 		case "starting_after":
 			if !id.Valid(value) {
-				bad.add(key)
+				bad.add(key, "starting_after must be a valid audit event ID")
 				continue
 			}
 			f.StartingAfter = value
 		case "source":
 			if value != SourceGateway && value != SourceService {
-				bad.add(key)
+				bad.add(key, "source must be 'gateway' or 'service'")
 				continue
 			}
 			f.Source = value
@@ -434,7 +449,7 @@ func parseFilter(c fiber.Ctx) (Filter, error) {
 		case "status":
 			n64, err := strconv.ParseInt(value, 10, 32)
 			if err != nil {
-				bad.add(key)
+				bad.add(key, "status must be a 32-bit integer")
 				continue
 			}
 			n := int(n64)
@@ -446,7 +461,7 @@ func parseFilter(c fiber.Ctx) (Filter, error) {
 		case "occurred_after", "occurred_before":
 			t, err := time.Parse(time.RFC3339Nano, value)
 			if err != nil {
-				bad.add(key)
+				bad.add(key, fmt.Sprintf("%s must be an RFC 3339 timestamp", key))
 				continue
 			}
 			if key == "occurred_after" {
@@ -455,7 +470,7 @@ func parseFilter(c fiber.Ctx) (Filter, error) {
 				f.OccurredBefore = &t
 			}
 		default:
-			bad.add(key)
+			bad.add(key, fmt.Sprintf("unknown query parameter %q", key))
 		}
 	}
 	if err := bad.err(); err != nil {
@@ -472,25 +487,23 @@ func paramFilterName(key string) (string, bool) {
 	return key[len("params[") : len(key)-1], true
 }
 
-const maxTextLen = 1024
+type fieldErrs []apierr.Field
 
-type fieldErrs []errors.Field
-
-func (f *fieldErrs) add(path string) {
-	*f = append(*f, errors.Field{Path: path, Message: errors.FallbackValidation})
+func (f *fieldErrs) add(path, msg string) {
+	*f = append(*f, apierr.Field{Path: path, Message: msg})
 }
 
 func (f fieldErrs) err() error {
 	if len(f) == 0 {
 		return nil
 	}
-	return errors.ValidationFields("", f...)
+	return apierr.ValidationFields("", f...)
 }
 
 // filterText is an exact-match value: 1..maxTextLen bytes of visible ASCII (0x21..0x7e).
 func filterText(bad *fieldErrs, key, value string) string {
 	if value == "" || len(value) > maxTextLen || !visibleASCII(value) {
-		bad.add(key)
+		bad.add(key, fmt.Sprintf("%s must be 1 to %d printable non-whitespace ASCII characters", key, maxTextLen))
 		return ""
 	}
 	return value

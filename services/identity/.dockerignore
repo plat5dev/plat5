@@ -1,6 +1,13 @@
 .git
 .github
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.jwk
 *.md
+*_test.go
 tmp/
 Dockerfile
 .dockerignore

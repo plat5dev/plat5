@@ -11,6 +11,14 @@ use moka::future::Cache;
 
 const DNS_CACHE_TTL: Duration = Duration::from_secs(10);
 const DNS_CACHE_CAPACITY: u64 = 1_024;
+const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Install a process-wide rustls CryptoProvider if none is set yet. Both
+/// `ring` (via `redis`/`reqwest`) and `aws-lc-rs` (via `pingora`) are present in
+/// the dependency graph, so rustls 0.23 requires an explicit default before TLS use.
+pub fn install_rustls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
 
 struct ResolvedHost {
     ips: Vec<IpAddr>,
@@ -148,6 +156,10 @@ impl reqwest::dns::Resolve for PeerResolver {
 }
 
 async fn lookup_host_addrs(addr: String) -> Option<Vec<SocketAddr>> {
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(addr).await.ok()?.collect();
+    let resolved = tokio::time::timeout(DNS_LOOKUP_TIMEOUT, tokio::net::lookup_host(addr))
+        .await
+        .ok()?
+        .ok()?;
+    let addrs: Vec<SocketAddr> = resolved.collect();
     (!addrs.is_empty()).then_some(addrs)
 }

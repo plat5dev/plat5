@@ -1,4 +1,7 @@
 # Image-mode production stack. PLAT5_VERSION comes from the env file.
+# Copy .env.template to .env (defaults COMPOSE_PROFILES=valkey,audit).
+# Omit `valkey` from COMPOSE_PROFILES if using managed Valkey or RATE_LIMIT_ENABLED=false;
+# omit `audit` from COMPOSE_PROFILES if running with AUDIT_MODE=off.
 # Local source build:
 #   docker compose -f docker-compose.prod.yml -f docker-compose.prod.build.yml --env-file .env up --build -d
 name: plat5
@@ -7,18 +10,24 @@ volumes:
   pg_data:
 
 networks:
+  # App / edge network: gateway + upstream application services.
   plat5:
     driver: bridge
+  # Isolated backend network: Postgres, Valkey, control-plane, identity, and audit.
+  # App containers on `plat5` have no direct route to `plat5_internal` (S-2).
+  plat5_internal:
+    driver: bridge
+    internal: true
 
 services:
   postgres:
-    image: postgres:17
+    image: postgres:17.5-alpine
     labels:
       service.name: postgres
       service.namespace: infra
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-plat5}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB:-plat5}
       CONTROL_PLANE_OWNER_PASSWORD: ${CONTROL_PLANE_OWNER_PASSWORD:?set CONTROL_PLANE_OWNER_PASSWORD}
       CONTROL_PLANE_APP_PASSWORD: ${CONTROL_PLANE_APP_PASSWORD:?set CONTROL_PLANE_APP_PASSWORD}
@@ -30,7 +39,13 @@ services:
       - ./postgres-init.sh:/docker-entrypoint-initdb.d/10-plat5-roles.sh:ro
       - pg_data:/var/lib/postgresql/data
     networks:
-      - plat5
+      - plat5_internal
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1G
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 10s
@@ -40,13 +55,29 @@ services:
     restart: unless-stopped
 
   valkey:
-    image: valkey/valkey:8-alpine
+    image: valkey/valkey:8.1-alpine
+    profiles: ["valkey"]
     labels:
       service.name: valkey
       service.namespace: infra
-    command: ["valkey-server", "--save", "", "--appendonly", "no"]
+    command:
+      - valkey-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - "${VALKEY_MAXMEMORY:-256mb}"
+      - --maxmemory-policy
+      - "${VALKEY_MAXMEMORY_POLICY:-allkeys-lru}"
     networks:
-      - plat5
+      - plat5_internal
+    stop_grace_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 384M
     healthcheck:
       test: ["CMD", "valkey-cli", "ping"]
       interval: 10s
@@ -58,10 +89,10 @@ services:
     image: ghcr.io/plat5dev/control-plane:${PLAT5_VERSION:?set PLAT5_VERSION}
     command: ["migrate"]
     environment:
-      DATABASE_URL: postgres://control_plane_owner:${CONTROL_PLANE_OWNER_PASSWORD:?set CONTROL_PLANE_OWNER_PASSWORD}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable
+      DATABASE_URL: ${CONTROL_PLANE_OWNER_DATABASE_URL:-postgres://control_plane_owner:${CONTROL_PLANE_OWNER_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable}
       APP_ROLE: control_plane_app
     networks:
-      - plat5
+      - plat5_internal
     depends_on:
       postgres:
         condition: service_healthy
@@ -74,25 +105,35 @@ services:
       service.name: control-plane
       service.namespace: edge
       metrics.port: "5003"
-    # Admin API not published by default in prod — reach via private network.
+    # Admin API is not published by default in prod — reach via private network / reverse proxy.
     environment:
       PORT: 5002
       INTERNAL_PORT: 5003
+      LOG_LEVEL: ${LOG_LEVEL:-info}
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
       AUTH_CONFIG_FILE: ${AUTH_CONFIG_FILE:-}
-      DATABASE_URL: postgres://control_plane_app:${CONTROL_PLANE_APP_PASSWORD:?set CONTROL_PLANE_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable
+      DATABASE_URL: ${CONTROL_PLANE_DATABASE_URL:-postgres://control_plane_app:${CONTROL_PLANE_APP_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable}
       IDENTITY_INTERNAL_URL: http://identity:3001
       OTEL_SERVICE_NAME: control-plane
       OTEL_RESOURCE_ATTRIBUTES: service.namespace=edge,deployment.environment=prod
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
       OTEL_METRIC_EXPORT_INTERVAL: ${OTEL_METRIC_EXPORT_INTERVAL:-}
+    volumes:
+      - ${PLAT5_CONFIG_DIR:-./config}:/etc/plat5:ro
     networks:
-      - plat5
+      - plat5_internal
     depends_on:
       control-plane-migrate:
         condition: service_completed_successfully
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:5003/health/ready"]
+      test: ["CMD", "/usr/local/bin/control-plane", "healthcheck"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -106,7 +147,8 @@ services:
       service.namespace: edge
       metrics.port: "8000"
     ports:
-      - "5001:5001"
+      # Loopback by default; terminate TLS in a reverse proxy on the host.
+      - "${GATEWAY_BIND_ADDR:-127.0.0.1}:5001:5001"
     environment:
       PORT: 5001
       INTERNAL_PORT: 8000
@@ -114,6 +156,7 @@ services:
       AUTH_ISSUER: ${AUTH_ISSUER:-}
       AUTH_JWKS_URI: ${AUTH_JWKS_URI:-}
       AUTH_ALLOWED_AUDIENCES: ${AUTH_ALLOWED_AUDIENCES:-}
+      AUTH_ALLOWED_TYP: ${AUTH_ALLOWED_TYP:-}
       AUTH_SUBJECT_CLAIM: ${AUTH_SUBJECT_CLAIM:-}
       AUTH_NAME_CLAIMS: ${AUTH_NAME_CLAIMS:-}
       AUTH_EMAIL_CLAIM: ${AUTH_EMAIL_CLAIM:-}
@@ -123,12 +166,13 @@ services:
       IDENTITY_INTERNAL_URL: http://identity:3001
       ADMIT_CACHE_TTL: ${ADMIT_CACHE_TTL:-5m}
       ADMIT_NEGATIVE_CACHE_TTL: ${ADMIT_NEGATIVE_CACHE_TTL:-10s}
-      # Audit is sync by default; set AUDIT_MODE=off to disable (then audit need not run).
+      # Audit is sync by default; set AUDIT_MODE=off and omit `audit` from COMPOSE_PROFILES to disable.
       AUDIT_MODE: ${AUDIT_MODE:-sync}
-      AUDIT_URL: http://audit:3003
-      # Rate limiting is on unless RATE_LIMIT_ENABLED=false (then valkey need not run).
+      AUDIT_URL: ${AUDIT_URL:-http://audit:3003}
+      # Rate limiting is on unless RATE_LIMIT_ENABLED=false (omit `valkey` from COMPOSE_PROFILES if disabled or managed).
       RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
-      VALKEY_URL: redis://valkey:6379
+      VALKEY_URL: ${VALKEY_URL:-redis://valkey:6379}
+      SSL_CERT_FILE: ${SSL_CERT_FILE:-}
       VALKEY_KEY_PREFIX: ${VALKEY_KEY_PREFIX:-}
       RATE_LIMIT_AUTH_FAILURE_REQUESTS: ${RATE_LIMIT_AUTH_FAILURE_REQUESTS:-60}
       RATE_LIMIT_AUTH_FAILURE_WINDOW: ${RATE_LIMIT_AUTH_FAILURE_WINDOW:-60s}
@@ -142,26 +186,37 @@ services:
       AUTHORIZER_TIMEOUT: ${AUTHORIZER_TIMEOUT:-2s}
       AUTHORIZER_CACHE_TTL: ${AUTHORIZER_CACHE_TTL:-0s}
       AUTHORIZER_NEGATIVE_CACHE_TTL: ${AUTHORIZER_NEGATIVE_CACHE_TTL:-0s}
-      RUST_LOG: info
-      # Kinds, routes and rate limits (docs/reference/gateway.md#control-plane).
+      RUST_LOG: ${RUST_LOG:-info}
       CONTROL_PLANE_URL: http://control-plane:5003
       OTEL_SERVICE_NAME: gateway
       OTEL_RESOURCE_ATTRIBUTES: service.namespace=edge,deployment.environment=prod
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
       OTEL_METRIC_EXPORT_INTERVAL: ${OTEL_METRIC_EXPORT_INTERVAL:-}
+    volumes:
+      - ${PLAT5_CONFIG_DIR:-./config}:/etc/plat5:ro
     networks:
       - plat5
+      - plat5_internal
     depends_on:
       valkey:
         condition: service_healthy
+        required: false
       control-plane:
         condition: service_healthy
       identity:
         condition: service_started
       audit:
         condition: service_started
+        required: false
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1G
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health/ready"]
+      test: ["CMD", "/usr/local/bin/gateway", "--healthcheck"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -172,10 +227,10 @@ services:
     image: ghcr.io/plat5dev/identity:${PLAT5_VERSION:?set PLAT5_VERSION}
     command: ["migrate"]
     environment:
-      DATABASE_URL: postgres://identity_owner:${IDENTITY_OWNER_PASSWORD:?set IDENTITY_OWNER_PASSWORD}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable
+      DATABASE_URL: ${IDENTITY_OWNER_DATABASE_URL:-postgres://identity_owner:${IDENTITY_OWNER_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable}
       APP_ROLE: identity_app
     networks:
-      - plat5
+      - plat5_internal
     depends_on:
       postgres:
         condition: service_healthy
@@ -191,25 +246,36 @@ services:
     environment:
       PORT: 3000
       INTERNAL_PORT: 3001
+      LOG_LEVEL: ${LOG_LEVEL:-info}
       SECRET_BRAND: ${SECRET_BRAND:-plat5}
-      DATABASE_URL: postgres://identity_app:${IDENTITY_APP_PASSWORD:?set IDENTITY_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable
+      DATABASE_URL: ${IDENTITY_DATABASE_URL:-postgres://identity_app:${IDENTITY_APP_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable}
       CONTROL_PLANE_URL: http://control-plane:5003
+      UPSTREAM_SIGNING_PUBLIC_KEYS: ${UPSTREAM_SIGNING_PUBLIC_KEYS:-}
+      OPERATOR_SIGNING_PUBLIC_KEYS: ${OPERATOR_SIGNING_PUBLIC_KEYS:-}
+      REQUIRE_UPSTREAM_SIGNATURE: ${REQUIRE_UPSTREAM_SIGNATURE:-false}
       AUTHORIZER_URL: ${AUTHORIZER_URL:-}
       AUTHORIZER_TOKEN: ${AUTHORIZER_TOKEN:-}
       AUTHORIZER_TIMEOUT: ${AUTHORIZER_TIMEOUT:-2s}
       OTEL_SERVICE_NAME: identity
       OTEL_RESOURCE_ATTRIBUTES: service.namespace=identity,deployment.environment=prod
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
       OTEL_METRIC_EXPORT_INTERVAL: ${OTEL_METRIC_EXPORT_INTERVAL:-}
     networks:
-      - plat5
+      - plat5_internal
     depends_on:
       identity-migrate:
         condition: service_completed_successfully
       control-plane:
         condition: service_healthy
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:3001/health/ready"]
+      test: ["CMD", "/usr/local/bin/identity", "healthcheck"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -218,12 +284,13 @@ services:
 
   audit-migrate:
     image: ghcr.io/plat5dev/audit:${PLAT5_VERSION:?set PLAT5_VERSION}
+    profiles: ["audit"]
     command: ["migrate"]
     environment:
-      DATABASE_URL: postgres://audit_owner:${AUDIT_OWNER_PASSWORD:?set AUDIT_OWNER_PASSWORD}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable
+      DATABASE_URL: ${AUDIT_OWNER_DATABASE_URL:-postgres://audit_owner:${AUDIT_OWNER_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable}
       WRITER_ROLE: audit_writer
     networks:
-      - plat5
+      - plat5_internal
     depends_on:
       postgres:
         condition: service_healthy
@@ -231,6 +298,7 @@ services:
 
   audit:
     image: ghcr.io/plat5dev/audit:${PLAT5_VERSION:?set PLAT5_VERSION}
+    profiles: ["audit"]
     command: ["serve"]
     labels:
       service.name: audit
@@ -239,18 +307,29 @@ services:
     environment:
       PORT: 3002
       INTERNAL_PORT: 3003
-      DATABASE_URL: postgres://audit_writer:${AUDIT_WRITER_PASSWORD:?set AUDIT_WRITER_PASSWORD}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DATABASE_URL: ${AUDIT_DATABASE_URL:-postgres://audit_writer:${AUDIT_WRITER_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable}
+      UPSTREAM_SIGNING_PUBLIC_KEYS: ${UPSTREAM_SIGNING_PUBLIC_KEYS:-}
+      OPERATOR_SIGNING_PUBLIC_KEYS: ${OPERATOR_SIGNING_PUBLIC_KEYS:-}
+      REQUIRE_UPSTREAM_SIGNATURE: ${REQUIRE_UPSTREAM_SIGNATURE:-false}
       OTEL_SERVICE_NAME: audit
       OTEL_RESOURCE_ATTRIBUTES: service.namespace=audit,deployment.environment=prod
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
       OTEL_METRIC_EXPORT_INTERVAL: ${OTEL_METRIC_EXPORT_INTERVAL:-}
     networks:
-      - plat5
+      - plat5_internal
     depends_on:
       audit-migrate:
         condition: service_completed_successfully
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:3003/health/ready"]
+      test: ["CMD", "/usr/local/bin/audit", "healthcheck"]
       interval: 30s
       timeout: 10s
       retries: 3

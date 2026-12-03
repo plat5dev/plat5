@@ -97,9 +97,9 @@ func TestCreateInvite(t *testing.T) {
 		{org.ID, `{"role": "member", "max_uses": "lots"}`, "Max uses must be a number of at least 1, or null for unlimited."},
 		{org.ID, `{"role": "member", "max_uses": "unlimited"}`, "Max uses must be a number of at least 1, or null for unlimited."},
 		{org.ID, `{"role": "member", "max_uses": 1.5}`, "Max uses must be a number of at least 1, or null for unlimited."},
-		{org.ID, `{"role": "member", "grants": [{"node_id": "` + otherFolder.ID + `", "role": "browser"}]}`, "That doesn't look right."},
-		{org.ID, `{"role": "member", "grants": [{"node_id": "` + org.ID + `", "role": "admin"}]}`, "That doesn't look right."},
-		{org.ID, `{"role": "member", "grants": [{"node_id": "` + p.ID + `", "role": "viewer"}, {"node_id": "` + p.ID + `", "role": "admin"}]}`, "That doesn't look right."},
+		{org.ID, `{"role": "member", "grants": [{"node_id": "` + otherFolder.ID + `", "role": "browser"}]}`, "Must name an active node below this root."},
+		{org.ID, `{"role": "member", "grants": [{"node_id": "` + org.ID + `", "role": "admin"}]}`, "Must name an active node below this root."},
+		{org.ID, `{"role": "member", "grants": [{"node_id": "` + p.ID + `", "role": "viewer"}, {"node_id": "` + p.ID + `", "role": "admin"}]}`, "Duplicate node_id in grants."},
 		{org.ID, `{"role": "member", "grants": [{"node_id": "` + p.ID + `", "role": "member"}]}`, "That role can't be given on this project."},
 		{org.ID, `{"role": "member", "grants": [{"node_id": "` + p.ID + `"}]}`, "Choose a role."},
 	} {

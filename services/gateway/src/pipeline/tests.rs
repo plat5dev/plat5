@@ -32,6 +32,7 @@ fn jwt() -> Presented {
         subject: "sub-1".into(),
         name: Some("Dana".into()),
         email: None,
+        email_synced: true,
         scopes: None,
         policy_claims: BTreeMap::new(),
         kid: Some("kid-1".into()),
@@ -595,6 +596,7 @@ async fn a_jwt_is_sent_to_admit_as_its_issuer_subject_and_name() {
             subject: "sub-1".into(),
             name: Some("Dana".into()),
             email: None,
+            email_synced: true,
             scopes: None,
             claims: BTreeMap::new(),
         }
@@ -922,23 +924,26 @@ async fn no_policy_counts_nowhere_and_public_counts_by_ip() {
 #[tokio::test]
 async fn a_param_that_would_change_the_upstream_path_is_400() {
     let snapshot = snapshot_with(e10s(), e10s_limits());
+    let base = find(&snapshot, "GET", "/orgs/acme/projects/web/plans/pro.v2");
     for value in ["..", ".", "%2e%2e", "a%2Fb", "a%3Fb"] {
-        let plan = find(
-            &snapshot,
-            "GET",
-            &format!("/orgs/acme/projects/web/plans/{value}"),
+        // Rejected at ingress path canonicalization (before route matching).
+        assert!(
+            crate::route_map::canonicalize_path(&format!("/orgs/acme/projects/web/plans/{value}"))
+                .is_err(),
+            "{value} must fail canonicalization"
         );
-        assert_eq!(plan.params["plan_id"], value);
-        let h = harness(Ok(answer_for(&plan.route, &["project:read"])));
+        // Defense in depth: even if a raw bad param reached forward(), it is rejected with 400.
+        let mut bad = base.clone();
+        bad.params.insert("plan_id".into(), value.into());
+        let h = harness(Ok(answer_for(&bad.route, &["project:read"])));
         assert_eq!(
-            h.decide(&plan, Ok(key())).await.err(),
+            h.decide(&bad, Ok(key())).await.err(),
             Some(Rejection::BadPathParam),
             "{value}"
         );
     }
-    let plan = find(&snapshot, "GET", "/orgs/acme/projects/web/plans/pro.v2");
-    let h = harness(Ok(answer_for(&plan.route, &["project:read"])));
-    let (_, fwd) = h.decide(&plan, Ok(key())).await.unwrap();
+    let h = harness(Ok(answer_for(&base.route, &["project:read"])));
+    let (_, fwd) = h.decide(&base, Ok(key())).await.unwrap();
     assert_eq!(
         fwd.path,
         format!("/projects/{}/plans/pro.v2", node_id("project"))
@@ -975,6 +980,7 @@ impl crate::auth::admit::Admit for Arc<ByChain> {
     async fn admit(
         &self,
         req: &AdmitRequest,
+        _request_id: &str,
     ) -> Result<AdmitAnswer, crate::auth::admit::AdmitUnavailable> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.requests.lock().unwrap().push(req.clone());
@@ -1647,6 +1653,7 @@ async fn a_scoped_jwt_on_a_user_route_is_403_and_false_in_route_checks() {
         subject: "sub-1".into(),
         name: Some("Dana".into()),
         email: None,
+        email_synced: true,
         scopes: Some(vec!["project:read".into()]),
         policy_claims: BTreeMap::new(),
         kid: Some("kid-1".into()),
@@ -1670,6 +1677,7 @@ async fn a_scoped_jwt_on_a_user_route_is_403_and_false_in_route_checks() {
         subject: "sub-1".into(),
         name: None,
         email: None,
+        email_synced: true,
         scopes: Some(vec!["project:read".into()]),
         claims: BTreeMap::new(),
     };
@@ -1695,6 +1703,7 @@ async fn jwt_scopes_are_forwarded_to_admit() {
         subject: "sub-1".into(),
         name: Some("Dana".into()),
         email: Some("dana@example.com".into()),
+        email_synced: true,
         scopes: Some(vec!["project:read".into()]),
         policy_claims: BTreeMap::from([("amr".into(), vec!["mfa".into()])]),
         kid: Some("kid-1".into()),
@@ -1707,6 +1716,7 @@ async fn jwt_scopes_are_forwarded_to_admit() {
             subject: "sub-1".into(),
             name: Some("Dana".into()),
             email: Some("dana@example.com".into()),
+            email_synced: true,
             scopes: Some(vec!["project:read".into()]),
             claims: BTreeMap::from([("amr".into(), vec!["mfa".into()])]),
         }
@@ -1914,42 +1924,54 @@ fn authorizer_snapshot() -> Snapshot {
     crate::control_plane::build_with_authorizer(feed, Some(&env_spec)).unwrap()
 }
 
-#[tokio::test]
-async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed() {
-    let snapshot = authorizer_snapshot();
-    let get_doc = snapshot
-        .routes
-        .find_route("/orgs/acme/projects/web/docs/doc-42", "GET")
-        .unwrap();
-    let delete_doc = snapshot
-        .routes
-        .find_route("/orgs/acme/projects/web/docs/doc-42", "DELETE")
-        .unwrap();
-    let project_read_route = snapshot
-        .routes
-        .find_route("/orgs/acme/projects/web", "GET")
-        .unwrap();
-    let any_member_route = snapshot
-        .routes
-        .find_route("/orgs/acme/projects/web/summary", "GET")
-        .unwrap();
-
-    // 1. All-or-nothing PDP mode: every permission route delegates to the top-level
-    // authorizer (even when built-in permissions are empty or `*`). Record-level
-    // `resource` overrides resource type/id; routes without `resource` default to kind + node_id.
-    let pdp = Arc::new(FakePdp::default());
-    pdp.grant("docs:read", "document", "doc-42");
-    pdp.grant("project:read", "project", "01nproject");
-    let p = Pipeline::with_authorizer(
+fn rbac_pipeline(answer: AdmitAnswer) -> Pipeline<Arc<FakeAdmit>, Arc<MemCounter>> {
+    Pipeline::new(
         AdmitCache::new(
-            Arc::new(FakeAdmit::new(Ok(project(&[])))),
+            Arc::new(FakeAdmit::new(Ok(answer))),
             Duration::from_secs(60),
             Duration::from_secs(10),
         ),
         Arc::new(MemCounter::default()),
         AUTH_FAILURE,
-        crate::authorizer::AuthorizerCache::new(pdp.clone()),
-    );
+    )
+}
+
+fn pdp_pipeline_for<A: Admit>(
+    admit: A,
+    counter: Arc<MemCounter>,
+    pdp: Arc<FakePdp>,
+) -> Pipeline<A, Arc<MemCounter>, Arc<FakePdp>> {
+    Pipeline::with_authorizer(
+        AdmitCache::new(admit, Duration::from_secs(60), Duration::from_secs(10)),
+        counter,
+        AUTH_FAILURE,
+        crate::authorizer::AuthorizerCache::new(pdp),
+    )
+}
+
+type PdpPipeline = Pipeline<Arc<FakeAdmit>, Arc<MemCounter>, Arc<FakePdp>>;
+
+fn pdp_pipeline(answer: AdmitAnswer, pdp: Arc<FakePdp>) -> (PdpPipeline, Arc<MemCounter>) {
+    let counter = Arc::new(MemCounter::default());
+    let pipeline = pdp_pipeline_for(Arc::new(FakeAdmit::new(Ok(answer))), counter.clone(), pdp);
+    (pipeline, counter)
+}
+
+#[tokio::test]
+async fn authzen_delegates_record_and_kind_resources_and_skips_any_member() {
+    let snapshot = authorizer_snapshot();
+    let get_doc = find(&snapshot, "GET", "/orgs/acme/projects/web/docs/doc-42");
+    let project_read_route = find(&snapshot, "GET", "/orgs/acme/projects/web");
+    let any_member_route = find(&snapshot, "GET", "/orgs/acme/projects/web/summary");
+
+    // All-or-nothing PDP mode: every permission route delegates to the top-level
+    // authorizer (even when built-in permissions are empty or `*`). Record-level
+    // `resource` overrides resource type/id; routes without `resource` default to kind + node_id.
+    let pdp = Arc::new(FakePdp::default());
+    pdp.grant("docs:read", "document", "doc-42");
+    pdp.grant("project:read", "project", "01nproject");
+    let (p, _) = pdp_pipeline(project(&[]), pdp.clone());
+
     let mut cred = RequestCredential::default();
     p.decide_with_authorizer(
         &get_doc,
@@ -1987,7 +2009,7 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
     assert_eq!(sent_proj.resource.r#type, "project");
     assert_eq!(sent_proj.resource.id, "01nproject");
 
-    // 2. `any_member` routes are satisfied by membership at admit and never call the PDP.
+    // `any_member` routes are satisfied by membership at admit and never call the PDP.
     p.decide_with_authorizer(
         &any_member_route,
         IP,
@@ -1999,22 +2021,20 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
     .await
     .unwrap();
     assert_eq!(pdp.calls(), 2);
+}
 
-    // 3. Credential permissions cannot be widened by the PDP.
+#[tokio::test]
+async fn credential_permissions_cannot_be_widened_by_pdp_or_rbac() {
+    let snapshot = authorizer_snapshot();
+    let delete_doc = find(&snapshot, "DELETE", "/orgs/acme/projects/web/docs/doc-42");
+    let project_read_route = find(&snapshot, "GET", "/orgs/acme/projects/web");
+
+    // Credential permissions cannot be widened by the PDP.
     let pdp = Arc::new(FakePdp::default());
+    pdp.grant("docs:delete", "document", "doc-42");
     let mut scoped_admin = project(&["*"]);
     scoped_admin.credential_permissions = Some(vec!["docs:read".into()]);
-    let p_scoped = Pipeline::with_authorizer(
-        AdmitCache::new(
-            Arc::new(FakeAdmit::new(Ok(scoped_admin))),
-            Duration::from_secs(60),
-            Duration::from_secs(10),
-        ),
-        Arc::new(MemCounter::default()),
-        AUTH_FAILURE,
-        crate::authorizer::AuthorizerCache::new(pdp.clone()),
-    );
-    pdp.grant("docs:delete", "document", "doc-42");
+    let (p_scoped, _) = pdp_pipeline(scoped_admin, pdp.clone());
     let err = p_scoped
         .decide_with_authorizer(
             &delete_doc,
@@ -2029,23 +2049,13 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
     assert_eq!(err.rejection, Rejection::Denied);
     assert_eq!(pdp.calls(), 0);
 
-    // 3b. Credential scope "*" is NEVER a wildcard (neither external AuthZEN nor built-in RBAC),
-    // and built-in RBAC narrows role permissions by credential_scopes identically to external AuthZEN.
+    // Credential scope "*" is NEVER a wildcard (neither external AuthZEN nor built-in RBAC).
     for scopes in [vec!["*".into()], vec![]] {
         let pdp_star = Arc::new(FakePdp::default());
         pdp_star.grant("docs:delete", "document", "doc-42");
         let mut star_admin = project(&["*"]);
-        star_admin.credential_permissions = Some(scopes.clone());
-        let p_star = Pipeline::with_authorizer(
-            AdmitCache::new(
-                Arc::new(FakeAdmit::new(Ok(star_admin.clone()))),
-                Duration::from_secs(60),
-                Duration::from_secs(10),
-            ),
-            Arc::new(MemCounter::default()),
-            AUTH_FAILURE,
-            crate::authorizer::AuthorizerCache::new(pdp_star.clone()),
-        );
+        star_admin.credential_permissions = Some(scopes);
+        let (p_star, _) = pdp_pipeline(star_admin, pdp_star.clone());
         let err = p_star
             .decide_with_authorizer(
                 &delete_doc,
@@ -2077,15 +2087,7 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
     // Built-in RBAC allows matching credential_permissions and denies non-matching ones.
     let mut rbac_scoped = project(&["*"]);
     rbac_scoped.credential_permissions = Some(vec!["docs:delete".into()]);
-    let p_rbac_scoped = Pipeline::new(
-        AdmitCache::new(
-            Arc::new(FakeAdmit::new(Ok(rbac_scoped))),
-            Duration::from_secs(60),
-            Duration::from_secs(10),
-        ),
-        Arc::new(MemCounter::default()),
-        AUTH_FAILURE,
-    );
+    let p_rbac_scoped = rbac_pipeline(rbac_scoped);
     p_rbac_scoped
         .decide_with_authorizer(
             &delete_doc,
@@ -2109,21 +2111,15 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
         .await
         .unwrap_err();
     assert_eq!(err_rbac_denied.rejection, Rejection::Denied);
+}
 
-    // 4. Fail-closed 503 when PDP is unavailable, without consuming failed-auth IP limiter.
+#[tokio::test]
+async fn authzen_fails_closed_503_without_counting_ip_refusals() {
+    let snapshot = authorizer_snapshot();
+    let delete_doc = find(&snapshot, "DELETE", "/orgs/acme/projects/web/docs/doc-42");
     let pdp = Arc::new(FakePdp::default());
     pdp.set_down(true);
-    let counter = Arc::new(MemCounter::default());
-    let p_down = Pipeline::with_authorizer(
-        AdmitCache::new(
-            Arc::new(FakeAdmit::new(Ok(project(&["*"])))),
-            Duration::from_secs(60),
-            Duration::from_secs(10),
-        ),
-        counter.clone(),
-        AUTH_FAILURE,
-        crate::authorizer::AuthorizerCache::new(pdp.clone()),
-    );
+    let (p_down, counter) = pdp_pipeline(project(&["*"]), pdp);
     let err = p_down
         .decide_with_authorizer(
             &delete_doc,
@@ -2137,21 +2133,21 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
         .unwrap_err();
     assert_eq!(err.rejection, Rejection::Unavailable);
     assert_eq!(counter.count(IP_BUCKET), 0);
+}
 
-    // 5. POST /access/routes batches multiple external checks into ONE evaluate_batch call
-    // and returns the recognized API key_id.
+#[tokio::test]
+async fn route_checks_batch_authzen_and_protect_rate_limit_buckets() {
+    let snapshot = authorizer_snapshot();
     let pdp = Arc::new(FakePdp::default());
     pdp.grant("docs:read", "document", "doc-1");
     pdp.grant("docs:delete", "document", "doc-1");
-    let p_checks = Pipeline::with_authorizer(
-        AdmitCache::new(
-            ByChain::with(&[("acme/web", project(&[]))]),
-            Duration::from_secs(60),
-            Duration::from_secs(10),
-        ),
+
+    // POST /access/routes batches multiple external checks into ONE evaluate_batch call
+    // and returns the recognized API key_id.
+    let p_checks = pdp_pipeline_for(
+        ByChain::with(&[("acme/web", project(&[]))]),
         Arc::new(MemCounter::default()),
-        AUTH_FAILURE,
-        crate::authorizer::AuthorizerCache::new(pdp.clone()),
+        pdp.clone(),
     );
     let mut cred_checks = RequestCredential::default();
     let checked = p_checks
@@ -2177,17 +2173,12 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
     assert_eq!(cred_checks.key_id.as_deref(), Some(KEY_ID));
     assert_eq!(pdp.batch_calls.load(Ordering::SeqCst), 1);
 
-    // 6. Invalid API key on POST /access/routes does NOT write a credential rate-limit bucket.
+    // Invalid API key on POST /access/routes does NOT write a credential rate-limit bucket.
     let counter = Arc::new(MemCounter::default());
-    let p_invalid = Pipeline::with_authorizer(
-        AdmitCache::new(
-            ByChain::with(&[("acme/web", invalid())]),
-            Duration::from_secs(60),
-            Duration::from_secs(10),
-        ),
+    let p_invalid = pdp_pipeline_for(
+        ByChain::with(&[("acme/web", invalid())]),
         counter.clone(),
-        AUTH_FAILURE,
-        crate::authorizer::AuthorizerCache::new(pdp.clone()),
+        pdp.clone(),
     );
     let mut invalid_cred = RequestCredential::default();
     let err = p_invalid
@@ -2209,9 +2200,8 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
     ));
     assert_eq!(counter.buckets(), vec![IP_BUCKET]);
 
-    // 7. Rate-limited JWT is rejected BEFORE calling admit; rate-limited API key
-    // is rejected immediately after the first verified admit (not after all checks)
-    // and still records key_id for error logging.
+    // Rate-limited JWT is rejected BEFORE calling admit; rate-limited API key
+    // is rejected immediately after the first verified admit and still records key_id.
     let tight = vec![crate::route_map::Policy {
         name: "tight".into(),
         requests: 1,
@@ -2219,20 +2209,14 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
         count_at: None,
         tiers: Default::default(),
     }];
-    let jwt_counter = Arc::new(MemCounter::default());
     let jwt_admit = ByChain::with(&[("acme/web", project(&[]))]);
-    let p_jwt = Pipeline::with_authorizer(
-        AdmitCache::new(
-            jwt_admit.clone(),
-            Duration::from_secs(60),
-            Duration::from_secs(10),
-        ),
-        jwt_counter,
-        AUTH_FAILURE,
-        crate::authorizer::AuthorizerCache::new(pdp.clone()),
+    let p_jwt = pdp_pipeline_for(
+        jwt_admit.clone(),
+        Arc::new(MemCounter::default()),
+        pdp.clone(),
     );
     let mut jwt_cred = RequestCredential::default();
-    let _ = p_jwt
+    p_jwt
         .check_routes_with_authorizer(
             &snapshot.routes,
             &tight,
@@ -2265,24 +2249,14 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
     assert!(matches!(err, Rejection::RateLimited { .. }));
     assert_eq!(jwt_admit.calls.load(Ordering::SeqCst), calls_before);
 
-    let key_counter = Arc::new(MemCounter::default());
     let key_admit = ByChain::with(&[
         ("acme/web", project(&[])),
         ("other/p1", project(&[])),
         ("other/p2", project(&[])),
     ]);
-    let p_key = Pipeline::with_authorizer(
-        AdmitCache::new(
-            key_admit.clone(),
-            Duration::from_secs(60),
-            Duration::from_secs(10),
-        ),
-        key_counter,
-        AUTH_FAILURE,
-        crate::authorizer::AuthorizerCache::new(pdp.clone()),
-    );
+    let p_key = pdp_pipeline_for(key_admit.clone(), Arc::new(MemCounter::default()), pdp);
     let mut c1 = RequestCredential::default();
-    let _ = p_key
+    p_key
         .check_routes_with_authorizer(
             &snapshot.routes,
             &tight,
@@ -2316,6 +2290,180 @@ async fn outbound_authzen_all_or_nothing_record_resources_scopes_and_fail_closed
     assert!(matches!(err, Rejection::RateLimited { .. }));
     assert_eq!(key_admit.calls.load(Ordering::SeqCst), calls_before + 1);
     assert_eq!(c2.key_id.as_deref(), Some(KEY_ID));
+}
+
+#[tokio::test]
+async fn narrowed_credential_refused_on_mutating_any_member_and_gated_on_member_directory() {
+    let extra = json!({
+        "custom": {
+            "url": "http://custom:3000",
+            "timeouts": { "connect": "2s", "read": "30s" },
+            "max_body_bytes": 1024,
+            "routes": [{
+                "path": "/orgs/{organization}/ping",
+                "method": "POST",
+                "scope": "organization",
+                "upstream": "/nodes/{organization.id}/ping",
+                "permissions": "any_member",
+                "rate_limit": [],
+                "audit": false,
+                "allow_deleted": false
+            }]
+        }
+    });
+    let snapshot = snapshot_with(extra, json!({}));
+    let post_ping = find(&snapshot, "POST", "/orgs/acme/ping");
+    let get_membership = find(&snapshot, "GET", "/orgs/acme/membership");
+    let lookup_members = find(&snapshot, "POST", "/orgs/acme/members/lookup");
+    let get_member = find(&snapshot, "GET", "/orgs/acme/members/01m1");
+
+    // 1. Unnarrowed credential passes mutating any_member and member-directory routes.
+    let p_full = rbac_pipeline(org(&[]));
+    assert!(p_full
+        .decide(&post_ping, IP, Ok(key()), &mut RequestCredential::default())
+        .await
+        .is_ok());
+    assert!(p_full
+        .decide(
+            &lookup_members,
+            IP,
+            Ok(key()),
+            &mut RequestCredential::default()
+        )
+        .await
+        .is_ok());
+    assert!(p_full
+        .decide(
+            &get_member,
+            IP,
+            Ok(key()),
+            &mut RequestCredential::default()
+        )
+        .await
+        .is_ok());
+
+    // 2. Narrowed credential without organization:read is refused on mutating any_member
+    // and member-directory routes, while read any_member (`GET /membership`) still works.
+    let mut narrowed_proj = org(&["*"]);
+    narrowed_proj.credential_permissions = Some(vec!["project:read".into()]);
+    let p_narrowed = rbac_pipeline(narrowed_proj.clone());
+    assert!(p_narrowed
+        .decide(
+            &get_membership,
+            IP,
+            Ok(key()),
+            &mut RequestCredential::default()
+        )
+        .await
+        .is_ok());
+    for route in [&post_ping, &lookup_members, &get_member] {
+        let err = p_narrowed
+            .decide(route, IP, Ok(key()), &mut RequestCredential::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.rejection, Rejection::Denied, "{}", route.route.path);
+    }
+
+    let (p_checks_narrowed, _) =
+        checks_pipeline(ByChain::with(&[("acme", narrowed_proj)]), AUTH_FAILURE);
+    assert_eq!(
+        run_checks(
+            &p_checks_narrowed,
+            &snapshot,
+            &key_credential(),
+            &[
+                ("GET", "/orgs/acme/membership"),
+                ("POST", "/orgs/acme/ping"),
+                ("POST", "/orgs/acme/members/lookup"),
+                ("GET", "/orgs/acme/members/01m1"),
+            ],
+        )
+        .await
+        .unwrap(),
+        vec![true, false, false, false]
+    );
+
+    // 3. Narrowed credential holding `organization:read` passes member-directory routes,
+    // while still being refused on mutating `any_member` routes.
+    let mut narrowed_org = org(&["*"]);
+    narrowed_org.credential_permissions = Some(vec!["organization:read".into()]);
+    let p_org = rbac_pipeline(narrowed_org.clone());
+    assert!(p_org
+        .decide(
+            &lookup_members,
+            IP,
+            Ok(key()),
+            &mut RequestCredential::default()
+        )
+        .await
+        .is_ok());
+    assert!(p_org
+        .decide(
+            &get_member,
+            IP,
+            Ok(key()),
+            &mut RequestCredential::default()
+        )
+        .await
+        .is_ok());
+    assert_eq!(
+        p_org
+            .decide(&post_ping, IP, Ok(key()), &mut RequestCredential::default())
+            .await
+            .unwrap_err()
+            .rejection,
+        Rejection::Denied
+    );
+    let (p_checks_org, _) = checks_pipeline(ByChain::with(&[("acme", narrowed_org)]), AUTH_FAILURE);
+    assert_eq!(
+        run_checks(
+            &p_checks_org,
+            &snapshot,
+            &key_credential(),
+            &[
+                ("POST", "/orgs/acme/ping"),
+                ("POST", "/orgs/acme/members/lookup"),
+                ("GET", "/orgs/acme/members/01m1"),
+            ],
+        )
+        .await
+        .unwrap(),
+        vec![false, true, true]
+    );
+}
+
+#[tokio::test]
+async fn forward_emits_credential_permissions_header_iff_narrowed() {
+    let snapshot = catalog();
+    let get_membership = find(&snapshot, "GET", "/orgs/acme/membership");
+
+    // Unnarrowed: header omitted.
+    let (_, fwd_full) = harness(Ok(org(&["*"])))
+        .decide(&get_membership, Ok(key()))
+        .await
+        .unwrap();
+    assert_eq!(header(&fwd_full, CREDENTIAL_PERMISSIONS_HEADER), None);
+
+    // Narrowed with explicit permissions: comma-separated header emitted.
+    let mut narrowed = org(&["*"]);
+    narrowed.credential_permissions = Some(vec!["project:read".into(), "project:write".into()]);
+    let (_, fwd_narrowed) = harness(Ok(narrowed))
+        .decide(&get_membership, Ok(key()))
+        .await
+        .unwrap();
+    assert_eq!(
+        header(&fwd_narrowed, CREDENTIAL_PERMISSIONS_HEADER),
+        Some("project:read,project:write")
+    );
+
+    // Narrowed to empty set: empty header emitted so upstream knows the ceiling is ∅.
+    let mut empty_narrowed = org(&["*"]);
+    empty_narrowed.credential_permissions = Some(vec![]);
+    let (_, fwd_empty) = harness(Ok(empty_narrowed))
+        .decide(&get_membership, Ok(key()))
+        .await
+        .unwrap();
+    assert_eq!(header(&fwd_empty, CREDENTIAL_PERMISSIONS_HEADER), Some(""));
 }
 
 #[tokio::test]

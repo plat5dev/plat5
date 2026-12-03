@@ -43,11 +43,7 @@ type ResourceSearchResult struct {
 // admit's exact resolution inside one repeatable-read snapshot (releasing the
 // transaction before calling the external AuthZEN PDP in authorizer mode).
 func (s *Store) SearchResources(ctx context.Context, snap *feed.Snapshot, in ResourceSearch) (*ResourceSearchResult, error) {
-	timeout := dbx.DefaultTimeout
-	if snap.ExternalAuthz() {
-		timeout = 4 * dbx.DefaultTimeout
-	}
-	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "search_resources", timeout)
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "search_resources", externalAuthzTimeout(snap))
 	defer cancel()
 	defer op.End()
 

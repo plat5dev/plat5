@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/plat5dev/plat5/pkg/config"
+	"github.com/plat5dev/plat5/pkg/config/plan"
 )
 
 // Reader identifies which internal feed is being read or reporting status.
@@ -35,34 +37,12 @@ func (r Reader) column() (string, error) {
 	}
 }
 
-// RevisionActor is the cryptographically verified caller stored with a revision.
-type RevisionActor struct {
-	Type       string `json:"type"`
-	Issuer     string `json:"issuer,omitempty"`
-	IssuerName string `json:"issuer_name,omitempty"`
-	Subject    string `json:"subject,omitempty"`
-}
-
-// ChangeMetadata is optional caller-supplied context stored alongside a revision.
-type ChangeMetadata struct {
-	Reason string `json:"reason,omitempty"`
-	Ref    string `json:"ref,omitempty"`
-}
-
-func (m ChangeMetadata) IsEmpty() bool {
-	return m.Reason == "" && m.Ref == ""
-}
-
-// Revision is one stored config revision.
-type Revision struct {
-	Revision  int64           `json:"revision"`
-	Config    json.RawMessage `json:"config,omitempty"`
-	Summary   json.RawMessage `json:"summary"`
-	RequestID string          `json:"request_id"`
-	CreatedAt time.Time       `json:"created_at"`
-	Actor     *RevisionActor  `json:"actor"`
-	Metadata  *ChangeMetadata `json:"metadata,omitempty"`
-}
+// Type aliases unifying control-plane DTOs with pkg/config/plan.
+type (
+	RevisionActor  = plan.RevisionActor
+	ChangeMetadata = plan.ChangeMetadata
+	Revision       = plan.Revision
+)
 
 // Report is one reader replica's latest poll report.
 type Report struct {
@@ -78,27 +58,24 @@ type Replica struct {
 	SeenAt time.Time
 }
 
-// Locked holds an open transaction with FOR UPDATE lock on config_head.
-type Locked struct {
-	tx       pgx.Tx
-	Revision int64
-}
-
-// Rollback aborts the locked transaction if not committed.
-func (l *Locked) Rollback(ctx context.Context) {
-	if l != nil && l.tx != nil {
-		_ = l.tx.Rollback(ctx)
-		l.tx = nil
-	}
+type cachedFeed struct {
+	revision int64
+	payload  []byte
 }
 
 // Store persists control-plane revisions and reader replica status in Postgres.
 type Store struct {
 	pool *pgxpool.Pool
+
+	cacheMu   sync.RWMutex
+	feedCache map[Reader]cachedFeed
 }
 
 func New(pool *pgxpool.Pool) *Store {
-	return &Store{pool: pool}
+	return &Store{
+		pool:      pool,
+		feedCache: make(map[Reader]cachedFeed, 3),
+	}
 }
 
 func (s *Store) Ping(ctx context.Context) error {
@@ -187,19 +164,30 @@ func (s *Store) Served(ctx context.Context) (int64, *config.Served, error) {
 	return rev, served, nil
 }
 
-// CurrentBody returns the head revision and raw JSON body for one feed, or (0, nil, nil) before first apply.
-func (s *Store) CurrentBody(ctx context.Context, reader Reader) (int64, map[string]any, error) {
+// CurrentFeedBytes returns the head revision and pre-encoded canonical JSON bytes
+// (with `"revision"` attached) for reader, caching immutable `(reader, revision)`
+// payloads in memory so concurrent readers do not re-fetch or re-marshal JSON.
+func (s *Store) CurrentFeedBytes(ctx context.Context, reader Reader) (int64, []byte, error) {
 	col, err := reader.column()
 	if err != nil {
 		return 0, nil, err
 	}
-	var rev int64
+	rev, err := s.Head(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	if rev == 0 {
+		return 0, nil, nil
+	}
+	s.cacheMu.RLock()
+	if cached, ok := s.feedCache[reader]; ok && cached.revision == rev && len(cached.payload) > 0 {
+		s.cacheMu.RUnlock()
+		return rev, cached.payload, nil
+	}
+	s.cacheMu.RUnlock()
+
 	var raw []byte
-	err = s.pool.QueryRow(ctx, fmt.Sprintf(`
-		SELECT r.revision, r.%s
-		FROM config_head h
-		JOIN config_revisions r ON r.revision = h.revision
-	`, col)).Scan(&rev, &raw)
+	err = s.pool.QueryRow(ctx, fmt.Sprintf(`SELECT %s FROM config_revisions WHERE revision = $1`, col), rev).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, nil, nil
 	}
@@ -210,55 +198,49 @@ func (s *Store) CurrentBody(ctx context.Context, reader Reader) (int64, map[stri
 	if err := json.Unmarshal(raw, &body); err != nil {
 		return 0, nil, err
 	}
-	return rev, body, nil
-}
-
-// Lock acquires FOR UPDATE on config_head for serializing revision writes.
-func (s *Store) Lock(ctx context.Context) (*Locked, error) {
-	tx, err := s.pool.Begin(ctx)
+	encoded, err := json.Marshal(config.FeedBody(rev, body))
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
-	var rev int64
-	if err := tx.QueryRow(ctx, `SELECT revision FROM config_head FOR UPDATE`).Scan(&rev); err != nil {
-		_ = tx.Rollback(ctx)
-		return nil, err
-	}
-	return &Locked{tx: tx, Revision: rev}, nil
+	s.cacheMu.Lock()
+	s.feedCache[reader] = cachedFeed{revision: rev, payload: encoded}
+	s.cacheMu.Unlock()
+	return rev, encoded, nil
 }
 
-// Write inserts the next revision and advances config_head atomically.
-func (s *Store) Write(
+// ApplyRevision acquires FOR UPDATE on config_head, checks that head equals
+// expectRev, inserts the next revision, and advances config_head atomically.
+// Transactions are completely scoped inside ApplyRevision (no leaked open txs).
+// If head != expectRev, returns (0, actualRev, true, nil).
+func (s *Store) ApplyRevision(
 	ctx context.Context,
-	locked *Locked,
+	expectRev int64,
 	sourceConfig any,
 	served *config.Served,
-	summary config.Summary,
+	summary plan.Summary,
 	requestID string,
 	actor *RevisionActor,
 	metadata *ChangeMetadata,
-) (int64, error) {
-	defer locked.Rollback(ctx)
-
+) (newRev int64, actualRev int64, stale bool, err error) {
 	cfgBytes, err := json.Marshal(sourceConfig)
 	if err != nil {
-		return 0, err
+		return 0, 0, false, err
 	}
 	gwBytes, err := json.Marshal(served.Gateway)
 	if err != nil {
-		return 0, err
+		return 0, 0, false, err
 	}
 	idBytes, err := json.Marshal(served.Identity)
 	if err != nil {
-		return 0, err
+		return 0, 0, false, err
 	}
 	svcBytes, err := json.Marshal(served.Services)
 	if err != nil {
-		return 0, err
+		return 0, 0, false, err
 	}
 	sumBytes, err := json.Marshal(summary)
 	if err != nil {
-		return 0, err
+		return 0, 0, false, err
 	}
 
 	var actorType, issuer, issuerName, subject *string
@@ -284,8 +266,22 @@ func (s *Store) Write(
 		}
 	}
 
-	next := locked.Revision + 1
-	if _, err := locked.tx.Exec(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var head int64
+	if err := tx.QueryRow(ctx, `SELECT revision FROM config_head FOR UPDATE`).Scan(&head); err != nil {
+		return 0, 0, false, err
+	}
+	if head != expectRev {
+		return 0, head, true, nil
+	}
+
+	next := head + 1
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO config_revisions (
 			revision, config, gateway, identity, services, summary, request_id,
 			actor_type, actor_issuer, actor_issuer_name, actor_subject,
@@ -293,16 +289,36 @@ func (s *Store) Write(
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 	`, next, cfgBytes, gwBytes, idBytes, svcBytes, sumBytes, requestID,
 		actorType, issuer, issuerName, subject, reason, ref); err != nil {
-		return 0, err
+		return 0, 0, false, err
 	}
-	if _, err := locked.tx.Exec(ctx, `UPDATE config_head SET revision = $1`, next); err != nil {
-		return 0, err
+	if _, err := tx.Exec(ctx, `UPDATE config_head SET revision = $1`, next); err != nil {
+		return 0, 0, false, err
 	}
-	if err := locked.tx.Commit(ctx); err != nil {
-		return 0, err
+	if err := tx.Commit(ctx); err != nil {
+		return 0, 0, false, err
 	}
-	locked.tx = nil
-	return next, nil
+
+	// Pre-warm immutable feed caches for the newly committed revision.
+	s.warmFeedCache(next, served)
+	return next, next, false, nil
+}
+
+func (s *Store) warmFeedCache(rev int64, served *config.Served) {
+	if served == nil {
+		return
+	}
+	entries := map[Reader]map[string]any{
+		ReaderGateway:  served.Gateway,
+		ReaderIdentity: served.Identity,
+		ReaderServices: served.Services,
+	}
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	for reader, body := range entries {
+		if encoded, err := json.Marshal(config.FeedBody(rev, body)); err == nil {
+			s.feedCache[reader] = cachedFeed{revision: rev, payload: encoded}
+		}
+	}
 }
 
 // Revisions lists revision history newest-first with cursor pagination.

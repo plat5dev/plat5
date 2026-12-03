@@ -49,7 +49,7 @@ impl CorsPolicy {
         };
         header.insert_header("Access-Control-Allow-Origin", origin)?;
         if varies {
-            header.insert_header("Vary", "Origin")?;
+            append_vary_origin(header)?;
         }
         Ok(true)
     }
@@ -88,6 +88,34 @@ impl CorsPolicy {
         header.insert_header("Access-Control-Max-Age", "86400")?;
         Ok(())
     }
+}
+
+/// Appends `Origin` to any existing `Vary` header without clobbering upstream
+/// values such as `Accept-Encoding`.
+fn append_vary_origin(header: &mut ResponseHeader) -> Result<()> {
+    let existing: Vec<String> = header
+        .headers
+        .get_all("vary")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if existing
+        .iter()
+        .any(|v| v == "*" || v.eq_ignore_ascii_case("origin"))
+    {
+        return Ok(());
+    }
+    let merged = if existing.is_empty() {
+        "Origin".to_string()
+    } else {
+        format!("{}, Origin", existing.join(", "))
+    };
+    header.insert_header("Vary", merged)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -185,5 +213,32 @@ mod tests {
         assert_eq!(header_of(&h, "Access-Control-Allow-Credentials"), None);
         assert_eq!(header_of(&h, "Access-Control-Expose-Headers"), None);
         assert_eq!(header_of(&h, "X-App-Header").as_deref(), Some("keep"));
+    }
+
+    #[test]
+    fn vary_origin_appends_without_overwriting_existing_vary() {
+        let p = CorsPolicy::new(vec!["https://app.example.com".into()], &[]);
+        let mut h = ResponseHeader::build(200, None).unwrap();
+        h.insert_header("Vary", "Accept-Encoding").unwrap();
+        p.apply(&mut h, Some("https://app.example.com")).unwrap();
+        assert_eq!(
+            header_of(&h, "Vary").as_deref(),
+            Some("Accept-Encoding, Origin")
+        );
+
+        // Idempotent when Origin is already present.
+        let mut h2 = ResponseHeader::build(200, None).unwrap();
+        h2.insert_header("Vary", "Accept-Encoding, Origin").unwrap();
+        p.apply(&mut h2, Some("https://app.example.com")).unwrap();
+        assert_eq!(
+            header_of(&h2, "Vary").as_deref(),
+            Some("Accept-Encoding, Origin")
+        );
+
+        // Wildcard Vary stays `*`.
+        let mut h3 = ResponseHeader::build(200, None).unwrap();
+        h3.insert_header("Vary", "*").unwrap();
+        p.apply(&mut h3, Some("https://app.example.com")).unwrap();
+        assert_eq!(header_of(&h3, "Vary").as_deref(), Some("*"));
     }
 }

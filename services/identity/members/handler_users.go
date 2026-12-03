@@ -6,10 +6,12 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 
+	"github.com/plat5dev/plat5/identity/access"
 	"github.com/plat5dev/plat5/identity/errors"
 	"github.com/plat5dev/plat5/identity/feed"
 	"github.com/plat5dev/plat5/identity/internal/auditx"
 	"github.com/plat5dev/plat5/identity/internal/httpx"
+	"github.com/plat5dev/plat5/identity/nodes"
 )
 
 // --- users ---
@@ -17,10 +19,10 @@ import (
 func (h *Handler) LookupUser(c fiber.Ctx) error {
 	issuer, subject := strings.TrimSpace(c.Query("issuer")), strings.TrimSpace(c.Query("subject"))
 	if issuer == "" {
-		return errors.FieldError("issuer", errors.FallbackValidation)
+		return errors.FieldError("issuer", "issuer is required.")
 	}
 	if subject == "" {
-		return errors.FieldError("subject", errors.FallbackValidation)
+		return errors.FieldError("subject", "subject is required.")
 	}
 	u, err := h.store.LookupUser(c.Context(), issuer, subject)
 	if err != nil {
@@ -115,7 +117,7 @@ func (h *Handler) UserNodes(c fiber.Ctx) error {
 	if err != nil {
 		return mapErr(c, err, "failed to list nodes", "user", userID)
 	}
-	return h.store.nodes.RespondList(c, list, hasMore)
+	return nodes.RespondList(c, h.store.nodes, list, hasMore)
 }
 
 // --- IdP links (/users/{user_id}/idp-links) ---
@@ -192,7 +194,7 @@ func (h *Handler) CreateServiceAccount(c fiber.Ctx) error {
 	if err := httpx.Body(c, &req); err != nil {
 		return err
 	}
-	sa, b, err := h.store.CreateServiceAccount(c.Context(), h.src.Current(), httpx.PathParam(c, "node_id"), req.Name, req.Role)
+	sa, b, err := h.store.CreateServiceAccount(access.WithFiberCaller(c), h.src.Current(), httpx.PathParam(c, "node_id"), req.Name, req.Role)
 	if err != nil {
 		return mapErr(c, err, "failed to create service account", "service_account", "")
 	}
@@ -512,7 +514,7 @@ func (h *Handler) CreateMemberKey(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	k, err := h.store.CreateMemberKey(c.Context(), httpx.PathParam(c, "node_id"), httpx.PathParam(c, "member_id"), in)
+	k, err := h.store.CreateMemberKey(access.WithFiberCaller(c), h.src.Current(), httpx.PathParam(c, "node_id"), httpx.PathParam(c, "member_id"), in)
 	if err != nil {
 		return mapErr(c, err, "failed to create key", "key", "")
 	}
@@ -527,7 +529,7 @@ func (h *Handler) PatchMemberKey(c fiber.Ctx) error {
 		return err
 	}
 	keyID := httpx.PathParam(c, "key_id")
-	before, after, err := h.store.UpdateMemberKey(c.Context(), httpx.PathParam(c, "node_id"), httpx.PathParam(c, "member_id"), keyID, patch)
+	before, after, err := h.store.UpdateMemberKey(access.WithFiberCaller(c), h.src.Current(), httpx.PathParam(c, "node_id"), httpx.PathParam(c, "member_id"), keyID, patch)
 	if err != nil {
 		return mapErr(c, err, "failed to update key", "key", keyID)
 	}
@@ -566,7 +568,7 @@ func (h *Handler) CreateServiceAccountKey(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	k, err := h.store.CreateServiceAccountKey(c.Context(), httpx.PathParam(c, "node_id"), httpx.PathParam(c, "service_account_id"), in)
+	k, err := h.store.CreateServiceAccountKey(access.WithFiberCaller(c), h.src.Current(), httpx.PathParam(c, "node_id"), httpx.PathParam(c, "service_account_id"), in)
 	if err != nil {
 		return mapErr(c, err, "failed to create key", "key", "")
 	}
@@ -581,7 +583,7 @@ func (h *Handler) PatchServiceAccountKey(c fiber.Ctx) error {
 		return err
 	}
 	keyID := httpx.PathParam(c, "key_id")
-	before, after, err := h.store.UpdateServiceAccountKey(c.Context(), httpx.PathParam(c, "node_id"), httpx.PathParam(c, "service_account_id"), keyID, patch)
+	before, after, err := h.store.UpdateServiceAccountKey(access.WithFiberCaller(c), h.src.Current(), httpx.PathParam(c, "node_id"), httpx.PathParam(c, "service_account_id"), keyID, patch)
 	if err != nil {
 		return mapErr(c, err, "failed to update key", "key", keyID)
 	}

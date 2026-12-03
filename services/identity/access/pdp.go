@@ -123,7 +123,7 @@ func (p *HTTPPDP) EvaluateBatch(ctx context.Context, authz feed.Authorizer, reqs
 	return out, nil
 }
 
-const authorizerMetricLabel = "authorizer"
+const authorizerMetricLabel = "external"
 
 func (p *HTTPPDP) evalChunk(ctx context.Context, authz feed.Authorizer, reqs []AuthzenRequest) ([]bool, error) {
 	started := time.Now()
@@ -164,6 +164,9 @@ func (p *HTTPPDP) evalChunk(ctx context.Context, authz feed.Authorizer, reqs []A
 	req.Header.Set("Content-Type", "application/json")
 	if authz.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+authz.Token)
+	}
+	if rid := httpx.RequestID(ctx); rid != "" {
+		req.Header.Set("X-Request-ID", rid)
 	}
 	otel.GetTextMapPropagator().Inject(callCtx, propagation.HeaderCarrier(req.Header))
 

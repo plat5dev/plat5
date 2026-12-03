@@ -6,45 +6,55 @@ import (
 	"testing"
 	"time"
 
-	"github.com/plat5dev/plat5/audit/errors"
+	"github.com/plat5dev/plat5/internal/svc/apierr"
 )
 
-var testNow = time.Date(2026, 10, 8, 18, 30, 0, 0, time.UTC)
+var testNow = time.Now().UTC().Truncate(time.Millisecond)
 
-// A kind route's intent, as the gateway sends it.
-const validIntent = `{
-	"occurred_at": "2026-10-08T18:30:00.123456Z",
-	"nodes": [{"kind": "organization", "id": "01j9zx4k7m2p5q8r1s3t6v9w0y"}, {"kind": "project", "id": "01j9zx5a"}],
-	"actor": {"member_id": "01j9zx5b8c1d4e7f0g3h6j9k2m", "user_id": null, "auth_type": "member_key", "key_id": "01j9zx5c"},
-	"service": "identity",
-	"method": "PATCH",
-	"route": "/orgs/{organization}/projects/{project}/bindings/{binding_id}",
-	"params": {"binding_id": "01j9zx6n2p5q8r1s4t7v0w3x6y"},
-	"ip": "203.0.113.7",
-	"user_agent": "curl/8.7.1"
-}`
+func testIntentJSON(at time.Time) string {
+	return `{
+		"occurred_at": "` + at.UTC().Format(time.RFC3339Nano) + `",
+		"nodes": [{"kind": "organization", "id": "01j9zx4k7m2p5q8r1s3t6v9w0y"}, {"kind": "project", "id": "01j9zx5a"}],
+		"actor": {"member_id": "01j9zx5b8c1d4e7f0g3h6j9k2m", "user_id": null, "auth_type": "member_key", "key_id": "01j9zx5c"},
+		"service": "identity",
+		"method": "PATCH",
+		"route": "/orgs/{organization}/projects/{project}/bindings/{binding_id}",
+		"params": {"binding_id": "01j9zx6n2p5q8r1s4t7v0w3x6y"},
+		"ip": "203.0.113.7",
+		"user_agent": "curl/8.7.1"
+	}`
+}
 
-// A user route's intent: no nodes, the person's user id.
-const userIntent = `{
-	"occurred_at": "2026-10-08T18:30:00Z",
-	"nodes": [],
-	"actor": {"member_id": null, "user_id": "01j9zx7u", "auth_type": "jwt", "key_id": null},
-	"service": "identity",
-	"method": "POST",
-	"route": "/orgs",
-	"params": {},
-	"ip": "203.0.113.7",
-	"user_agent": null
-}`
+func userIntentJSON(at time.Time) string {
+	return `{
+		"occurred_at": "` + at.UTC().Format(time.RFC3339Nano) + `",
+		"nodes": [],
+		"actor": {"member_id": null, "user_id": "01j9zx7u", "auth_type": "jwt", "key_id": null},
+		"service": "identity",
+		"method": "POST",
+		"route": "/orgs",
+		"params": {},
+		"ip": "203.0.113.7",
+		"user_agent": null
+	}`
+}
+
+var (
+	validIntent = testIntentJSON(time.Date(2026, 10, 8, 18, 30, 0, 123_456_000, time.UTC))
+	userIntent  = userIntentJSON(time.Date(2026, 10, 8, 18, 30, 0, 0, time.UTC))
+)
 
 func fieldPaths(t *testing.T, err error) []string {
 	t.Helper()
-	var apiErr *errors.ApiError
+	var apiErr *apierr.APIError
 	if !stderrors.As(err, &apiErr) || apiErr.Status != 422 {
 		t.Fatalf("want 422, got %v", err)
 	}
 	var paths []string
-	for _, f := range apiErr.Details.(map[string]interface{})["fields"].([]errors.Field) {
+	for _, f := range apiErr.Details.(map[string]any)["fields"].([]apierr.Field) {
+		if strings.TrimSpace(f.Message) == "" || strings.Contains(f.Message, "That doesn't look right") {
+			t.Fatalf("non-actionable message on field %q: %q", f.Path, f.Message)
+		}
 		paths = append(paths, f.Path)
 	}
 	return paths
@@ -103,6 +113,8 @@ func TestParseServiceEvent(t *testing.T) {
 		"bad actor type":          {`{"idempotency_key":"k1","occurred_at":"2026-10-08T18:30:00Z","service":"billing","action":"a","actor":{"type":"bot"}}`, "actor.type"},
 		"empty request_id":        {`{"idempotency_key":"k1","occurred_at":"2026-10-08T18:30:00Z","service":"billing","action":"a","actor":{"type":"support"},"request_id":""}`, "request_id"},
 		"non-object details":      {`{"idempotency_key":"k1","occurred_at":"2026-10-08T18:30:00Z","service":"billing","action":"a","actor":{"type":"system"},"details":[1]}`, "details"},
+		"empty node id":           {`{"idempotency_key":"k1","occurred_at":"2026-10-08T18:30:00Z","service":"billing","action":"a","actor":{"type":"system"},"nodes":[{"kind":"org","id":""}]}`, "nodes[0].id"},
+		"empty node kind":         {`{"idempotency_key":"k1","occurred_at":"2026-10-08T18:30:00Z","service":"billing","action":"a","actor":{"type":"system"},"nodes":[{"kind":"","id":"01o"}]}`, "nodes[0].kind"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, _, err := ParseServiceEvent([]byte(tc.body))
@@ -114,12 +126,11 @@ func TestParseServiceEvent(t *testing.T) {
 	}
 }
 
-// Audit stores what it's sent: it doesn't repeat the gateway's rules, and a
-// newer gateway's fields are ignored.
 func TestParseIntentAcceptsWhatItCanStore(t *testing.T) {
+	pastWithinWindow := time.Now().UTC().AddDate(-5, 0, 0).Format(time.RFC3339)
 	for name, tc := range map[string]struct{ from, to string }{
 		"unknown fields":           {`"ip": "203.0.113.7",`, `"ip": "203.0.113.7", "region": "eu", "actor_v2": {"x": 1},`},
-		"far from now":             {`2026-10-08T18:30:00.123456Z`, `2019-01-01T00:00:00Z`},
+		"within 10y window":        {`2026-10-08T18:30:00.123456Z`, pastWithinWindow},
 		"service account key":      {`"auth_type": "member_key"`, `"auth_type": "service_account_key"`},
 		"service account jwt":      {`"auth_type": "member_key"`, `"auth_type": "jwt"`},
 		"user key":                 {`"auth_type": "member_key"`, `"auth_type": "user_key"`},
@@ -144,6 +155,8 @@ func TestParseIntentAcceptsWhatItCanStore(t *testing.T) {
 }
 
 func TestParseIntentRefusesWhatItCantStore(t *testing.T) {
+	tooOld := time.Now().UTC().AddDate(-11, 0, 0).Format(time.RFC3339)
+	tooFuture := time.Now().UTC().AddDate(2, 0, 0).Format(time.RFC3339)
 	cases := map[string]struct {
 		requestID string
 		from, to  string
@@ -153,6 +166,10 @@ func TestParseIntentRefusesWhatItCantStore(t *testing.T) {
 		"no occurred_at":           {"r", `"occurred_at": "2026-10-08T18:30:00.123456Z",`, ``, "occurred_at"},
 		"not a time":               {"r", `2026-10-08T18:30:00.123456Z`, `yesterday`, "occurred_at"},
 		"pre-1970 occurred_at":     {"r", `2026-10-08T18:30:00.123456Z`, `1969-12-31T23:59:59.999Z`, "occurred_at"},
+		"too old occurred_at":      {"r", `2026-10-08T18:30:00.123456Z`, tooOld, "occurred_at"},
+		"too future occurred_at":   {"r", `2026-10-08T18:30:00.123456Z`, tooFuture, "occurred_at"},
+		"empty node id":            {"r", `"id": "01j9zx5a"`, `"id": ""`, "nodes[1].id"},
+		"empty node kind":          {"r", `"kind": "project"`, `"kind": ""`, "nodes[1].kind"},
 		"no service":               {"r", `"service": "identity",`, ``, "service"},
 		"empty outcome":            {"r", `"ip": "203.0.113.7",`, `"ip": "203.0.113.7", "outcome": "",`, "outcome"},
 		"status overflow":          {"r", `"ip": "203.0.113.7",`, `"ip": "203.0.113.7", "outcome": "rejected", "status": 9999999999,`, "status"},
@@ -176,7 +193,6 @@ func TestParseIntentRefusesWhatItCantStore(t *testing.T) {
 	}
 }
 
-// A gateway refusal is the intent plus its outcome, written final.
 func TestParseRejectedIntent(t *testing.T) {
 	body := strings.Replace(validIntent, `"ip": "203.0.113.7",`, `"ip": "203.0.113.7", "outcome": "rejected", "status": 403,`, 1)
 	in, final, err := ParseIntent("r", []byte(body))

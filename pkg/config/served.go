@@ -1,9 +1,84 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
 	"sort"
 )
+
+// FeatureAuthorizerRequireRoles marks feed snapshots that rely on
+// `authorizer.require_roles: true` enforcement.
+const FeatureAuthorizerRequireRoles = "authorizer_require_roles"
+
+// CheckRequiredFeatures returns any sorted feature names from required that are
+// absent from supported. Consumers (gateway, identity, operator) use this to
+// deterministically refuse snapshots requiring unknown enforcement features.
+func CheckRequiredFeatures(required, supported []string) []string {
+	if len(required) == 0 {
+		return nil
+	}
+	have := make(map[string]bool, len(supported))
+	for _, f := range supported {
+		have[f] = true
+	}
+	var missing []string
+	seen := map[string]bool{}
+	for _, f := range required {
+		if !have[f] && !seen[f] {
+			seen[f] = true
+			missing = append(missing, f)
+		}
+	}
+	sort.Strings(missing)
+	return missing
+}
+
+// ServicesFeed is the wire payload returned by control-plane `GET /internal/services`.
+type ServicesFeed struct {
+	Revision         int64                          `json:"revision"`
+	RequiredFeatures []string                       `json:"required_features,omitempty"`
+	Services         map[string]ServiceCatalogEntry `json:"services"`
+}
+
+// ParseServicesFeed strictly decodes and validates a `GET /internal/services` JSON body.
+func ParseServicesFeed(raw []byte) (*ServicesFeed, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var feed ServicesFeed
+	if err := dec.Decode(&feed); err != nil {
+		return nil, fmt.Errorf("decode services feed: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, fmt.Errorf("decode services feed: unexpected trailing data")
+	}
+	if feed.Revision < 0 {
+		return nil, fmt.Errorf("services feed revision must be non-negative, got %d", feed.Revision)
+	}
+	if feed.Services == nil {
+		feed.Services = map[string]ServiceCatalogEntry{}
+	}
+	for name, entry := range feed.Services {
+		if !IsValidServiceName(name) {
+			return nil, fmt.Errorf("services feed contains invalid service name %q", name)
+		}
+		if entry.URL == "" {
+			return nil, fmt.Errorf("services feed service %q has empty url", name)
+		}
+		if entry.Timeouts.Connect != "" {
+			if _, ok := ParseDurationSecs(entry.Timeouts.Connect); !ok {
+				return nil, fmt.Errorf("services feed service %q has invalid connect timeout %q", name, entry.Timeouts.Connect)
+			}
+		}
+		if entry.Timeouts.Read != "" {
+			if _, ok := ParseDurationSecs(entry.Timeouts.Read); !ok {
+				return nil, fmt.Errorf("services feed service %q has invalid read timeout %q", name, entry.Timeouts.Read)
+			}
+		}
+	}
+	return &feed, nil
+}
 
 // Served holds a revision's three feed bodies (without the top-level `revision` field).
 // Each body is a canonical JSON object map ready to store, serve, and diff.
@@ -75,6 +150,24 @@ func servedAuthorizer(c *Config, authz *Authorizer) map[string]any {
 	return out
 }
 
+func gatewayRequiredFeatures(c *Config) []string {
+	var out []string
+	if c.Authorizer != nil && c.Authorizer.RequireRolesEnabled() {
+		out = append(out, FeatureAuthorizerRequireRoles)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func identityRequiredFeatures(c *Config) []string {
+	var out []string
+	if c.Authorizer != nil && c.Authorizer.RequireRolesEnabled() {
+		out = append(out, FeatureAuthorizerRequireRoles)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func gatewayBody(c *Config, services map[string]ExpandedService) map[string]any {
 	rl := c.RateLimits
 	if rl == nil {
@@ -88,11 +181,16 @@ func gatewayBody(c *Config, services map[string]ExpandedService) map[string]any 
 	if svcs == nil {
 		svcs = map[string]ExpandedService{}
 	}
+	filled := c.Defaults.Filled()
 	out := map[string]any{
 		"kinds":       c.Kinds,
 		"services":    svcs,
 		"rate_limits": rl,
-		"defaults":    map[string]any{"rate_limit": defRL},
+		"defaults": map[string]any{
+			"rate_limit":     defRL,
+			"timeouts":       filled.Timeouts,
+			"max_body_bytes": filled.MaxBodyBytes,
+		},
 	}
 	if len(c.PolicyClaims) > 0 {
 		claims := append([]string(nil), c.PolicyClaims...)
@@ -101,6 +199,9 @@ func gatewayBody(c *Config, services map[string]ExpandedService) map[string]any 
 	}
 	if c.Authorizer != nil {
 		out["authorizer"] = servedAuthorizer(c, c.Authorizer)
+	}
+	if feats := gatewayRequiredFeatures(c); len(feats) > 0 {
+		out["required_features"] = feats
 	}
 	return out
 }
@@ -189,9 +290,10 @@ func identityBody(c *Config, routePermissions map[string]bool) map[string]any {
 		reserved = []string{}
 	}
 	out := map[string]any{
-		"deletion_grace": c.EffectiveDeletionGrace(),
-		"reserved_slugs": reserved,
-		"kinds":          c.Kinds,
+		"deletion_grace":       c.EffectiveDeletionGrace(),
+		"permission_separator": c.EffectivePermissionSeparator(),
+		"reserved_slugs":       reserved,
+		"kinds":                c.Kinds,
 	}
 	if len(c.PolicyClaims) > 0 {
 		claims := append([]string(nil), c.PolicyClaims...)
@@ -218,7 +320,41 @@ func identityBody(c *Config, routePermissions map[string]bool) map[string]any {
 			out["permission_catalog"] = permissionCatalog(c, routePermissions)
 		}
 	}
+	if feats := identityRequiredFeatures(c); len(feats) > 0 {
+		out["required_features"] = feats
+	}
 	return out
+}
+
+func cloneRequired(r *Required) *Required {
+	if r == nil {
+		return nil
+	}
+	cp := &Required{AnyMember: r.AnyMember}
+	if r.Permissions != nil {
+		cp.Permissions = append([]string(nil), r.Permissions...)
+	}
+	return cp
+}
+
+func mergeRequired(a, b *Required) *Required {
+	if a == nil {
+		return cloneRequired(b)
+	}
+	if b == nil {
+		return cloneRequired(a)
+	}
+	if a.AnyMember || b.AnyMember {
+		return &Required{AnyMember: true}
+	}
+	set := make(map[string]bool, len(a.Permissions)+len(b.Permissions))
+	for _, p := range a.Permissions {
+		set[p] = true
+	}
+	for _, p := range b.Permissions {
+		set[p] = true
+	}
+	return &Required{Permissions: sortedMapKeys(set)}
 }
 
 // servicesBody builds `GET /internal/services` — a structured service catalog
@@ -230,14 +366,15 @@ func servicesBody(c *Config, services map[string]ExpandedService) map[string]any
 			method   string
 			upstream string
 		}
-		seen := map[dedupeKey]bool{}
+		seenIdx := map[dedupeKey]int{}
 		routes := make([]ServiceCatalogRoute, 0, len(svc.Routes))
 		for _, r := range svc.Routes {
 			dk := dedupeKey{method: r.Method, upstream: r.Upstream}
-			if seen[dk] {
+			if idx, ok := seenIdx[dk]; ok {
+				routes[idx].Permissions = mergeRequired(routes[idx].Permissions, r.Permissions)
 				continue
 			}
-			seen[dk] = true
+			seenIdx[dk] = len(routes)
 			nodeParam := ""
 			if _, isKind := c.Kinds[r.Scope]; isKind {
 				nodeParam = r.Scope + ".id"
@@ -247,7 +384,7 @@ func servicesBody(c *Config, services map[string]ExpandedService) map[string]any
 				Upstream:    r.Upstream,
 				Scope:       r.Scope,
 				NodeParam:   nodeParam,
-				Permissions: r.Permissions,
+				Permissions: cloneRequired(r.Permissions),
 			})
 		}
 		sort.Slice(routes, func(i, j int) bool {
@@ -276,7 +413,7 @@ func UnmarshalServed(gatewayRaw, identityRaw, servicesRaw []byte) (*Served, erro
 		if len(raw) == 0 {
 			return map[string]any{}, nil
 		}
-		dec := json.NewDecoder(bytesReader(raw))
+		dec := json.NewDecoder(bytes.NewReader(raw))
 		dec.UseNumber()
 		var m map[string]any
 		if err := dec.Decode(&m); err != nil {

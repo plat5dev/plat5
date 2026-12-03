@@ -218,7 +218,7 @@ func (e *env) userKey(userID string) string {
 
 func (e *env) memberKey(rootID, memberID string) string {
 	e.t.Helper()
-	k, err := e.store.CreateMemberKey(e.ctx, rootID, memberID, MemberKeyCreate{})
+	k, err := e.store.CreateMemberKey(e.ctx, e.snap(), rootID, memberID, MemberKeyCreate{})
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -233,7 +233,7 @@ func (e *env) serviceAccount(n *nodes.Node, role string) (string, string) {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	k, err := e.store.CreateServiceAccountKey(e.ctx, n.ID, sa.ID, MemberKeyCreate{})
+	k, err := e.store.CreateServiceAccountKey(e.ctx, e.snap(), n.ID, sa.ID, MemberKeyCreate{})
 	if err != nil {
 		e.t.Fatal(err)
 	}

@@ -1,5 +1,5 @@
 use opentelemetry::global;
-use opentelemetry::trace::TracerProvider;
+use opentelemetry::trace::{TraceContextExt, TracerProvider};
 use opentelemetry::KeyValue;
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::error::OTelSdkResult;
@@ -129,6 +129,20 @@ where
         if let Some(message) = fields.message {
             line.push(("message", Value::String(message)));
         }
+        let has_trace_id = fields.rest.iter().any(|(k, _)| *k == "trace_id");
+        let has_span_id = fields.rest.iter().any(|(k, _)| *k == "span_id");
+        if !has_trace_id || !has_span_id {
+            let cx = opentelemetry::Context::current();
+            let sc = cx.span().span_context().clone();
+            if sc.is_valid() {
+                if !has_trace_id {
+                    line.push(("trace_id", Value::String(sc.trace_id().to_string())));
+                }
+                if !has_span_id {
+                    line.push(("span_id", Value::String(sc.span_id().to_string())));
+                }
+            }
+        }
         line.extend(fields.rest);
         let mut out = String::from("{");
         for (i, (key, value)) in line.iter().enumerate() {
@@ -210,6 +224,7 @@ impl Visit for LineFields {
 /// A telemetry variable that is set but invalid is an error naming it, whether or
 /// not OTLP is on. A failed export is a JSON error line; the service keeps serving.
 pub fn init_telemetry() -> Result<TelemetryGuard, Box<dyn std::error::Error + Send + Sync>> {
+    crate::net::install_rustls_provider();
     let settings = parse_settings(&|key| env::var(key).ok())?;
 
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -699,5 +714,33 @@ mod tests {
             redact_query("Signature=s&AWSAccessKeyId=k&X-Amz-Security-Token=t&X-Goog-Signature=g"),
             "Signature=REDACTED&AWSAccessKeyId=REDACTED&X-Amz-Security-Token=REDACTED&X-Goog-Signature=REDACTED"
         );
+    }
+
+    #[test]
+    fn json_line_injects_active_span_trace_and_span_ids() {
+        let provider = sdktrace::SdkTracerProvider::builder()
+            .with_sampler(sdktrace::Sampler::AlwaysOn)
+            .build();
+        let buf = Buffer::default();
+        let subscriber = tracing_subscriber::registry()
+            .with(json_layer(buf.clone()))
+            .with(OpenTelemetryLayer::new(provider.tracer("test")));
+
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("req");
+            let _enter = span.enter();
+            tracing::info!(custom = "yes", "inside span");
+        });
+
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let line: serde_json::Value = serde_json::from_str(out.lines().next().unwrap()).unwrap();
+        assert_eq!(line["message"], "inside span");
+        assert_eq!(line["custom"], "yes");
+        let trace_id = line["trace_id"].as_str().expect("trace_id injected");
+        let span_id = line["span_id"].as_str().expect("span_id injected");
+        assert_eq!(trace_id.len(), 32);
+        assert_eq!(span_id.len(), 16);
+        assert!(trace_id.chars().any(|c| c != '0'));
+        assert!(span_id.chars().any(|c| c != '0'));
     }
 }

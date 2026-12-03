@@ -71,6 +71,7 @@ CREATE TABLE members (
 );
 CREATE UNIQUE INDEX members_active_uidx ON members (principal_id, root_id) WHERE removed_at IS NULL;
 CREATE INDEX members_root_idx ON members (root_id) WHERE removed_at IS NULL;
+CREATE INDEX members_principal_idx ON members (principal_id) WHERE principal_id IS NOT NULL;
 
 CREATE TABLE groups (
     id         TEXT PRIMARY KEY,
@@ -188,10 +189,22 @@ CREATE TABLE invites (
 CREATE INDEX invites_root_idx ON invites (root_id);
 CREATE INDEX invites_expiry_idx ON invites (expires_at) WHERE status = 'active';
 
--- The lifecycle log: one sequence, append-only; outlives what it names.
+-- Singleton log metadata: DB-generated timeline_id (for deterministic PITR fork
+-- detection) and the pruned watermark for admit_invalidations (P4-1, B-2).
+CREATE TABLE log_state (
+    id          BOOLEAN PRIMARY KEY DEFAULT true CHECK (id),
+    timeline_id TEXT    NOT NULL DEFAULT replace(gen_random_uuid()::text, '-', ''),
+    pruned_xid  XID8    NOT NULL DEFAULT '0'::xid8,
+    pruned_seq  BIGINT  NOT NULL DEFAULT 0
+);
+INSERT INTO log_state (id) VALUES (true) ON CONFLICT (id) DO NOTHING;
+
+-- The lifecycle log: lock-free Postgres 17 commit-visibility order (txid, id),
+-- append-only, outlives what it names (P4-1).
 CREATE TABLE events (
     id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    type        TEXT NOT NULL CHECK (type IN (
+    txid        XID8        NOT NULL DEFAULT pg_current_xact_id(),
+    type        TEXT        NOT NULL CHECK (type IN (
                     'node.created', 'node.deleted', 'node.restored', 'node.purged',
                     'member.created', 'member.suspended', 'member.reactivated', 'member.removed',
                     'user.created', 'user.suspended', 'user.reactivated', 'user.deleted'
@@ -213,21 +226,16 @@ CREATE TABLE events (
     CHECK (type LIKE 'member.%' OR (member_id IS NULL AND member_type IS NULL)),
     CHECK (member_type IS NULL OR member_type IN ('user', 'service_account'))
 );
+CREATE INDEX events_txid_id_idx ON events (txid, id);
 
--- Commit-ordered admit cache invalidations for gateway replicas
--- (docs/reference/api/internal.md#admit-invalidations).
+-- Lock-free commit-visibility ordered admit cache invalidations for gateway
+-- replicas (docs/reference/api/internal.md#admit-invalidations).
 CREATE TABLE admit_invalidations (
     id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    scope       TEXT NOT NULL CHECK (scope IN ('key', 'user', 'member', 'root')),
-    target      TEXT NOT NULL,
+    txid        XID8        NOT NULL DEFAULT pg_current_xact_id(),
+    scope       TEXT        NOT NULL CHECK (scope IN ('key', 'user', 'member', 'root')),
+    target      TEXT        NOT NULL,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE INDEX admit_invalidations_txid_id_idx ON admit_invalidations (txid, id);
 CREATE INDEX admit_invalidations_created_idx ON admit_invalidations (created_at);
-
--- Tracks the highest invalidation id removed by pruning so readers can tell
--- whether their cursor fell behind the retained window.
-CREATE TABLE admit_invalidation_watermark (
-    id             INT PRIMARY KEY CHECK (id = 1),
-    pruned_through BIGINT NOT NULL DEFAULT 0
-);
-INSERT INTO admit_invalidation_watermark (id, pruned_through) VALUES (1, 0);

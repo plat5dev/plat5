@@ -1,12 +1,24 @@
 package config
 
 import (
+	"crypto/ed25519"
+	"encoding/base64"
 	"strings"
 	"testing"
+	"time"
 )
 
 func envMap(m map[string]string) func(string) string {
 	return func(k string) string { return m[k] }
+}
+
+func testPubKey(t *testing.T) string {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(pub)
 }
 
 func TestLoadRequiresDatabaseURL(t *testing.T) {
@@ -27,19 +39,26 @@ func TestLoadServeDefaultsAndOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Port != defaultPort || cfg.InternalPort != defaultInternalPort {
+	if cfg.Port != defaultPort || cfg.InternalPort != defaultInternalPort || cfg.PendingTimeout != defaultPendingTimeout {
 		t.Fatalf("defaults: %+v", cfg)
 	}
 
+	gwKey := testPubKey(t)
+	opKey := testPubKey(t)
 	cfg, err = LoadFrom("serve", envMap(map[string]string{
-		"DATABASE_URL":  "postgres://audit_writer:pw@localhost:5432/plat5?sslmode=disable",
-		"PORT":          "4002",
-		"INTERNAL_PORT": "4003",
+		"DATABASE_URL":                "postgres://audit_writer:pw@localhost:5432/plat5?sslmode=disable",
+		"PORT":                        "4002",
+		"INTERNAL_PORT":               "4003",
+		"AUDIT_PENDING_TIMEOUT":       "5m",
+		"UPSTREAM_SIGNING_PUBLIC_KEYS": "gw1=" + gwKey,
+		"OPERATOR_SIGNING_PUBLIC_KEYS": "op1=" + opKey,
+		"REQUIRE_UPSTREAM_SIGNATURE":  "true",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Port != "4002" || cfg.InternalPort != "4003" {
+	if cfg.Port != "4002" || cfg.InternalPort != "4003" || cfg.PendingTimeout != 5*time.Minute ||
+		!cfg.RequireUpstreamSignature || len(cfg.GatewaySigningKeys) != 1 || len(cfg.OperatorSigningKeys) != 1 {
 		t.Fatalf("overrides: %+v", cfg)
 	}
 
@@ -49,9 +68,31 @@ func TestLoadServeDefaultsAndOverrides(t *testing.T) {
 	})); err == nil || !strings.Contains(err.Error(), "INTERNAL_PORT") {
 		t.Fatalf("bad internal port: %v", err)
 	}
+
+	if _, err := LoadFrom("serve", envMap(map[string]string{
+		"DATABASE_URL":  "postgres://audit_writer:pw@localhost:5432/plat5?sslmode=disable",
+		"PORT":          "3002",
+		"INTERNAL_PORT": "3002",
+	})); err == nil || !strings.Contains(err.Error(), "must differ") {
+		t.Fatalf("same port: %v", err)
+	}
+
+	if _, err := LoadFrom("serve", envMap(map[string]string{
+		"DATABASE_URL":          "postgres://audit_writer:pw@localhost:5432/plat5?sslmode=disable",
+		"AUDIT_PENDING_TIMEOUT": "100ms",
+	})); err == nil || !strings.Contains(err.Error(), "AUDIT_PENDING_TIMEOUT") {
+		t.Fatalf("too-short pending timeout: %v", err)
+	}
+
+	if _, err := LoadFrom("serve", envMap(map[string]string{
+		"DATABASE_URL":               "postgres://audit_writer:pw@localhost:5432/plat5?sslmode=disable",
+		"REQUIRE_UPSTREAM_SIGNATURE": "true",
+	})); err == nil || !strings.Contains(err.Error(), "REQUIRE_UPSTREAM_SIGNATURE") {
+		t.Fatalf("require signature without keys: %v", err)
+	}
 }
 
-func TestLoadMigrateAndPruneAndUsage(t *testing.T) {
+func TestLoadMigratePruneHealthcheckAndUsage(t *testing.T) {
 	if _, err := LoadFrom("migrate", envMap(map[string]string{
 		"DATABASE_URL": "postgres://audit_owner:pw@localhost:5432/plat5?sslmode=disable",
 	})); err == nil || !strings.Contains(err.Error(), "WRITER_ROLE") {
@@ -68,6 +109,10 @@ func TestLoadMigrateAndPruneAndUsage(t *testing.T) {
 		"DATABASE_URL": "postgres://audit_owner:pw@localhost:5432/plat5?sslmode=disable",
 	})); err != nil {
 		t.Fatalf("prune: %v", err)
+	}
+	cfg, err = LoadFrom("healthcheck", envMap(map[string]string{"INTERNAL_PORT": "4100"}))
+	if err != nil || cfg.InternalPort != "4100" {
+		t.Fatalf("healthcheck: %+v %v", cfg, err)
 	}
 	for _, bad := range []string{"", "unknown"} {
 		if _, err := LoadFrom(bad, envMap(map[string]string{"DATABASE_URL": "postgres://x"})); err == nil || !strings.Contains(err.Error(), "usage:") {

@@ -31,7 +31,7 @@ func (h *Handler) CreateChild(c fiber.Ctx) error {
 	}
 	auditx.Set(c, d)
 	auditx.SetCreated(c, n.ID)
-	return h.store.nodes.Respond(c, fiber.StatusCreated, n)
+	return nodes.Respond(c, h.store.nodes, fiber.StatusCreated, n)
 }
 
 type CreateRootResponse struct {
@@ -82,7 +82,7 @@ func (h *Handler) ListChildren(c fiber.Ctx) error {
 	if err != nil {
 		return mapErr(c, err, "failed to list nodes", "node", "")
 	}
-	return h.store.nodes.RespondList(c, list, hasMore)
+	return nodes.RespondList(c, h.store.nodes, list, hasMore)
 }
 
 // --- security policy ---

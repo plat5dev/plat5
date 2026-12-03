@@ -3,14 +3,13 @@ package nodes
 import (
 	"bytes"
 	"context"
+	"log/slog"
 	"testing"
-
-	"github.com/rs/zerolog"
 )
 
 func TestSweeperReturnsEarlyOnCanceledContext(t *testing.T) {
 	var logs bytes.Buffer
-	w := NewSweeper(nil, zerolog.New(&logs))
+	w := NewSweeper(nil, slog.New(slog.NewJSONHandler(&logs, nil)))
 	called := false
 	w.Also("expire invites", func(context.Context) (int, error) {
 		called = true

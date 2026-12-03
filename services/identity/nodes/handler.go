@@ -95,9 +95,9 @@ func (s *Store) Present(ctx context.Context, ns ...*Node) ([]NodeResponse, error
 	return out, nil
 }
 
-// Respond sends n with status.
-func (s *Store) Respond(c fiber.Ctx, status int, n *Node) error {
-	out, err := s.Present(c.Context(), n)
+// Respond sends n with status using store to load ancestors.
+func Respond(c fiber.Ctx, store *Store, status int, n *Node) error {
+	out, err := store.Present(c.Context(), n)
 	if err != nil {
 		return httpx.MapDB(c.Context(), err, "failed to read node", httpx.DBErr{})
 	}
@@ -105,8 +105,8 @@ func (s *Store) Respond(c fiber.Ctx, status int, n *Node) error {
 }
 
 // RespondList sends ns under nodes, with has_more.
-func (s *Store) RespondList(c fiber.Ctx, ns []*Node, hasMore bool) error {
-	out, err := s.Present(c.Context(), ns...)
+func RespondList(c fiber.Ctx, store *Store, ns []*Node, hasMore bool) error {
+	out, err := store.Present(c.Context(), ns...)
 	if err != nil {
 		return httpx.MapDB(c.Context(), err, "failed to read nodes", httpx.DBErr{})
 	}
@@ -128,7 +128,7 @@ func (h *Handler) Get(c fiber.Ctx) error {
 	if err != nil {
 		return httpx.MapDB(ctx, err, "failed to get node", notFound(nodeID))
 	}
-	return h.store.Respond(c, fiber.StatusOK, n)
+	return Respond(c, h.store, fiber.StatusOK, n)
 }
 
 func (h *Handler) List(c fiber.Ctx) error {
@@ -141,13 +141,13 @@ func (h *Handler) List(c fiber.Ctx) error {
 	switch f.Status {
 	case "", StatusActive, StatusDeleted, StatusPurged:
 	default:
-		return errors.FieldError("status", errors.FallbackValidation)
+		return errors.FieldError("status", "status must be active, deleted, or purged.")
 	}
 	list, hasMore, err := h.store.List(ctx, f, limit, startingAfter)
 	if err != nil {
 		return httpx.MapDB(ctx, err, "failed to list nodes", httpx.DBErr{})
 	}
-	return h.store.RespondList(c, list, hasMore)
+	return RespondList(c, h.store, list, hasMore)
 }
 
 func (h *Handler) Update(c fiber.Ctx) error {
@@ -167,7 +167,7 @@ func (h *Handler) Update(c fiber.Ctx) error {
 	d := auditx.Details{}
 	d.Changed("display_name", before, n.DisplayName)
 	auditx.Set(c, d)
-	return h.store.Respond(c, fiber.StatusOK, n)
+	return Respond(c, h.store, fiber.StatusOK, n)
 }
 
 func (h *Handler) GetRateLimitTier(c fiber.Ctx) error {
@@ -233,7 +233,7 @@ func (h *Handler) Restore(c fiber.Ctx) error {
 		d.Changed("status", StatusDeleted, StatusActive)
 		auditx.Set(c, d)
 	}
-	return h.store.Respond(c, fiber.StatusOK, n)
+	return Respond(c, h.store, fiber.StatusOK, n)
 }
 
 func (h *Handler) ReleaseSlug(c fiber.Ctx) error {
@@ -246,5 +246,5 @@ func (h *Handler) ReleaseSlug(c fiber.Ctx) error {
 	d := auditx.Details{}
 	d.ChangedPtr("slug", freed, n.Slug)
 	auditx.Set(c, d)
-	return h.store.Respond(c, fiber.StatusOK, n)
+	return Respond(c, h.store, fiber.StatusOK, n)
 }

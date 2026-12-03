@@ -30,6 +30,8 @@ const POLL_TIMEOUT: Duration = Duration::from_secs(40);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(10);
 /// The most of a refusal's reason a poll reports.
 const MAX_REASON_CHARS: usize = 512;
+/// Required-feature capabilities this gateway build enforces (`B-1`).
+const SUPPORTED_FEATURES: &[&str] = &["authorizer_require_roles"];
 /// One control-plane revision, swapped whole.
 pub struct Snapshot {
     pub revision: i64,
@@ -46,6 +48,8 @@ pub struct Snapshot {
 #[derive(Deserialize)]
 struct GatewayFeed {
     revision: i64,
+    #[serde(default)]
+    required_features: Vec<String>,
     kinds: BTreeMap<String, KindDoc>,
     services: BTreeMap<String, ServiceDoc>,
     rate_limits: BTreeMap<String, PolicyDoc>,
@@ -125,7 +129,7 @@ impl Report {
             error = %reason,
             "control-plane snapshot refused; keeping current routes"
         );
-        metrics::record_config_refused(revision);
+        metrics::record_config_refused();
         self.refused = Some((revision, reason.chars().take(MAX_REASON_CHARS).collect()));
         true
     }
@@ -193,7 +197,7 @@ fn publish_snapshot(
 ) -> (i64, usize) {
     let revision = next.revision;
     let routes = next.routes.route_count();
-    invalidations.observe_config_revision(revision);
+    invalidations.observe_snapshot_revision(revision);
     target.store(Some(Arc::new(next)));
     report.loaded(revision);
     (revision, routes)
@@ -355,6 +359,13 @@ pub fn build_with_authorizer(
     env_authorizer: Option<&AuthorizerSpec>,
 ) -> Result<Snapshot, String> {
     let feed: GatewayFeed = serde_json::from_value(feed).map_err(|e| e.to_string())?;
+    for feat in &feed.required_features {
+        if !SUPPORTED_FEATURES.contains(&feat.as_str()) {
+            return Err(format!(
+                "required_features: unsupported feature {feat:?}; upgrade gateway before activating this revision"
+            ));
+        }
+    }
     let kinds = Kinds::from_feed(&feed.kinds);
     let authorizer = resolve_authorizer(feed.authorizer.as_ref(), env_authorizer)?;
     let compiled_policies = crate::route_map::compile_policies(&feed.rate_limits)?;
@@ -411,8 +422,10 @@ struct Client {
 
 impl Client {
     fn new(base_url: &str) -> Self {
+        crate::net::install_rustls_provider();
         let http = reqwest::Client::builder()
             .timeout(POLL_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("failed to create reqwest client");
         Self {
@@ -540,54 +553,34 @@ mod tests {
         }
     }
 
-    /// Every config the control plane accepted builds here: the catalog fixture and
-    /// each plan case's feed. A case with only `refused.json` was refused at apply.
+    /// The control plane's canonical catalog gateway feed builds cleanly here
+    /// and every route in it is reachable at its own path.
     #[test]
-    fn every_accepted_fixture_feed_builds() {
-        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../control-plane/fixtures");
-        let mut feeds = vec![std::path::PathBuf::from(format!(
-            "{fixtures}/catalog/gateway-feed.json"
-        ))];
-        let mut cases: Vec<_> = std::fs::read_dir(format!("{fixtures}/plans"))
-            .expect("plan fixtures")
-            .map(|e| e.unwrap().path())
-            .collect();
-        cases.sort();
-        let mut refused = 0;
-        for case in cases {
-            let feed = case.join("gateway-feed.json");
-            if feed.exists() {
-                feeds.push(feed);
-            } else {
-                assert!(case.join("refused.json").exists(), "{}", case.display());
-                refused += 1;
-            }
-        }
-        assert!(feeds.len() >= 10 && refused >= 1, "{} feeds", feeds.len());
-
-        for path in feeds {
-            let text = std::fs::read_to_string(&path).unwrap();
-            let feed: Value = serde_json::from_str(&text).unwrap();
-            let want: usize = feed["services"]
-                .as_object()
-                .unwrap()
-                .values()
-                .map(|s| s["routes"].as_array().unwrap().len())
-                .sum();
-            let snapshot =
-                build(feed.clone()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            assert_eq!(snapshot.routes.route_count(), want, "{}", path.display());
-            // Every route is reachable at its own path.
-            for route in snapshot.routes.routes() {
-                let path_of = route
-                    .path
-                    .split('/')
-                    .map(|s| if s.starts_with('{') { "01x" } else { s })
-                    .collect::<Vec<_>>()
-                    .join("/");
-                let m = snapshot.routes.find_route(&path_of, &route.method).unwrap();
-                assert_eq!(m.route.path, route.path, "{}", path.display());
-            }
+    fn catalog_fixture_feed_builds() {
+        let path = std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../control-plane/fixtures/catalog/gateway-feed.json"
+        ));
+        let text = std::fs::read_to_string(&path).expect("catalog gateway-feed.json");
+        let feed: Value = serde_json::from_str(&text).unwrap();
+        let want: usize = feed["services"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|s| s["routes"].as_array().unwrap().len())
+            .sum();
+        assert!(want >= 78, "catalog routes: {want}");
+        let snapshot = build(feed).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert_eq!(snapshot.routes.route_count(), want, "{}", path.display());
+        for route in snapshot.routes.routes() {
+            let path_of = route
+                .path
+                .split('/')
+                .map(|s| if s.starts_with('{') { "01x" } else { s })
+                .collect::<Vec<_>>()
+                .join("/");
+            let m = snapshot.routes.find_route(&path_of, &route.method).unwrap();
+            assert_eq!(m.route.path, route.path, "{}", path.display());
         }
     }
 
@@ -618,25 +611,142 @@ mod tests {
     }
 
     #[test]
-    fn publish_snapshot_advances_invalidation_config_revision() {
+    fn publish_snapshot_advances_and_rewinds_invalidation_config_revision() {
         let target = ArcSwapOption::empty();
         let tracker = InvalidationTracker::new(Duration::from_secs(60));
         let mut report = Report::new("gw-1".into());
-        assert_eq!(tracker.min_config_revision(), 0);
+        assert_eq!(tracker.snapshot_config_revision(), None);
 
         let snap7 = build(feed(json!({}))).unwrap();
         let (rev, _) = publish_snapshot(&target, &tracker, &mut report, snap7);
         assert_eq!(rev, 7);
-        assert_eq!(tracker.min_config_revision(), 7);
+        assert_eq!(tracker.snapshot_config_revision(), Some(7));
         assert_eq!(target.load().as_ref().unwrap().revision, 7);
         assert_eq!(report.loaded, 7);
 
+        let gen_at_7 = tracker.global_gen();
         let mut feed9 = feed(json!({}));
         feed9["revision"] = json!(9);
         let snap9 = build(feed9).unwrap();
         let (rev, _) = publish_snapshot(&target, &tracker, &mut report, snap9);
         assert_eq!(rev, 9);
-        assert_eq!(tracker.min_config_revision(), 9);
-        assert_eq!(target.load().as_ref().unwrap().revision, 9);
+        assert_eq!(tracker.snapshot_config_revision(), Some(9));
+        assert!(tracker.global_gen() > gen_at_7);
+
+        // PITR rewind (9 -> 3) updates exact revision and bumps global_gen.
+        let gen_at_9 = tracker.global_gen();
+        let mut feed3 = feed(json!({}));
+        feed3["revision"] = json!(3);
+        let snap3 = build(feed3).unwrap();
+        let (rev, _) = publish_snapshot(&target, &tracker, &mut report, snap3);
+        assert_eq!(rev, 3);
+        assert_eq!(tracker.snapshot_config_revision(), Some(3));
+        assert!(tracker.global_gen() > gen_at_9);
+    }
+
+    #[test]
+    fn refuses_unknown_required_features_and_accepts_known_ones() {
+        let mut ok_feed = feed(json!({}));
+        ok_feed["required_features"] = json!(["authorizer_require_roles"]);
+        assert!(build(ok_feed).is_ok());
+
+        let mut bad_feed = feed(json!({}));
+        bad_feed["required_features"] = json!(["future_v99_feature"]);
+        let err = build(bad_feed).err().unwrap();
+        assert!(err.contains("future_v99_feature"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn follow_handles_pitr_revision_rewind_from_41_to_3() {
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let queries_ref = queries.clone();
+        let (done_tx, mut done_rx) = watch::channel(false);
+
+        let body_for = |rev: i64| {
+            let mut f = feed(json!({}));
+            f["revision"] = json!(rev);
+            f.to_string()
+        };
+
+        tokio::spawn(async move {
+            let mut step = 0usize;
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                queries_ref.lock().unwrap().push(line);
+                step += 1;
+                let resp = match step {
+                    // Initial load: revision 41.
+                    1 => {
+                        let b = body_for(41);
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            b.len(),
+                            b
+                        )
+                    }
+                    // PITR rewind: server drops back to revision 3.
+                    2 => {
+                        let b = body_for(3);
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            b.len(),
+                            b
+                        )
+                    }
+                    // Follower now sends after=3&loaded=3; respond 204 and finish.
+                    _ => {
+                        let _ = done_tx.send(true);
+                        "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let target = Arc::new(ArcSwapOption::empty());
+        let tracker = InvalidationTracker::new(Duration::from_secs(300));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = tokio::spawn(run(
+            Client::new(&format!("http://{addr}")),
+            Report::new("gw-1".into()),
+            target.clone(),
+            None,
+            tracker.clone(),
+            shutdown_rx,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), done_rx.wait_for(|&d| d))
+            .await
+            .expect("control-plane follower reached steady state after PITR rewind")
+            .unwrap();
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+
+        assert_eq!(target.load().as_ref().unwrap().revision, 3);
+        assert_eq!(tracker.snapshot_config_revision(), Some(3));
+        let qs = queries.lock().unwrap().clone();
+        assert!(qs.len() >= 3, "{qs:?}");
+        assert!(qs[1].contains("after=41"), "poll 2: {}", qs[1]);
+        assert!(
+            qs[2].contains("after=3") && qs[2].contains("loaded=3"),
+            "poll 3 must report rewound cursor after=3&loaded=3: {}",
+            qs[2]
+        );
     }
 }

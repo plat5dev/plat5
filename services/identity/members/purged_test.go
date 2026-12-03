@@ -39,7 +39,7 @@ func newPurgedTree(e *env) purgedTree {
 	}
 	tr.group = g.ID
 	tr.sa, _ = e.serviceAccount(tr.project, "viewer")
-	k, err := e.store.CreateServiceAccountKey(e.ctx, tr.project.ID, tr.sa, MemberKeyCreate{Name: "ci"})
+	k, err := e.store.CreateServiceAccountKey(e.ctx, e.snap(), tr.project.ID, tr.sa, MemberKeyCreate{Name: "ci"})
 	if err != nil {
 		e.t.Fatal(err)
 	}

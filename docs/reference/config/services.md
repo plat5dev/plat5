@@ -1,8 +1,8 @@
 # Services
 
-Each service in the control-plane config sits under `services` keyed by its name, holding its upstream URL, settings and routes grouped by scope ([config](../../concepts/config.md#the-config-shape)). How the gateway uses them: [access](../../concepts/access.md#how-a-request-is-decided), [`reference/gateway.md`](../gateway.md).
+Each service in the control-plane config sits under `services` keyed by its name, holding its upstream URL, settings, and routes grouped by scope ([config](../../concepts/config.md#the-config-shape), [`plat5.yml`](plat5-yml.md)). How the gateway uses them: [access](../../concepts/access.md#how-a-request-is-decided), [`reference/gateway.md`](../gateway.md).
 
-Plat5's own `identity` and `audit` APIs are enabled via declarative top-level `identity:` and `audit:` blocks rather than entries under `services` ([built-in services](builtin-services.md)). Any `(method, path)` declared in your own service file automatically takes precedence over a matching built-in route.
+Plat5's own `identity` and `audit` APIs are enabled via declarative top-level `identity:` and `audit:` blocks rather than entries under `services` ([built-in services](plat5-yml.md#built-in-services)). Any `(method, path)` declared in your own service file automatically takes precedence over a matching built-in route.
 
 ## Format
 
@@ -34,44 +34,38 @@ e10s:
           methods: [GET]
 ```
 
-With the kinds in [kinds](kinds.md), the versions route is `GET` and `POST /orgs/{organization}/projects/{project}/plans/{plan_id}/versions`, forwarded to `/projects/{project.id}/plans/{plan_id}/versions`. It doesn't need the author in its path: the service reads `X-Plat5-Member-Id` ([`reference/headers.md`](../headers.md)).
+With the kinds in [`plat5.yml` (kinds)](plat5-yml.md#kinds), the versions route is `GET` and `POST /orgs/{organization}/projects/{project}/plans/{plan_id}/versions`, forwarded to `/projects/{project.id}/plans/{plan_id}/versions`. It doesn't need the author in its path: the service reads `X-Plat5-Member-Id` ([`reference/headers.md`](../headers.md)).
 
 ### Service fields
 
-<!-- generated from schema with types: services.json#/$defs/service_name services.json#/$defs/service/properties -->
 | Field | Type | Rule |
 |-------|------|------|
 | service name | `string` | Lowercase identifier, `[a-z][a-z0-9-]{0,63}`, max 64 characters (`identity` and `audit` are reserved for top-level built-in blocks). Matches the `service` recorded on audit events and operator service routing |
 | `url` | `string` | Upstream, `http://host[:port]` (default port `80`) or `https://host[:port]` (default port `443`), no path or query, from the **gateway's** network view. Credentials in the URL, a port outside 1–65535, or any other form is **422** |
-| `timeouts` | `{connect, read}?` | Upstream timeouts, each a duration. One left out uses `defaults.timeouts` ([settings](settings.md)) |
+| `timeouts` | `{connect, read}?` | Upstream timeouts, each a duration. One left out uses `defaults.timeouts` ([settings](plat5-yml.md#settings)) |
 | `max_body_bytes` | `integer?` | The largest request body forwarded to this service. Larger is **413**. Omitted uses `defaults.max_body_bytes` |
-| `scopes` | `map<scope, scope block>` | One block per scope: a kind name, `user` or `public`. At least one route in all |
-<!-- end generated -->
+| `scopes` | `map<scope, scope block>` | One block per scope: a kind name, `user`, or `public`. At least one route in all |
 
 ### Scope fields
 
-<!-- generated from schema with types: services.json#/$defs/scope/properties -->
 | Field | Type | Rule |
 |-------|------|------|
 | `upstream_prefix` | `string?` | Prepended to each route's path to make its default upstream. Placeholders with a dot only ([below](#upstream)) |
 | `routes` | `array<route>` | At least one |
-<!-- end generated -->
 
 ### Route fields
 
-<!-- generated from schema with types: services.json#/$defs/route/properties -->
 | Field | Type | Rule |
 |-------|------|------|
 | `path` | `string` | In a kind scope, relative to the node: `/` is the node itself. In `user` and `public`, absolute |
 | `upstream` | `string?` | A full upstream template, replacing `upstream_prefix` plus `path` |
 | `methods` | `array<string> \| map<string, null \| method>` | The verbs: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`. A list is a map with no overrides. In a map, each verb's `permissions`, `rate_limit`, `audit`, `require_jwt`, and `resource` override the route's |
 | `permissions` | `string \| array<string> \| "any_member"?` | Any one of these permissions admits (single permission string or list), or `any_member` for any active member of the tree (tenancy check; authorizer not consulted). Required for every verb in a kind scope, from the route or the verb. Not in `user` or `public` |
-| `rate_limit` | `string \| array<string> \| false?` | Policies from `rate_limits` (single policy name or list; [rate limits](rate-limits.md)). Omitted: `defaults.rate_limit` if set, else unlimited. `false`: unlimited |
+| `rate_limit` | `string \| array<string> \| false?` | Policies from `rate_limits` (single policy name or list; [rate limits](plat5-yml.md#rate-limits)). Omitted: `defaults.rate_limit` if set, else unlimited. `false`: unlimited |
 | `audit` | `bool?` | Omitted: the method default. Not in `public` |
 | `allow_deleted` | `bool?` | Default `false`. `true` lets the route's node be deleted (not purged); its own bindings are kept until purge and still count here, so whoever managed the node can restore it. For identity's restore route ([`reference/api/internal.md`](../api/internal.md#admit)). Kind scopes only |
 | `require_jwt` | `bool?` | Default `false`. `true` requires an un-narrowed interactive IdP JWT (`jwt_authenticated: true`) and refuses all API keys (`user_key`, `member_key`, `service_account_key`) and narrowed tokens. Valid in `kind` and `user` scopes; forbidden in `public` |
-| `resource` | `resource?` | Optional AuthZEN resource override (`{ type, id }`) when top-level `authorizer` is configured (kind scopes only, [authorizer](authorizer.md)) |
-<!-- end generated -->
+| `resource` | `resource?` | Optional AuthZEN resource override (`{ type, id }`) when top-level `authorizer` is configured (kind scopes only, [authorizer](plat5-yml.md#authorizer)) |
 
 Unknown fields are **422**.
 
@@ -84,7 +78,7 @@ Unknown fields are **422**.
 | `public` | The route's `path`, as written | None | None |
 
 - **Kind params.** The kind pieces' params (`{organization}`, `{project}`) take a slug or a node id; the gateway resolves each under the previous node ([`concepts/access.md`](../../concepts/access.md#how-a-request-is-decided)). They never reach a service, so they never appear in an upstream.
-- **The route's own params** are free: letters, digits and `_`, not starting with a digit, at most 64 characters. They can't be a kind name. Each param is a whole segment: `/files/{name}.json` is **422**.
+- **The route's own params** are free: letters, digits, and `_`, not starting with a digit, at most 64 characters. They can't be a kind name. Each param is a whole segment: `/files/{name}.json` is **422**.
 - **A child kind's collection.** A route in a kind's scope may be exactly a child kind's collection (`/projects` in `organization`), but nothing under it (`/projects/archived` is **422**): a project named `archived` would be shadowed by the literal. Use `/archived-projects`, or `/projects?status=archived`.
 - **Other overlaps** are the config author's to avoid; the rule above covers only literals under a kind's collection. A public `/orgs/pricing` beside a root kind's `/orgs/{organization}` shadows the org whose slug is `pricing`, and root slugs are deployment-wide. A root kind's path under `/user` (`/user/{organization}`) is shadowed by the user's own routes, such as `/user/nodes`.
 

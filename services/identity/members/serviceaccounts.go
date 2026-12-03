@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/plat5dev/plat5/identity/access"
 	"github.com/plat5dev/plat5/identity/errors"
 	"github.com/plat5dev/plat5/identity/feed"
 	"github.com/plat5dev/plat5/identity/internal/dbx"
@@ -90,6 +91,9 @@ func (s *Store) CreateServiceAccount(ctx context.Context, snap *feed.Snapshot, n
 	} else if role != "" {
 		if err := rbac.CheckRoleTx(ctx, w.tx, snap, n.RootID, role, n.Kind, "role"); err != nil {
 			return nil, nil, op.Expected("invalid", err)
+		}
+		if err := access.CheckRoleCeilingTx(ctx, w.tx, snap, n.RootID, n.ID, role, access.CallerFromContext(ctx), s.now().UTC()); err != nil {
+			return nil, nil, op.Expected("forbidden", err)
 		}
 	}
 	now := s.now().UTC()
