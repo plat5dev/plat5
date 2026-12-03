@@ -2,7 +2,7 @@
 #
 # Build context: services/gateway/.
 
-FROM rust:1.88-bookworm AS local
+FROM rust:1.99-bookworm AS local
 
 WORKDIR /app
 
