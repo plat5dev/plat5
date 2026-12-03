@@ -35,11 +35,11 @@ const (
 	// treeLockSpace keys the per-tree advisory lock.
 	treeLockSpace int32 = 0x706c6135 // "pla5"
 	// slugLockSpace serializes concurrent auto-generated root slugs on the same base.
-	slugLockSpace int32 = 0x706c6136 // "pla6"
-	purgeBatch          = 100
-	purgeChunkSize      = 500
-	maxSlugTries        = 1000
-	slugAttempts        = 8
+	slugLockSpace  int32 = 0x706c6136 // "pla6"
+	purgeBatch           = 100
+	purgeChunkSize       = 500
+	maxSlugTries         = 1000
+	slugAttempts         = 8
 )
 
 var ErrNotFound = stderrors.New("node not found")

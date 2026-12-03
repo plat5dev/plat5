@@ -116,8 +116,8 @@ func userEvent(requestID string, at time.Time) *Intent {
 	}
 }
 
-func intPtr(i int) *int            { return &i }
-func strPtr(s string) *string      { return &s }
+func intPtr(i int) *int              { return &i }
+func strPtr(s string) *string        { return &s }
 func ptrTime(t time.Time) *time.Time { return &t }
 
 func requestIDs(list []*Event) []string {

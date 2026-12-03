@@ -2,7 +2,7 @@
 
 # ======================================================================
 # Local Stage for development
-FROM golang:1.25-bookworm AS local
+FROM golang:1.26-bookworm AS local
 
 WORKDIR /plat5/services/audit
 
@@ -19,7 +19,7 @@ CMD ["air", "-c", ".air.toml"]
 
 # ======================================================================
 # Builder Stage
-FROM golang:1.25-bookworm@sha256:3b4a11519ad929d1e1d261a12cff056f0c85b735253d7d861346b9c6f8b36437 AS builder
+FROM golang:1.26-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS builder
 
 WORKDIR /plat5/services/audit
 

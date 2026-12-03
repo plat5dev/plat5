@@ -41,10 +41,16 @@ type Invalidation struct {
 	Target string          `json:"target"`
 }
 
-func InvalidateKey(keyID string) Invalidation       { return Invalidation{Scope: ScopeKey, Target: keyID} }
-func InvalidateUser(userID string) Invalidation     { return Invalidation{Scope: ScopeUser, Target: userID} }
-func InvalidateMember(memberID string) Invalidation { return Invalidation{Scope: ScopeMember, Target: memberID} }
-func InvalidateRoot(rootID string) Invalidation     { return Invalidation{Scope: ScopeRoot, Target: rootID} }
+func InvalidateKey(keyID string) Invalidation { return Invalidation{Scope: ScopeKey, Target: keyID} }
+func InvalidateUser(userID string) Invalidation {
+	return Invalidation{Scope: ScopeUser, Target: userID}
+}
+func InvalidateMember(memberID string) Invalidation {
+	return Invalidation{Scope: ScopeMember, Target: memberID}
+}
+func InvalidateRoot(rootID string) Invalidation {
+	return Invalidation{Scope: ScopeRoot, Target: rootID}
+}
 
 // InvalidationHeadExpr evaluates the current universally visible admit
 // invalidation cursor as "<timeline>:<xid8>:<seq>" inside any SELECT query

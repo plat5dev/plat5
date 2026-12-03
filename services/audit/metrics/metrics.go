@@ -28,18 +28,18 @@ const (
 )
 
 var (
-	initOnce               sync.Once
-	requestDuration        *prometheus.HistogramVec
-	requestsTotal          *prometheus.CounterVec
-	intentsTotal           *prometheus.CounterVec
-	serviceEventsTotal     *prometheus.CounterVec
-	outcomesTotal          *prometheus.CounterVec
-	stalePendingGauge      prometheus.Gauge
-	stalePendingFinalized  prometheus.Counter
-	partitionMaintErrors   prometheus.Counter
-	dbOpsTotal             *prometheus.CounterVec
-	dbOpsErrors            *prometheus.CounterVec
-	dbOpsDuration          *prometheus.HistogramVec
+	initOnce              sync.Once
+	requestDuration       *prometheus.HistogramVec
+	requestsTotal         *prometheus.CounterVec
+	intentsTotal          *prometheus.CounterVec
+	serviceEventsTotal    *prometheus.CounterVec
+	outcomesTotal         *prometheus.CounterVec
+	stalePendingGauge     prometheus.Gauge
+	stalePendingFinalized prometheus.Counter
+	partitionMaintErrors  prometheus.Counter
+	dbOpsTotal            *prometheus.CounterVec
+	dbOpsErrors           *prometheus.CounterVec
+	dbOpsDuration         *prometheus.HistogramVec
 )
 
 // Init registers service metrics on the default Prometheus registry.

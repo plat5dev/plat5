@@ -227,8 +227,8 @@ func NewSignerFromSeed(plane, seedB64, kid string) (*Signer, error) {
 	return &Signer{plane: plane, kid: kid, priv: priv}, nil
 }
 
-func (s *Signer) KID() string                { return s.kid }
-func (s *Signer) Plane() string              { return s.plane }
+func (s *Signer) KID() string                  { return s.kid }
+func (s *Signer) Plane() string                { return s.plane }
 func (s *Signer) PublicKey() ed25519.PublicKey { return s.priv.Public().(ed25519.PublicKey) }
 
 // Sign produces the X-Plat5-Signature v2 header value for the given timestamp.

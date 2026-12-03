@@ -137,14 +137,14 @@ func TestCheckAppRoleAndAdversarialGrants(t *testing.T) {
 		t.Fatalf("appRole should be able to append events: %v", err)
 	}
 	for name, stmt := range map[string]string{
-		"update events":             `UPDATE events SET type = 'user.deleted'`,
-		"delete events":             `DELETE FROM events`,
-		"truncate events":           `TRUNCATE events`,
-		"update timeline_id":        `UPDATE log_state SET timeline_id = 'forged'`,
-		"delete log_state":          `DELETE FROM log_state`,
-		"insert log_state":          `INSERT INTO log_state (id) VALUES (false)`,
-		"insert schema_migrations":  `INSERT INTO schema_migrations (version) VALUES ('999_forged')`,
-		"create table in schema":    `CREATE TABLE identity.forged_tbl (id int)`,
+		"update events":            `UPDATE events SET type = 'user.deleted'`,
+		"delete events":            `DELETE FROM events`,
+		"truncate events":          `TRUNCATE events`,
+		"update timeline_id":       `UPDATE log_state SET timeline_id = 'forged'`,
+		"delete log_state":         `DELETE FROM log_state`,
+		"insert log_state":         `INSERT INTO log_state (id) VALUES (false)`,
+		"insert schema_migrations": `INSERT INTO schema_migrations (version) VALUES ('999_forged')`,
+		"create table in schema":   `CREATE TABLE identity.forged_tbl (id int)`,
 	} {
 		if _, err := appPool.Exec(ctx, stmt); err == nil {
 			t.Errorf("adversarial %q succeeded as %s; expected permission denied", name, appRole)

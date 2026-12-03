@@ -46,13 +46,13 @@ func TestLoadServeDefaultsAndOverrides(t *testing.T) {
 	gwKey := testPubKey(t)
 	opKey := testPubKey(t)
 	cfg, err = LoadFrom("serve", envMap(map[string]string{
-		"DATABASE_URL":                "postgres://audit_writer:pw@localhost:5432/plat5?sslmode=disable",
-		"PORT":                        "4002",
-		"INTERNAL_PORT":               "4003",
-		"AUDIT_PENDING_TIMEOUT":       "5m",
+		"DATABASE_URL":                 "postgres://audit_writer:pw@localhost:5432/plat5?sslmode=disable",
+		"PORT":                         "4002",
+		"INTERNAL_PORT":                "4003",
+		"AUDIT_PENDING_TIMEOUT":        "5m",
 		"UPSTREAM_SIGNING_PUBLIC_KEYS": "gw1=" + gwKey,
 		"OPERATOR_SIGNING_PUBLIC_KEYS": "op1=" + opKey,
-		"REQUIRE_UPSTREAM_SIGNATURE":  "true",
+		"REQUIRE_UPSTREAM_SIGNATURE":   "true",
 	}))
 	if err != nil {
 		t.Fatal(err)
