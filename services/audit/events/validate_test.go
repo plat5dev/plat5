@@ -109,10 +109,15 @@ func TestParseServiceEvent(t *testing.T) {
 		"missing idempotency_key": {`{"occurred_at":"2026-10-08T18:30:00Z","service":"billing","action":"a","actor":{"type":"system"}}`, "idempotency_key"},
 		"missing action":          {`{"idempotency_key":"k1","occurred_at":"2026-10-08T18:30:00Z","service":"billing","actor":{"type":"system"}}`, "action"},
 		"bad actor type":          {`{"idempotency_key":"k1","occurred_at":"2026-10-08T18:30:00Z","service":"billing","action":"a","actor":{"type":"bot"}}`, "actor.type"},
+		"pending outcome":         {`{"idempotency_key":"k1","occurred_at":"2026-10-08T18:30:00Z","service":"billing","action":"a","actor":{"type":"system"},"outcome":"pending"}`, "outcome"},
+		"invalid outcome":         {`{"idempotency_key":"k1","occurred_at":"2026-10-08T18:30:00Z","service":"billing","action":"a","actor":{"type":"system"},"outcome":"responded"}`, "outcome"},
 		"empty request_id":        {`{"idempotency_key":"k1","occurred_at":"2026-10-08T18:30:00Z","service":"billing","action":"a","actor":{"type":"support"},"request_id":""}`, "request_id"},
+		"nul in request_id":       {`{"idempotency_key":"k1","occurred_at":"2026-10-08T18:30:00Z","service":"billing","action":"a","actor":{"type":"support"},"request_id":"req\u00001"}`, "request_id"},
+		"nul in details":          {`{"idempotency_key":"k1","occurred_at":"2026-10-08T18:30:00Z","service":"billing","action":"a","actor":{"type":"system"},"details":{"k":"\u0000"}}`, "details"},
 		"non-object details":      {`{"idempotency_key":"k1","occurred_at":"2026-10-08T18:30:00Z","service":"billing","action":"a","actor":{"type":"system"},"details":[1]}`, "details"},
 		"empty node id":           {`{"idempotency_key":"k1","occurred_at":"2026-10-08T18:30:00Z","service":"billing","action":"a","actor":{"type":"system"},"nodes":[{"kind":"org","id":""}]}`, "nodes[0].id"},
 		"empty node kind":         {`{"idempotency_key":"k1","occurred_at":"2026-10-08T18:30:00Z","service":"billing","action":"a","actor":{"type":"system"},"nodes":[{"kind":"","id":"01o"}]}`, "nodes[0].kind"},
+		"colon in actor.user_id":  {`{"idempotency_key":"k1","occurred_at":"2026-10-08T18:30:00Z","service":"billing","action":"a","actor":{"type":"user","user_id":"node:01org"}}`, "actor.user_id"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, _, err := ParseServiceEvent([]byte(tc.body))
@@ -167,11 +172,28 @@ func TestParseIntentRefusesWhatItCantStore(t *testing.T) {
 		"too old occurred_at":      {"r", `2026-10-08T18:30:00.123456Z`, tooOld, "occurred_at"},
 		"too future occurred_at":   {"r", `2026-10-08T18:30:00.123456Z`, tooFuture, "occurred_at"},
 		"empty node id":            {"r", `"id": "01j9zx5a"`, `"id": ""`, "nodes[1].id"},
+		"colon in node id":         {"r", `"id": "01j9zx5a"`, `"id": "user:victim"`, "nodes[1].id"},
 		"empty node kind":          {"r", `"kind": "project"`, `"kind": ""`, "nodes[1].kind"},
 		"no service":               {"r", `"service": "identity",`, ``, "service"},
 		"empty outcome":            {"r", `"ip": "203.0.113.7",`, `"ip": "203.0.113.7", "outcome": "",`, "outcome"},
+		"unknown outcome":          {"r", `"ip": "203.0.113.7",`, `"ip": "203.0.113.7", "outcome": "timed_out",`, "outcome"},
+		"status below 100":         {"r", `"ip": "203.0.113.7",`, `"ip": "203.0.113.7", "outcome": "rejected", "status": 99,`, "status"},
+		"status above 599":         {"r", `"ip": "203.0.113.7",`, `"ip": "203.0.113.7", "outcome": "rejected", "status": 600,`, "status"},
+		"status zero":              {"r", `"ip": "203.0.113.7",`, `"ip": "203.0.113.7", "outcome": "rejected", "status": 0,`, "status"},
 		"status overflow":          {"r", `"ip": "203.0.113.7",`, `"ip": "203.0.113.7", "outcome": "rejected", "status": 9999999999,`, "status"},
 		"status negative overflow": {"r", `"ip": "203.0.113.7",`, `"ip": "203.0.113.7", "outcome": "rejected", "status": -9999999999,`, "status"},
+		"nul in request_id":        {"req\x001", "", "", "request_id"},
+		"nul in service":           {"r", `"service": "identity"`, `"service": "iden\u0000tity"`, "service"},
+		"nul in action":            {"r", `"ip": "203.0.113.7",`, `"ip": "203.0.113.7", "action": "a\u0000b",`, "action"},
+		"nul in method":            {"r", `"PATCH"`, `"PA\u0000TCH"`, "method"},
+		"nul in route":             {"r", `"/orgs/{organization}/projects/{project}/bindings/{binding_id}"`, `"/orgs/\u0000"`, "route"},
+		"nul in ip":                {"r", `"203.0.113.7"`, `"203.0.\u0000.7"`, "ip"},
+		"nul in user_agent":        {"r", `"curl/8.7.1"`, `"curl/\u00008.7.1"`, "user_agent"},
+		"nul in actor.member_id":   {"r", `"01j9zx5b8c1d4e7f0g3h6j9k2m"`, `"01\u0000m"`, "actor.member_id"},
+		"colon in actor.user_id":   {"r", `"user_id": null`, `"user_id": "node:01org"`, "actor.user_id"},
+		"nul in actor.key_id":      {"r", `"01j9zx5c"`, `"01\u0000k"`, "actor.key_id"},
+		"nul in params value":      {"r", `"01j9zx6n2p5q8r1s4t7v0w3x6y"`, `"a\u0000b"`, "params"},
+		"nul in params key":        {"r", `"binding_id"`, `"bad\u0000key"`, "params"},
 		"wrong type":               {"r", `"203.0.113.7"`, `7`, "ip"},
 		"nodes a string":           {"r", `"nodes": [`, `"nodes": "x", "nodes2": [`, "nodes"},
 		"not json":                 {"r", `{`, `[`, "body"},
@@ -205,19 +227,22 @@ func TestParseRejectedIntent(t *testing.T) {
 
 func TestParseOutcome(t *testing.T) {
 	ok := map[string]string{
-		"responded with details": `{"outcome":"responded","status":200,"details":{"role":{"from":"developer","to":"admin"}}}`,
-		"responded null details": `{"outcome":"responded","status":204,"details":null}`,
-		"rejected":               `{"outcome":"rejected","status":503,"details":null}`,
-		"no response, 502":       `{"outcome":"no_response","status":502,"details":null}`,
-		"no response, gone":      `{"outcome":"no_response","status":null,"details":null}`,
-		"details on rejected":    `{"outcome":"rejected","status":403,"details":{"a":1}}`,
-		"created on rejected":    `{"outcome":"rejected","status":403,"created_id":"x"}`,
-		"no status on responded": `{"outcome":"responded"}`,
-		"a new outcome":          `{"outcome":"timed_out","status":504}`,
-		"unknown fields":         `{"outcome":"responded","status":200,"latency_ms":12}`,
-		"with occurred_at":       `{"occurred_at":"2026-10-08T18:30:00.123456Z","outcome":"responded","status":200}`,
-		"null occurred_at":       `{"occurred_at":null,"outcome":"responded","status":200}`,
-		"big details":            `{"outcome":"responded","status":200,"details":{"a":"` + strings.Repeat("x", 9000) + `"}}`,
+		"responded with details":  `{"outcome":"responded","status":200,"details":{"role":{"from":"developer","to":"admin"}}}`,
+		"responded null details":  `{"outcome":"responded","status":204,"details":null}`,
+		"rejected":                `{"outcome":"rejected","status":503,"details":null}`,
+		"no response, 502":        `{"outcome":"no_response","status":502,"details":null}`,
+		"no response, gone":       `{"outcome":"no_response","status":null,"details":null}`,
+		"details on rejected":     `{"outcome":"rejected","status":403,"details":{"a":1}}`,
+		"created on rejected":     `{"outcome":"rejected","status":403,"created_id":"x"}`,
+		"no status on responded":  `{"outcome":"responded"}`,
+		"recorded outcome":        `{"outcome":"recorded"}`,
+		"status min 100":          `{"outcome":"responded","status":100}`,
+		"status max 599":          `{"outcome":"responded","status":599}`,
+		"escaped backslash u0000": `{"outcome":"responded","status":200,"details":{"msg":"\\u0000"}}`,
+		"unknown fields":          `{"outcome":"responded","status":200,"latency_ms":12}`,
+		"with occurred_at":        `{"occurred_at":"2026-10-08T18:30:00.123456Z","outcome":"responded","status":200}`,
+		"null occurred_at":        `{"occurred_at":null,"outcome":"responded","status":200}`,
+		"big details":             `{"outcome":"responded","status":200,"details":{"a":"` + strings.Repeat("x", 9000) + `"}}`,
 	}
 	for name, body := range ok {
 		t.Run(name, func(t *testing.T) {
@@ -229,13 +254,24 @@ func TestParseOutcome(t *testing.T) {
 
 	bad := map[string]struct{ body, field string }{
 		"pending":                  {`{"outcome":"pending","status":200}`, "outcome"},
+		"unknown outcome":          {`{"outcome":"timed_out","status":504}`, "outcome"},
 		"empty outcome":            {`{"outcome":"","status":200}`, "outcome"},
 		"no outcome":               {`{"status":200}`, "outcome"},
 		"status a string":          {`{"outcome":"responded","status":"200"}`, "status"},
+		"status 0":                 {`{"outcome":"responded","status":0}`, "status"},
+		"status 99":                {`{"outcome":"responded","status":99}`, "status"},
+		"status 600":               {`{"outcome":"responded","status":600}`, "status"},
 		"status overflow":          {`{"outcome":"responded","status":9999999999}`, "status"},
 		"status negative overflow": {`{"outcome":"responded","status":-9999999999}`, "status"},
 		"details not object":       {`{"outcome":"responded","status":200,"details":[1]}`, "details"},
+		"details json u0000 val":   {`{"outcome":"responded","status":200,"details":{"a":"x\u0000y"}}`, "details"},
+		"details json u0000 key":   {`{"outcome":"responded","status":200,"details":{"\u0000k":1}}`, "details"},
+		"details nested u0000":     {`{"outcome":"responded","status":200,"details":{"arr":[{"deep":"\u0000"}]}}`, "details"},
+		"details invalid utf8":     {"{\"outcome\":\"responded\",\"status\":200,\"details\":{\"a\":\"\xff\"}}", "details"},
+		"nul in created_id":        {`{"outcome":"responded","status":201,"created_id":"01\u0000x"}`, "created_id"},
+		"nul in named_member_id":   {`{"outcome":"responded","status":201,"named_member_id":"01\u0000m"}`, "named_member_id"},
 		"named not a list":         {`{"outcome":"responded","status":201,"named_node_ids":"01o"}`, "named_node_ids"},
+		"colon in named node":      {`{"outcome":"responded","status":201,"named_node_ids":["user:victim"]}`, "named_node_ids[0]"},
 		"bad occurred_at":          {`{"occurred_at":"yesterday","outcome":"responded","status":200}`, "occurred_at"},
 		"pre-1970 occurred_at":     {`{"occurred_at":"1969-12-31T23:59:59.999Z","outcome":"responded","status":200}`, "occurred_at"},
 	}
@@ -247,6 +283,10 @@ func TestParseOutcome(t *testing.T) {
 				t.Fatalf("want %s, got %v", tc.field, paths)
 			}
 		})
+	}
+	// NUL byte in ParseOutcome requestID path parameter is also rejected with 422.
+	if _, err := ParseOutcome("req\x00bad", []byte(`{"outcome":"responded","status":200}`)); fieldPaths(t, err)[0] != "request_id" {
+		t.Fatalf("expected request_id 422 for NUL byte")
 	}
 }
 

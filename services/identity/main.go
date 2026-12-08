@@ -1,12 +1,14 @@
 // Command identity serves Plat5's tenancy, principal, credential, and RBAC store.
 //
-//	identity migrate     as the schema owner: migrations, then the app role's grants
-//	identity serve       as the app role: public service API and internal decision/event feeds
-//	identity healthcheck probe http://127.0.0.1:$INTERNAL_PORT/health/live
+//	identity migrate                       as the schema owner: migrations, then the app role's grants
+//	identity serve                         as the app role: public service API and internal decision/event feeds
+//	identity healthcheck [--live|--ready]  probe http://127.0.0.1:$INTERNAL_PORT/health/ready (default) or /health/live
 package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"flag"
 	"fmt"
 	"io"
@@ -14,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -70,11 +73,9 @@ func run(cmd string, args []string) error {
 
 	switch cmd {
 	case "healthcheck":
-		path := "/health/ready"
-		if len(args) == 1 && (args[0] == "--live" || args[0] == "/health/live") {
-			path = "/health/live"
-		} else if len(args) > 0 && (len(args) != 1 || (args[0] != "--ready" && args[0] != "/health/ready")) {
-			return fmt.Errorf("unexpected arguments: %v", args)
+		path, err := healthcheck.ParseArgs(args)
+		if err != nil {
+			return err
 		}
 		port, err := strconv.Atoi(cfg.InternalPort)
 		if err != nil {
@@ -93,7 +94,7 @@ func run(cmd string, args []string) error {
 			return fmt.Errorf("unexpected arguments: %v", fs.Args())
 		}
 		logger := svctelem.NewLogger(os.Stdout, slog.LevelInfo)
-		pool, err := db.Connect(ctx, cfg.DatabaseURL)
+		pool, err := db.ConnectForMigration(ctx, cfg.DatabaseURL)
 		if err != nil {
 			return fmt.Errorf("failed to connect to postgres: %w", err)
 		}
@@ -171,15 +172,16 @@ func serve(runCtx context.Context, stop context.CancelFunc, cfg config.Config) e
 	var verifier *signing.Verifier
 	if len(cfg.GatewaySigningKeys) > 0 || len(cfg.OperatorSigningKeys) > 0 {
 		verifier = signing.NewVerifier(signing.VerifierConfig{
-			CustomerKeys:      cfg.GatewaySigningKeys,
-			OperatorKeys:      cfg.OperatorSigningKeys,
-			RequireBodyDigest: true,
+			CustomerKeys:        cfg.GatewaySigningKeys,
+			OperatorKeys:        cfg.OperatorSigningKeys,
+			ExpectedAuthorities: cfg.UpstreamSigningAuthorities,
+			RequireBodyDigest:   true,
 		})
 	}
 
 	var draining atomic.Bool
-	app := newPublicApp(telem, nodeHandler, memberHandler, rbacHandler, verifier)
-	internalApp := newInternalApp(telem, pool, src, lifecycleHandler, invalidationHandler, nodeHandler, accessHandler, &draining)
+	app := newPublicApp(telem, nodeHandler, memberHandler, rbacHandler, verifier, cfg.RequireUpstreamSignature)
+	internalApp := newInternalApp(telem, pool, src, lifecycleHandler, invalidationHandler, nodeHandler, memberHandler, accessHandler, cfg.OrchestrationToken, &draining)
 
 	// Bind the internal listener first so /health/live (200), /health/ready
 	// (503 until the first snapshot loads), /metrics, and /internal/routes
@@ -306,17 +308,19 @@ func newPublicApp(
 	memberHandler *members.Handler,
 	rbacHandler *rbac.Handler,
 	verifier *signing.Verifier,
+	requireSignature bool,
 ) *fiber.App {
 	app := fiber.New(fiber.Config{
 		AppName:      "identity",
-		BodyLimit:    httpx.MaxBodyBytes,
+		BodyLimit:    httpx.PublicMaxBodyBytes,
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 30 * time.Second,
 		IdleTimeout:  120 * time.Second,
-		ErrorHandler: apierrors.FiberErrorHandler,
+		ErrorHandler: apierrors.FiberErrorHandlerWithLimit(httpx.PublicMaxBodyBytes),
 	})
 	app.Use(recover.New(recover.Config{EnableStackTrace: true}))
 	app.Use(middleware.SecurityHeaders())
+	app.Use(middleware.RequestID())
 	if telem != nil {
 		app.Use(otel.Middleware(
 			otel.WithTracerProvider(redact.HTTPServerTracerProvider(telem.TracerProvider())),
@@ -327,13 +331,36 @@ func newPublicApp(
 		app.Use(middleware.RequestLogger(telem))
 	}
 	if verifier != nil && verifier.Enabled() {
-		app.Use(fibersig.Middleware(verifier, nil))
+		app.Use(fibersig.MiddlewareWithConfig(verifier, fibersig.Config{
+			RequireSignature: requireSignature,
+		}))
 	}
 
-	nodeHandler.Mount(app)
-	memberHandler.Mount(app)
+	opOnly := fibersig.RequirePlane(verifier, requireSignature, signing.PlaneOperator)
+	nodeHandler.Mount(app, opOnly)
+	memberHandler.Mount(app, opOnly)
 	rbacHandler.Mount(app)
 	return app
+}
+
+func requireOrchestrationToken(expected string) fiber.Handler {
+	expectedSum := sha256.Sum256([]byte(expected))
+	return func(c fiber.Ctx) error {
+		auth := strings.TrimSpace(c.Get("Authorization"))
+		const prefix = "Bearer "
+		if len(auth) <= len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) {
+			c.Set("WWW-Authenticate", `Bearer realm="plat5-orchestration"`)
+			c.Set("Cache-Control", "no-store")
+			return apierrors.UnauthorizedError("missing_orchestration_token")
+		}
+		gotSum := sha256.Sum256([]byte(strings.TrimSpace(auth[len(prefix):])))
+		if subtle.ConstantTimeCompare(gotSum[:], expectedSum[:]) != 1 {
+			c.Set("WWW-Authenticate", `Bearer realm="plat5-orchestration"`)
+			c.Set("Cache-Control", "no-store")
+			return apierrors.UnauthorizedError("invalid_orchestration_token")
+		}
+		return c.Next()
+	}
 }
 
 func newInternalApp(
@@ -343,7 +370,9 @@ func newInternalApp(
 	lifecycleHandler *lifecycle.Handler,
 	invalidationHandler *lifecycle.InvalidationHandler,
 	nodeHandler *nodes.Handler,
+	memberHandler *members.Handler,
 	accessHandler *access.Handler,
+	orchestrationToken string,
 	draining *atomic.Bool,
 ) *fiber.App {
 	app := fiber.New(fiber.Config{
@@ -356,6 +385,7 @@ func newInternalApp(
 	})
 	app.Use(recover.New(recover.Config{EnableStackTrace: true}))
 	app.Use(middleware.SecurityHeaders())
+	app.Use(middleware.RequestID())
 
 	app.Get("/health/live", func(c fiber.Ctx) error {
 		return c.JSON(fiber.Map{"status": "healthy"})
@@ -413,12 +443,28 @@ func newInternalApp(
 				middleware.RequestLogger(telem),
 			)
 		}
-		middlewares = append(middlewares, requireConfig)
 		return app.Group(prefix, middlewares...)
 	}
 	internalAPI := traced("/internal")
-	accessHandler.MountInternal(internalAPI)
+
+	// Optional authenticated internal orchestration surface for trusted backend
+	// services (e.g. billing/provisioning wrappers) when ORCHESTRATION_TOKEN is set.
+	// Mounted on internalAPI before accessHandler.MountInternal so tracing/logging
+	// run once (even on unmatched routes), bearer verification runs before
+	// requireConfig, and PORT (:3000) PlaneCustomer/PlaneOperator signing is untouched.
+	if orchestrationToken != "" {
+		orch := internalAPI.Group("/orchestration", requireOrchestrationToken(orchestrationToken), requireConfig)
+		orch.Post("/roots/:kind", memberHandler.CreateRoot)
+		orch.Post("/nodes/:node_id/children/:kind", memberHandler.CreateChild)
+		orch.Delete("/nodes/:node_id", nodeHandler.Delete)
+		orch.Post("/nodes/:node_id/restore", nodeHandler.Restore)
+	}
+
+	// POST /internal/plan only queries Postgres `nodes` (never reads config).
+	// Mount it before requireConfig so control-plane can still plan/apply a
+	// rollback when identity has not yet loaded a valid snapshot.
 	nodeHandler.MountInternal(internalAPI)
-	accessHandler.MountAccess(traced("/access/v1"))
+	accessHandler.MountInternal(internalAPI.Group("", requireConfig))
+	accessHandler.MountAccess(traced("/access/v1").Group("", requireConfig))
 	return app
 }

@@ -59,7 +59,8 @@ kinds:
 | `parent` | The one kind a node sits under. Omitted for a root |
 | `path` | Required. The kind's piece of every public path: `/<collection>/{<kind name>}`, such as `/projects/{project}`. The collection has the slug shape. Plat5 joins the pieces root first, so a project's routes sit under `/orgs/{organization}/projects/{project}` |
 | `list_permission` | Required. The permission that shows a node of this kind in a list, live or deleted ([lists](../../concepts/access.md#lists)) |
-| `bind_creator` | Whether creating a node of this kind binds its creator with `creator_role` when `roles` is configured (forbidden when `authorizer` is configured without `roles`, [assigning](../../concepts/access.md#assigning)). Default `true`. On a root kind, a caller with `X-Plat5-User-Id` always gets a member in the new tree |
+| `bind_creator` | Whether creating a node of this kind binds its creator with the subtree's effective creator role (`kinds.<root>.creator_role`, falling back to top-level `creator_role`) when `roles` is configured (forbidden when `authorizer` is configured without `roles`, [assigning](../../concepts/access.md#assigning)). Default `true`. On a root kind, a caller with `X-Plat5-User-Id` always gets a member in the new tree |
+| `creator_role` | Optional, root kinds only (forbidden on child kinds and when `authorizer` is configured without `roles`). Overrides top-level `creator_role` for this root and all descendant kinds whose `bind_creator` is `true`; must be bindable at every such kind in the root's subtree |
 
 Plat5 derives no permission names from a kind: routes name theirs literally. A kind reached through another kind's permissions says so in its routes and its `list_permission`, as `environment` does above with `project:*`.
 
@@ -93,7 +94,7 @@ An example role set for `organization > project > environment`, where an environ
 | Field | Rule |
 |-------|------|
 | `roles` | Map of slug → role. At least one role |
-| `creator_role` | Required whenever `roles` is configured (forbidden when `authorizer` is configured without `roles`). What the creator of a node gets on it, where its kind binds its creator (`bind_creator`). Bindable at every kind |
+| `creator_role` | Default role bound to the creator of a node where `bind_creator` is `true` (forbidden when `authorizer` is configured without `roles`). Required whenever `roles` is configured unless every root whose subtree binds creators declares its own `kinds.<root>.creator_role`. Must be bindable at every `bind_creator: true` kind that does not inherit a per-root `kinds.<root>.creator_role` override |
 | `custom_roles` | Optional. Enables root-scoped custom roles managed through identity's API alongside predefined roles (`true`, or `{ permissions: { … } }` with catalog metadata and guardrails). Default `false`. Forbidden when `authorizer` is set |
 | `custom_roles.permissions` | Optional map of permission → metadata (`description`, `bindable_at`, `assignable`) augmenting the permission catalog derived from routes, kinds, and predefined roles |
 
@@ -308,7 +309,8 @@ Expanded in every authorization configuration (`roles` only, `authorizer` + `rol
 | `user`, for a root `K` | `<collection>` | `POST` | `/roots/K` |
 | `user` | `/user` | `GET`, `PATCH`, `DELETE` (`DELETE` has `require_jwt: true`) | `/users/{user.id}` |
 | `user` | `/user/nodes` | `GET` | `/users/{user.id}/nodes` |
-| `user` | `/user/keys` | `GET`, `POST` (`POST` has `require_jwt: true`) | `/users/{user.id}/keys` |
+| `user` | `/user/memberships` | `GET` | `/users/{user.id}/memberships` |
+| `user` | `/user/keys` | `GET`, `POST` (`require_jwt: true`) | `/users/{user.id}/keys` |
 | `user` | `/user/keys/{key_id}` | `PATCH`, `DELETE` (`require_jwt: true`) | `/users/{user.id}/keys/{key_id}` |
 | `user` | `/user/invites/redeem` | `POST` | `/users/{user.id}/invites/redeem` |
 
@@ -328,9 +330,9 @@ Expanded only when `roles` is declared (`roles` only or `authorizer` + `roles`);
 | `K`, a root | `/groups/{group_id}/members` | `GET` `<p>:bindings:read`; `POST` `<p>:bindings:write` | `/nodes/{K.id}/groups/{group_id}/members` |
 | `K`, a root | `/groups/{group_id}/members/{member_id}` | `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/groups/{group_id}/members/{member_id}` |
 
-#### Custom role & permission catalog routes (`roles`-only mode)
+#### Custom role & permission catalog routes (`roles`-only mode with `custom_roles`)
 
-Expanded only when `authorizer` is omitted (built-in RBAC):
+Expanded only when `authorizer` is omitted (built-in RBAC) **and** `custom_roles` is enabled (`custom_roles: true` or `custom_roles: { permissions: { … } }`):
 
 | Scope | Path | Methods and permissions | Upstream on identity |
 |---|---|---|---|
@@ -338,7 +340,7 @@ Expanded only when `authorizer` is omitted (built-in RBAC):
 | `K`, a root | `/roles/{role_id}` | `PATCH`, `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/roles/{role_id}` |
 | `K`, a root | `/permissions` | `GET` `<p>:bindings:read` | `/nodes/{K.id}/permissions` |
 
-Operator-oriented routes (`POST /nodes/{root_id}/members`, `GET/PATCH /nodes/{root_id}/rate-limit-tier`, `GET/POST/DELETE /users/{user_id}/idp-links`, `PATCH /users/{user_id}/status`, `POST /nodes/{node_id}/release-slug`) are intentionally not exposed in customer built-in routes; use [Plat5 Operator](https://github.com/plat5dev/operator) or declare them explicitly in a service file if needed. What each upstream does: [identity's API](../api/identity.md).
+Operator-oriented routes (`POST /nodes/{root_id}/members`, `GET/PATCH /nodes/{root_id}/rate-limit-tier`, `GET/PATCH /users/{user_id}/rate-limit-tier`, `GET/POST/DELETE /users/{user_id}/idp-links`, `PATCH /users/{user_id}/status`, `POST /nodes/{node_id}/release-slug`) are intentionally not exposed in customer built-in routes; use [Plat5 Operator](https://github.com/plat5dev/operator) or declare them explicitly in a service file if needed. What each upstream does: [identity's API](../api/identity.md).
 
 ### Audit's routes
 
@@ -360,7 +362,7 @@ A node's events include everything below it ([`reference/api/audit.md`](../api/a
 | `<p>:bindings:read` / `:write` | The node | Listing or changing who has access here, service accounts and their keys included. On a root, also listing and removing members, managing groups, custom roles, security policy, and invites to join |
 | `audit:read` | The node or an ancestor | Reading audit for the node and below |
 
-**These are defaults, not rules.** Use `permission_separator` to switch `:` to `_`, `.`, or `-`, or use `identity.overrides` / `audit.overrides` to rename permissions or drop routes via `exclude`. Identity's code depends on no permission name: lists use each kind's `list_permission` ([lists](../../concepts/access.md#lists)). Roles grant them like any permission; `*` grants all.
+**These are defaults, not rules.** Use `permission_separator` to switch `:` to `_`, `.`, or `-`, or use `identity.overrides` / `audit.overrides` to rename permissions, opt built-in `user` routes (such as `GET /user` or `GET /user/memberships`, which default to no `permissions` and fail closed for narrowed credentials) into `permissions` for scoped personal keys and JWTs, or drop routes via `exclude`. Identity's code depends on no permission name: lists use each kind's `list_permission` ([lists](../../concepts/access.md#lists)). Roles grant them like any permission; `*` grants all.
 
 > **Common gotcha:** The default starting `plat5.yml` gives the `member` role only `<p>:read` (not `<p>:bindings:read`), so calling `GET /<roots>/{root}/members`, `GET …/bindings`, or `GET …/groups` as a `member` returns **403**. Either add `<p>:bindings:read` to the role in `plat5.yml`, override the route in `identity.overrides`, or use `POST /<roots>/{root}/members/lookup` (which requires only `any_member`) for author/assignee display names.
 

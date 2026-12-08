@@ -1,0 +1,1178 @@
+{
+  "description": "Cross-language golden vectors for X-Plat5-Signature v2 (Ed25519, plane separation, authority binding, RFC 9530 SHA-256 Content-Digest).",
+  "keys": {
+    "customer_default_kid": {
+      "plane": "customer",
+      "seed_b64url": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8",
+      "public_key_b64url": "JUO5L_EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0",
+      "kid": "03396219237f75a6",
+      "default_kid": "03396219237f75a6"
+    },
+    "customer_primary": {
+      "plane": "customer",
+      "seed_b64url": "EBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8",
+      "public_key_b64url": "d3bocLkzVPKgskwj8qNsxOgOIjIYwbl5Jv3QGDlqK5s",
+      "kid": "cust-2026-01",
+      "default_kid": "0a5b67549542c9a5"
+    },
+    "operator_primary": {
+      "plane": "operator",
+      "seed_b64url": "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8",
+      "public_key_b64url": "zRSzf5VulTGU_3-3Oz2B3MVh1hp1OAlLfD4aZD7l86o",
+      "kid": "op-2026-01",
+      "default_kid": "519cae93e93ad011"
+    }
+  },
+  "content_digests": [
+    {
+      "name": "empty",
+      "expected": "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:"
+    },
+    {
+      "name": "hello",
+      "body_utf8": "hello",
+      "expected": "sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:"
+    },
+    {
+      "name": "exact_64kib",
+      "body_repeat": {
+        "byte": "a",
+        "count": 65536
+      },
+      "expected": "sha-256=:v3GLb2U768GE4UefGTW42pdNcBuJOvz0nnAfPi+fnFo=:"
+    },
+    {
+      "name": "over_64kib",
+      "body_repeat": {
+        "byte": "b",
+        "count": 65537
+      },
+      "expected": "sha-256=:AAVtTb0JgbVeRZ1bhr1UTVhxymZnh+FpktVt81jR6gc=:"
+    }
+  ],
+  "valid_cases": [
+    {
+      "name": "customer_post_with_digest_query_and_mixed_case",
+      "key": "customer_primary",
+      "plane": "customer",
+      "timestamp": 1700000000,
+      "now": 1700000030,
+      "max_skew_seconds": 60,
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "require_body_digest": true,
+      "authority": "Identity.Internal:3000",
+      "method": "post",
+      "path_and_query": "/projects/01jbx/docs/my%20doc?limit=10&sort=%2Bname",
+      "request_id": "550e8400-e29b-41d4-a716-446655440000",
+      "body_utf8": "{\"name\":\"Acme\"}",
+      "include_content_digest": true,
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        },
+        {
+          "name": "x-plat5-organization-id",
+          "value": "01jbw"
+        },
+        {
+          "name": "X-PLAT5-MEMBER-ID",
+          "value": "01jby"
+        },
+        {
+          "name": "X-Other-Header",
+          "value": "ignored"
+        }
+      ],
+      "ignored_canonical_headers": [
+        {
+          "name": "X-Plat5-Signature",
+          "value": "should-be-ignored-in-canonical"
+        }
+      ],
+      "expected_content_digest": "sha-256=:LlJJJ5LC+Uf9xa4OhOrx+cMOScsMzNnZJG8v2B5suqM=:",
+      "expected_canonical_payload": "v2\ncustomer\ncust-2026-01\n1700000000\nidentity.internal:3000\nPOST\n/projects/01jbx/docs/my%20doc?limit=10&sort=%2Bname\n550e8400-e29b-41d4-a716-446655440000\nsha-256=:LlJJJ5LC+Uf9xa4OhOrx+cMOScsMzNnZJG8v2B5suqM=:\nx-plat5-member-id:01jby\nx-plat5-organization-id:01jbw\nx-plat5-project-id:01jbx\n",
+      "expected_signature": "v2,plane=customer,kid=cust-2026-01,t=1700000000,sig=rMK1zjv8hV7MizQDg-5WTjRtpbD5GOE089eYmEu9viBFqZTPZOKJM-bc-mhBS_--G9jx7TCcJqWINoyW16UaAQ"
+    },
+    {
+      "name": "operator_post_with_digest",
+      "key": "operator_primary",
+      "plane": "operator",
+      "timestamp": 1700000100,
+      "now": 1700000105,
+      "max_skew_seconds": 60,
+      "expected_authorities": [
+        "operator-audit:5005"
+      ],
+      "require_body_digest": true,
+      "authority": "OPERATOR-AUDIT:5005",
+      "method": "POST",
+      "path_and_query": "/operator-audit-events?source=gateway",
+      "request_id": "op-req-001",
+      "body_utf8": "{\"event\":\"refund\",\"amount\":500}",
+      "include_content_digest": true,
+      "headers": [
+        {
+          "name": "X-Plat5-Operator-Id",
+          "value": "op-sub-1"
+        },
+        {
+          "name": "X-Plat5-Organization-Id",
+          "value": "01org"
+        },
+        {
+          "name": "X-Plat5-Member-Id",
+          "value": "01mem"
+        }
+      ],
+      "expected_content_digest": "sha-256=:SFOvxvEZ6F1odXTDzF5/GgSi6aqgbupRVy5v/+sxxlk=:",
+      "expected_canonical_payload": "v2\noperator\nop-2026-01\n1700000100\noperator-audit:5005\nPOST\n/operator-audit-events?source=gateway\nop-req-001\nsha-256=:SFOvxvEZ6F1odXTDzF5/GgSi6aqgbupRVy5v/+sxxlk=:\nx-plat5-member-id:01mem\nx-plat5-operator-id:op-sub-1\nx-plat5-organization-id:01org\n",
+      "expected_signature": "v2,plane=operator,kid=op-2026-01,t=1700000100,sig=5SoYGuzsx4D1emOueavNgticogfVrwwKwGF-q6ZDHxutERZJkzjd8iWSxfh3M0_wfqPkRioN8qIS6t3MVJgmDg"
+    },
+    {
+      "name": "customer_empty_body_public_route",
+      "key": "customer_primary",
+      "plane": "customer",
+      "timestamp": 1700000200,
+      "now": 1700000200,
+      "max_skew_seconds": 60,
+      "expected_authorities": [
+        "api:3000"
+      ],
+      "require_body_digest": true,
+      "authority": "api:3000",
+      "method": "GET",
+      "path_and_query": "/health",
+      "request_id": "req-health-1",
+      "include_content_digest": true,
+      "headers": [],
+      "expected_content_digest": "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:",
+      "expected_canonical_payload": "v2\ncustomer\ncust-2026-01\n1700000200\napi:3000\nGET\n/health\nreq-health-1\nsha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:\n",
+      "expected_signature": "v2,plane=customer,kid=cust-2026-01,t=1700000200,sig=lV-GNn8rYeXtDOMkG7pdZz7amjDe10SnAJ_0gL3AlNh1Tq61sng2S4xmxdjmP7DakYIergGYNNS8VOmdWHJRAQ"
+    },
+    {
+      "name": "customer_utf8_byte_order_header_sorting",
+      "key": "customer_primary",
+      "plane": "customer",
+      "timestamp": 1700000300,
+      "now": 1700000300,
+      "max_skew_seconds": 60,
+      "expected_authorities": [
+        "api.internal:3000"
+      ],
+      "require_body_digest": true,
+      "authority": "api.internal:3000",
+      "method": "POST",
+      "path_and_query": "/tags",
+      "request_id": "req-utf8-1",
+      "body_utf8": "{\"utf8\":\"café\"}",
+      "include_content_digest": true,
+      "headers": [
+        {
+          "name": "X-Plat5-Tag",
+          "value": "😀"
+        },
+        {
+          "name": "X-Plat5-Tag",
+          "value": "café"
+        },
+        {
+          "name": "X-Plat5-Tag",
+          "value": ""
+        },
+        {
+          "name": "X-Plat5-Tag",
+          "value": "cafez"
+        },
+        {
+          "name": "X-Plat5-Tag",
+          "value": "cafe"
+        },
+        {
+          "name": "X-Plat5-Member-Id",
+          "value": "01m"
+        }
+      ],
+      "expected_content_digest": "sha-256=:PXI6eZ0dm5GP6qep5+9LfkuQF5a6Bi6MU2z7lfEJvIw=:",
+      "expected_canonical_payload": "v2\ncustomer\ncust-2026-01\n1700000300\napi.internal:3000\nPOST\n/tags\nreq-utf8-1\nsha-256=:PXI6eZ0dm5GP6qep5+9LfkuQF5a6Bi6MU2z7lfEJvIw=:\nx-plat5-member-id:01m\nx-plat5-tag:cafe\nx-plat5-tag:cafez\nx-plat5-tag:café\nx-plat5-tag:\nx-plat5-tag:😀\n",
+      "expected_signature": "v2,plane=customer,kid=cust-2026-01,t=1700000300,sig=HmcRGiqhZUk8MEExZEvOrgMUWqjUcqmpgg_CWgoJPtV2PPLEc6qAkGDRSQ7MqVhXqnK2DbbNCiix6Rm9IaURDg"
+    },
+    {
+      "name": "customer_exact_64kib_body_with_digest",
+      "key": "customer_primary",
+      "plane": "customer",
+      "timestamp": 1700000400,
+      "now": 1700000400,
+      "max_skew_seconds": 60,
+      "expected_authorities": [
+        "upload.internal:3000"
+      ],
+      "require_body_digest": true,
+      "authority": "upload.internal:3000",
+      "method": "PUT",
+      "path_and_query": "/blobs/exact-64k",
+      "request_id": "req-64k",
+      "body_repeat": {
+        "byte": "a",
+        "count": 65536
+      },
+      "include_content_digest": true,
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01prj"
+        }
+      ],
+      "expected_content_digest": "sha-256=:v3GLb2U768GE4UefGTW42pdNcBuJOvz0nnAfPi+fnFo=:",
+      "expected_canonical_payload": "v2\ncustomer\ncust-2026-01\n1700000400\nupload.internal:3000\nPUT\n/blobs/exact-64k\nreq-64k\nsha-256=:v3GLb2U768GE4UefGTW42pdNcBuJOvz0nnAfPi+fnFo=:\nx-plat5-project-id:01prj\n",
+      "expected_signature": "v2,plane=customer,kid=cust-2026-01,t=1700000400,sig=FBNxXKRsiTBoY766Yk7qJIohAvpyCdnJBTflTXHdQ665PHGhqHg8ZB-PSYcBJCwa94oh5QWAVfzG3m9GrkNlBg"
+    },
+    {
+      "name": "customer_over_64kib_body_without_digest",
+      "key": "customer_primary",
+      "plane": "customer",
+      "timestamp": 1700000500,
+      "now": 1700000500,
+      "max_skew_seconds": 60,
+      "expected_authorities": [
+        "upload.internal:3000"
+      ],
+      "require_body_digest": true,
+      "authority": "upload.internal:3000",
+      "method": "PUT",
+      "path_and_query": "/blobs/stream-64k-plus-1",
+      "request_id": "req-64k-plus-1",
+      "body_repeat": {
+        "byte": "b",
+        "count": 65537
+      },
+      "include_content_digest": false,
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01prj"
+        }
+      ],
+      "expected_content_digest": "",
+      "expected_canonical_payload": "v2\ncustomer\ncust-2026-01\n1700000500\nupload.internal:3000\nPUT\n/blobs/stream-64k-plus-1\nreq-64k-plus-1\n\nx-plat5-project-id:01prj\n",
+      "expected_signature": "v2,plane=customer,kid=cust-2026-01,t=1700000500,sig=gDur76AOC9L3DcFbf-5gsvmGSHhE9ehKhk2RqkCXCx3ztbglqg_QqzuF8YVBbPnKBJ8Pwdt4WMgZaGmZVi2VCg"
+    },
+    {
+      "name": "customer_over_64kib_streamed_body_with_digest",
+      "key": "customer_primary",
+      "plane": "customer",
+      "timestamp": 1700000550,
+      "now": 1700000550,
+      "max_skew_seconds": 60,
+      "expected_authorities": [
+        "upload.internal:3000"
+      ],
+      "require_body_digest": true,
+      "authority": "upload.internal:3000",
+      "method": "PUT",
+      "path_and_query": "/blobs/stream-with-digest",
+      "request_id": "req-64k-stream-digest",
+      "body_repeat": {
+        "byte": "c",
+        "count": 65537
+      },
+      "include_content_digest": true,
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01prj"
+        }
+      ],
+      "expected_content_digest": "sha-256=:qrEut8k6ddWrUe38EgEnleaiSg/XMQFOD7rALcLJZz8=:",
+      "expected_canonical_payload": "v2\ncustomer\ncust-2026-01\n1700000550\nupload.internal:3000\nPUT\n/blobs/stream-with-digest\nreq-64k-stream-digest\nsha-256=:qrEut8k6ddWrUe38EgEnleaiSg/XMQFOD7rALcLJZz8=:\nx-plat5-project-id:01prj\n",
+      "expected_signature": "v2,plane=customer,kid=cust-2026-01,t=1700000550,sig=xyyOXB1sIGhaojG80aXKoPO8qU_UBuCSVJXKjfdErwyRg-aGL3YOStnm-MxO55qQ9b7WY0npxxZm9DqK40oeDw"
+    },
+    {
+      "name": "customer_default_derived_kid",
+      "key": "customer_default_kid",
+      "use_default_kid": true,
+      "plane": "customer",
+      "timestamp": 1700000600,
+      "now": 1700000600,
+      "max_skew_seconds": 60,
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "require_body_digest": true,
+      "authority": "identity.internal:3000",
+      "method": "GET",
+      "path_and_query": "/users/01u/keys",
+      "request_id": "req-def-kid",
+      "include_content_digest": true,
+      "headers": [
+        {
+          "name": "X-Plat5-User-Id",
+          "value": "01u"
+        }
+      ],
+      "expected_content_digest": "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:",
+      "expected_canonical_payload": "v2\ncustomer\n03396219237f75a6\n1700000600\nidentity.internal:3000\nGET\n/users/01u/keys\nreq-def-kid\nsha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:\nx-plat5-user-id:01u\n",
+      "expected_signature": "v2,plane=customer,kid=03396219237f75a6,t=1700000600,sig=3dTXHXYBxvDIgIQqopNfJRas9qwuevgs0ymZvdlAGU_WJCzdvtWSs4xlzVjyc_ja9lj10CwRx1gbf7KHiNcHAg"
+    }
+  ],
+  "invalid_cases": [
+    {
+      "name": "wrong_plane_customer_sig_when_only_operator_ring_configured",
+      "expected_error": "UNKNOWN_KEY",
+      "customer_keys": [],
+      "operator_keys": [
+        "operator_primary"
+      ],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "identity.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/items",
+      "request_id": "req-neg-1",
+      "body_utf8": "{\"a\":1}",
+      "signature_headers": [
+        "v2,plane=customer,kid=cust-2026-01,t=1700000000,sig=MXjNYI6n_1WemYcRXQnm2STzErfrvJV72G8viI1m1qxkZsu-tWdZtkcSI7V6ybT-mG2NywNLtxQ_xpBRTiG6Bg"
+      ],
+      "content_digest_headers": [
+        "sha-256=:AVq9f1zFei3ZS3WQ8ErYCEJzkF7jPsXOvq5iJ2qX+GI=:"
+      ],
+      "request_id_headers": [
+        "req-neg-1"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "wrong_plane_customer_key_presented_as_operator_plane",
+      "expected_error": "UNKNOWN_KEY",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [
+        "operator_primary"
+      ],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "identity.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/items",
+      "request_id": "req-neg-plane",
+      "body_utf8": "{\"a\":1}",
+      "signature_headers": [
+        "v2,plane=operator,kid=cust-2026-01,t=1700000000,sig=b2A_FCaLQrE3JapVSFWRwbDBBiCSZzkBThKzp682e3jV0aFNyGwo7nEIgGDStrseeNfnfa0zBnjeX5pqWUDYBA"
+      ],
+      "content_digest_headers": [
+        "sha-256=:AVq9f1zFei3ZS3WQ8ErYCEJzkF7jPsXOvq5iJ2qX+GI=:"
+      ],
+      "request_id_headers": [
+        "req-neg-plane"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "authority_mismatch",
+      "expected_error": "AUTHORITY_MISMATCH",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "evil.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/items",
+      "request_id": "req-neg-auth",
+      "body_utf8": "{\"a\":1}",
+      "signature_headers": [
+        "v2,plane=customer,kid=cust-2026-01,t=1700000000,sig=67UPGzHCwzk1b26GZog5E9RR0Zpf9gzdRVW-Mn0mOcbcLOOKPTRDVn7wNW7oY7_He4rAqjdwV_OVeY2Si9IfCw"
+      ],
+      "content_digest_headers": [
+        "sha-256=:AVq9f1zFei3ZS3WQ8ErYCEJzkF7jPsXOvq5iJ2qX+GI=:"
+      ],
+      "request_id_headers": [
+        "req-neg-auth"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "missing_digest_on_non_empty_small_body",
+      "expected_error": "MISSING_DIGEST",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "identity.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/items",
+      "request_id": "req-neg-nodig",
+      "body_utf8": "{\"a\":1}",
+      "signature_headers": [
+        "v2,plane=customer,kid=cust-2026-01,t=1700000000,sig=M2blMoU1ASRXOglzqr8XndAEH8pROPmR2xm1G9VpzTlOufG9lXgUVbsdf7kKx_EbfMgZHrnZ959c1scnATQmCw"
+      ],
+      "content_digest_headers": [],
+      "request_id_headers": [
+        "req-neg-nodig"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "missing_digest_at_exact_64kib_boundary",
+      "expected_error": "MISSING_DIGEST",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "identity.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/items",
+      "request_id": "req-neg-64k",
+      "body_repeat": {
+        "byte": "a",
+        "count": 65536
+      },
+      "signature_headers": [
+        "v2,plane=customer,kid=cust-2026-01,t=1700000000,sig=VPKE8B_8XL_VO3vIOGfjl_5bPlbkqjBaAu-cBlKZhvRd_s2vDSvTCjg138n0Ph6huLtG_UYOP90JiMcKkGwKDg"
+      ],
+      "content_digest_headers": [],
+      "request_id_headers": [
+        "req-neg-64k"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "mismatched_digest_on_over_64kib_body",
+      "expected_error": "DIGEST_MISMATCH",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "identity.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/items",
+      "request_id": "req-neg-bigdig",
+      "body_repeat": {
+        "byte": "b",
+        "count": 65537
+      },
+      "signature_headers": [
+        "v2,plane=customer,kid=cust-2026-01,t=1700000000,sig=V0jcdmKXBdp5ejO1HWK0TATGGTcimmLFOcnNkQOXyhn8T-P6CpiDNJ562hql7UA-MaMGZAbUPcMuVeQrpg55DA"
+      ],
+      "content_digest_headers": [
+        "sha-256=:/P8W1rgTC9zhENovMS4Ua1RlHYMlRCYVfCRKGYn2Ig8=:"
+      ],
+      "request_id_headers": [
+        "req-neg-bigdig"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "mismatched_digest_on_small_body",
+      "expected_error": "DIGEST_MISMATCH",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "identity.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/items",
+      "request_id": "req-neg-smldig",
+      "body_utf8": "{\"a\":1}",
+      "signature_headers": [
+        "v2,plane=customer,kid=cust-2026-01,t=1700000000,sig=f8JkVy-OvDMoHwgf7C85rPzPz46eAurhswUhU9bMrW11vor9QnkhO7be5qHDSYYj4nYmhXpocQvKCoDXiHZ_Ag"
+      ],
+      "content_digest_headers": [
+        "sha-256=:/P8W1rgTC9zhENovMS4Ua1RlHYMlRCYVfCRKGYn2Ig8=:"
+      ],
+      "request_id_headers": [
+        "req-neg-smldig"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "tampered_plat5_header",
+      "expected_error": "INVALID_SIGNATURE",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "identity.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/items",
+      "request_id": "req-neg-1",
+      "body_utf8": "{\"a\":1}",
+      "signature_headers": [
+        "v2,plane=customer,kid=cust-2026-01,t=1700000000,sig=MXjNYI6n_1WemYcRXQnm2STzErfrvJV72G8viI1m1qxkZsu-tWdZtkcSI7V6ybT-mG2NywNLtxQ_xpBRTiG6Bg"
+      ],
+      "content_digest_headers": [
+        "sha-256=:AVq9f1zFei3ZS3WQ8ErYCEJzkF7jPsXOvq5iJ2qX+GI=:"
+      ],
+      "request_id_headers": [
+        "req-neg-1"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx-tampered"
+        }
+      ]
+    },
+    {
+      "name": "tampered_method",
+      "expected_error": "INVALID_SIGNATURE",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "identity.internal:3000",
+      "method": "DELETE",
+      "path_and_query": "/projects/01jbx/items",
+      "request_id": "req-neg-1",
+      "body_utf8": "{\"a\":1}",
+      "signature_headers": [
+        "v2,plane=customer,kid=cust-2026-01,t=1700000000,sig=MXjNYI6n_1WemYcRXQnm2STzErfrvJV72G8viI1m1qxkZsu-tWdZtkcSI7V6ybT-mG2NywNLtxQ_xpBRTiG6Bg"
+      ],
+      "content_digest_headers": [
+        "sha-256=:AVq9f1zFei3ZS3WQ8ErYCEJzkF7jPsXOvq5iJ2qX+GI=:"
+      ],
+      "request_id_headers": [
+        "req-neg-1"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "tampered_path",
+      "expected_error": "INVALID_SIGNATURE",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "identity.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/admin",
+      "request_id": "req-neg-1",
+      "body_utf8": "{\"a\":1}",
+      "signature_headers": [
+        "v2,plane=customer,kid=cust-2026-01,t=1700000000,sig=MXjNYI6n_1WemYcRXQnm2STzErfrvJV72G8viI1m1qxkZsu-tWdZtkcSI7V6ybT-mG2NywNLtxQ_xpBRTiG6Bg"
+      ],
+      "content_digest_headers": [
+        "sha-256=:AVq9f1zFei3ZS3WQ8ErYCEJzkF7jPsXOvq5iJ2qX+GI=:"
+      ],
+      "request_id_headers": [
+        "req-neg-1"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "expired_timestamp_past",
+      "expected_error": "EXPIRED_SIGNATURE",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000061,
+      "authority": "identity.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/items",
+      "request_id": "req-neg-1",
+      "body_utf8": "{\"a\":1}",
+      "signature_headers": [
+        "v2,plane=customer,kid=cust-2026-01,t=1700000000,sig=MXjNYI6n_1WemYcRXQnm2STzErfrvJV72G8viI1m1qxkZsu-tWdZtkcSI7V6ybT-mG2NywNLtxQ_xpBRTiG6Bg"
+      ],
+      "content_digest_headers": [
+        "sha-256=:AVq9f1zFei3ZS3WQ8ErYCEJzkF7jPsXOvq5iJ2qX+GI=:"
+      ],
+      "request_id_headers": [
+        "req-neg-1"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "expired_timestamp_future",
+      "expected_error": "EXPIRED_SIGNATURE",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1699999939,
+      "authority": "identity.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/items",
+      "request_id": "req-neg-1",
+      "body_utf8": "{\"a\":1}",
+      "signature_headers": [
+        "v2,plane=customer,kid=cust-2026-01,t=1700000000,sig=MXjNYI6n_1WemYcRXQnm2STzErfrvJV72G8viI1m1qxkZsu-tWdZtkcSI7V6ybT-mG2NywNLtxQ_xpBRTiG6Bg"
+      ],
+      "content_digest_headers": [
+        "sha-256=:AVq9f1zFei3ZS3WQ8ErYCEJzkF7jPsXOvq5iJ2qX+GI=:"
+      ],
+      "request_id_headers": [
+        "req-neg-1"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "unknown_kid",
+      "expected_error": "UNKNOWN_KEY",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "identity.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/items",
+      "request_id": "req-neg-kid",
+      "body_utf8": "{\"a\":1}",
+      "signature_headers": [
+        "v2,plane=customer,kid=unknown-kid-99,t=1700000000,sig=S3W-8-nq9sFYgqCdWx9017kyttOvwzdkW6pNgPeMcMGrL8m7oVL-jJ2dk4xD20qHF70fOSoeeAvtuKpIidh1DA"
+      ],
+      "content_digest_headers": [
+        "sha-256=:AVq9f1zFei3ZS3WQ8ErYCEJzkF7jPsXOvq5iJ2qX+GI=:"
+      ],
+      "request_id_headers": [
+        "req-neg-kid"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "duplicate_signature_header",
+      "expected_error": "DUPLICATE_HEADER",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "identity.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/items",
+      "request_id": "req-neg-1",
+      "body_utf8": "{\"a\":1}",
+      "signature_headers": [
+        "v2,plane=customer,kid=cust-2026-01,t=1700000000,sig=MXjNYI6n_1WemYcRXQnm2STzErfrvJV72G8viI1m1qxkZsu-tWdZtkcSI7V6ybT-mG2NywNLtxQ_xpBRTiG6Bg",
+        "v2,plane=customer,kid=cust-2026-01,t=1700000000,sig=MXjNYI6n_1WemYcRXQnm2STzErfrvJV72G8viI1m1qxkZsu-tWdZtkcSI7V6ybT-mG2NywNLtxQ_xpBRTiG6Bg"
+      ],
+      "content_digest_headers": [
+        "sha-256=:AVq9f1zFei3ZS3WQ8ErYCEJzkF7jPsXOvq5iJ2qX+GI=:"
+      ],
+      "request_id_headers": [
+        "req-neg-1"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "duplicate_content_digest_header",
+      "expected_error": "DUPLICATE_HEADER",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "identity.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/items",
+      "request_id": "req-neg-1",
+      "body_utf8": "{\"a\":1}",
+      "signature_headers": [
+        "v2,plane=customer,kid=cust-2026-01,t=1700000000,sig=MXjNYI6n_1WemYcRXQnm2STzErfrvJV72G8viI1m1qxkZsu-tWdZtkcSI7V6ybT-mG2NywNLtxQ_xpBRTiG6Bg"
+      ],
+      "content_digest_headers": [
+        "sha-256=:AVq9f1zFei3ZS3WQ8ErYCEJzkF7jPsXOvq5iJ2qX+GI=:",
+        "sha-256=:AVq9f1zFei3ZS3WQ8ErYCEJzkF7jPsXOvq5iJ2qX+GI=:"
+      ],
+      "request_id_headers": [
+        "req-neg-1"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "duplicate_request_id_header",
+      "expected_error": "DUPLICATE_HEADER",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "identity.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/items",
+      "request_id": "req-neg-1",
+      "body_utf8": "{\"a\":1}",
+      "signature_headers": [
+        "v2,plane=customer,kid=cust-2026-01,t=1700000000,sig=MXjNYI6n_1WemYcRXQnm2STzErfrvJV72G8viI1m1qxkZsu-tWdZtkcSI7V6ybT-mG2NywNLtxQ_xpBRTiG6Bg"
+      ],
+      "content_digest_headers": [
+        "sha-256=:AVq9f1zFei3ZS3WQ8ErYCEJzkF7jPsXOvq5iJ2qX+GI=:"
+      ],
+      "request_id_headers": [
+        "req-neg-1",
+        "req-neg-2"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "missing_signature_header",
+      "expected_error": "MISSING_SIGNATURE",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "identity.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/items",
+      "request_id": "req-neg-1",
+      "body_utf8": "{\"a\":1}",
+      "signature_headers": [],
+      "content_digest_headers": [
+        "sha-256=:AVq9f1zFei3ZS3WQ8ErYCEJzkF7jPsXOvq5iJ2qX+GI=:"
+      ],
+      "request_id_headers": [
+        "req-neg-1"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "missing_digest_on_empty_body",
+      "expected_error": "MISSING_DIGEST",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "identity.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/action",
+      "request_id": "req-neg-empty-nodig",
+      "signature_headers": [
+        "v2,plane=customer,kid=cust-2026-01,t=1700000000,sig=iaJihzNzQc0vWuLRU49kRhOpYE8wPsvxTwjJf552Zg4juEPjJucqbW71pNvkeioveQ97Qqfqmw-n3I9Gu-w_CQ"
+      ],
+      "content_digest_headers": [],
+      "request_id_headers": [
+        "req-neg-empty-nodig"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "injected_over_64kib_body_on_empty_body_sig",
+      "expected_error": "DIGEST_MISMATCH",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "identity.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/action",
+      "request_id": "req-neg-empty-injected",
+      "body_repeat": {
+        "byte": "b",
+        "count": 65537
+      },
+      "signature_headers": [
+        "v2,plane=customer,kid=cust-2026-01,t=1700000000,sig=XnjyjfGNlm4slip_d1tSilyGHcZC9iq3s4f6j7axvEuDKr15Wp9Pqml5jxu1IXdAmYHM7ENowd21xyzlax2JBg"
+      ],
+      "content_digest_headers": [
+        "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:"
+      ],
+      "request_id_headers": [
+        "req-neg-empty-injected"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "v1_downgrade",
+      "expected_error": "INVALID_SIGNATURE",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "identity.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/items",
+      "request_id": "req-neg-1",
+      "body_utf8": "{\"a\":1}",
+      "signature_headers": [
+        "v1,plane=customer,kid=cust-2026-01,t=1700000000,sig=MXjNYI6n_1WemYcRXQnm2STzErfrvJV72G8viI1m1qxkZsu-tWdZtkcSI7V6ybT-mG2NywNLtxQ_xpBRTiG6Bg"
+      ],
+      "content_digest_headers": [
+        "sha-256=:AVq9f1zFei3ZS3WQ8ErYCEJzkF7jPsXOvq5iJ2qX+GI=:"
+      ],
+      "request_id_headers": [
+        "req-neg-1"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "malformed_timestamp_leading_plus",
+      "expected_error": "INVALID_SIGNATURE",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "identity.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/items",
+      "request_id": "req-neg-1",
+      "body_utf8": "{\"a\":1}",
+      "signature_headers": [
+        "v2,plane=customer,kid=cust-2026-01,t=+1700000000,sig=MXjNYI6n_1WemYcRXQnm2STzErfrvJV72G8viI1m1qxkZsu-tWdZtkcSI7V6ybT-mG2NywNLtxQ_xpBRTiG6Bg"
+      ],
+      "content_digest_headers": [
+        "sha-256=:AVq9f1zFei3ZS3WQ8ErYCEJzkF7jPsXOvq5iJ2qX+GI=:"
+      ],
+      "request_id_headers": [
+        "req-neg-1"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "malformed_timestamp_leading_zero",
+      "expected_error": "INVALID_SIGNATURE",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "identity.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/items",
+      "request_id": "req-neg-1",
+      "body_utf8": "{\"a\":1}",
+      "signature_headers": [
+        "v2,plane=customer,kid=cust-2026-01,t=01700000000,sig=MXjNYI6n_1WemYcRXQnm2STzErfrvJV72G8viI1m1qxkZsu-tWdZtkcSI7V6ybT-mG2NywNLtxQ_xpBRTiG6Bg"
+      ],
+      "content_digest_headers": [
+        "sha-256=:AVq9f1zFei3ZS3WQ8ErYCEJzkF7jPsXOvq5iJ2qX+GI=:"
+      ],
+      "request_id_headers": [
+        "req-neg-1"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "non_canonical_sig_base64_padding_bits",
+      "expected_error": "INVALID_SIGNATURE",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "identity.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/items",
+      "request_id": "req-neg-1",
+      "body_utf8": "{\"a\":1}",
+      "signature_headers": [
+        "v2,plane=customer,kid=cust-2026-01,t=1700000000,sig=MXjNYI6n_1WemYcRXQnm2STzErfrvJV72G8viI1m1qxkZsu-tWdZtkcSI7V6ybT-mG2NywNLtxQ_xpBRTiG6Bh"
+      ],
+      "content_digest_headers": [
+        "sha-256=:AVq9f1zFei3ZS3WQ8ErYCEJzkF7jPsXOvq5iJ2qX+GI=:"
+      ],
+      "request_id_headers": [
+        "req-neg-1"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "tampered_request_id",
+      "expected_error": "INVALID_SIGNATURE",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "identity.internal:3000",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/items",
+      "request_id": "req-neg-1-tampered",
+      "body_utf8": "{\"a\":1}",
+      "signature_headers": [
+        "v2,plane=customer,kid=cust-2026-01,t=1700000000,sig=MXjNYI6n_1WemYcRXQnm2STzErfrvJV72G8viI1m1qxkZsu-tWdZtkcSI7V6ybT-mG2NywNLtxQ_xpBRTiG6Bg"
+      ],
+      "content_digest_headers": [
+        "sha-256=:AVq9f1zFei3ZS3WQ8ErYCEJzkF7jPsXOvq5iJ2qX+GI=:"
+      ],
+      "request_id_headers": [
+        "req-neg-1-tampered"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    },
+    {
+      "name": "tampered_authority_among_allowlisted",
+      "expected_error": "INVALID_SIGNATURE",
+      "customer_keys": [
+        "customer_primary"
+      ],
+      "operator_keys": [],
+      "expected_authorities": [
+        "identity.internal:3000",
+        "audit.internal:3002"
+      ],
+      "max_skew_seconds": 60,
+      "require_body_digest": true,
+      "now": 1700000000,
+      "authority": "audit.internal:3002",
+      "method": "POST",
+      "path_and_query": "/projects/01jbx/items",
+      "request_id": "req-neg-1",
+      "body_utf8": "{\"a\":1}",
+      "signature_headers": [
+        "v2,plane=customer,kid=cust-2026-01,t=1700000000,sig=MXjNYI6n_1WemYcRXQnm2STzErfrvJV72G8viI1m1qxkZsu-tWdZtkcSI7V6ybT-mG2NywNLtxQ_xpBRTiG6Bg"
+      ],
+      "content_digest_headers": [
+        "sha-256=:AVq9f1zFei3ZS3WQ8ErYCEJzkF7jPsXOvq5iJ2qX+GI=:"
+      ],
+      "request_id_headers": [
+        "req-neg-1"
+      ],
+      "headers": [
+        {
+          "name": "X-Plat5-Project-Id",
+          "value": "01jbx"
+        }
+      ]
+    }
+  ]
+}

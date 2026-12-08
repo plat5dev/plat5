@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	apierrors "github.com/plat5dev/plat5/identity/errors"
+	"github.com/plat5dev/plat5/identity/internal/httpx"
 	"github.com/plat5dev/plat5/identity/internal/testdb"
 	"github.com/plat5dev/plat5/internal/svc/feedhead"
 )
@@ -255,12 +256,13 @@ func TestAfterPastHeadAndTimelineMismatch(t *testing.T) {
 	}
 	app := testApp(NewHandler(store, time.Hour))
 
-	// Same timeline, ahead of head -> 409 CURSOR_AHEAD.
+	// Same timeline, ahead of head -> 409 CURSOR_AHEAD with reason=ahead details.
 	ahead := feedhead.Cursor{Timeline: head.Timeline, Xid: head.Xid + 100, Seq: head.Seq + 1}
 	start := time.Now()
 	status, body := get(t, app, "?after="+ahead.String())
 	e, _ := body["error"].(map[string]any)
-	if status != 409 || e["code"] != "CURSOR_AHEAD" || time.Since(start) > time.Second {
+	aheadDetails, _ := e["details"].(map[string]any)
+	if status != 409 || e["code"] != "CURSOR_AHEAD" || aheadDetails["reason"] != "ahead" || time.Since(start) > time.Second {
 		t.Fatalf("ahead: status %d after %v: %v", status, time.Since(start), body)
 	}
 
@@ -372,5 +374,134 @@ func TestPostgresDownIs503(t *testing.T) {
 		if status != 503 || e["code"] != "SERVICE_UNAVAILABLE" {
 			t.Fatalf("%q: %d %v", query, status, body)
 		}
+	}
+}
+
+func TestResponseSerializesCreatorMemberID(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	parent := n1
+	evWithCreator := NodeCreatedEvent("organization", n1, n1, nil, m1)
+	evWithCreator.Cursor = feedhead.Cursor{Timeline: "tl", Xid: 1, Seq: 1}
+	evWithCreator.OccurredAt = now
+
+	evWithoutCreator := NodeCreatedEvent("project", n2, n1, &parent, "")
+	evWithoutCreator.Cursor = feedhead.Cursor{Timeline: "tl", Xid: 1, Seq: 2}
+	evWithoutCreator.OccurredAt = now
+
+	evDeleted := NodeEvent(TypeNodeDeleted, "project", n2, n1, &parent)
+	evDeleted.Cursor = feedhead.Cursor{Timeline: "tl", Xid: 1, Seq: 3}
+	evDeleted.OccurredAt = now
+
+	raw, err := json.Marshal(response([]*Event{&evWithCreator, &evWithoutCreator, &evDeleted}, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatal(err)
+	}
+	events := body["events"].([]any)
+	e0 := events[0].(map[string]any)
+	if e0["creator_member_id"] != m1 {
+		t.Fatalf("expected creator_member_id=%q on node.created, got %v", m1, e0)
+	}
+	e1 := events[1].(map[string]any)
+	if _, has := e1["creator_member_id"]; has {
+		t.Fatalf("empty creator_member_id should be omitted, got %v", e1)
+	}
+	e2 := events[2].(map[string]any)
+	if _, has := e2["creator_member_id"]; has {
+		t.Fatalf("node.deleted should omit creator_member_id, got %v", e2)
+	}
+}
+
+func TestResponseSerializesRequestID(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	reqID := "req-corr-42"
+	emptyReqID := ""
+
+	evWithReq := UserCreated(u1)
+	evWithReq.Cursor = feedhead.Cursor{Timeline: "tl", Xid: 1, Seq: 1}
+	evWithReq.OccurredAt = now
+	evWithReq.RequestID = &reqID
+
+	evEmptyReq := UserSuspended(u1)
+	evEmptyReq.Cursor = feedhead.Cursor{Timeline: "tl", Xid: 1, Seq: 2}
+	evEmptyReq.OccurredAt = now
+	evEmptyReq.RequestID = &emptyReqID
+
+	evNilReq := UserDeleted(u1)
+	evNilReq.Cursor = feedhead.Cursor{Timeline: "tl", Xid: 1, Seq: 3}
+	evNilReq.OccurredAt = now
+
+	raw, err := json.Marshal(response([]*Event{&evWithReq, &evEmptyReq, &evNilReq}, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatal(err)
+	}
+	events := body["events"].([]any)
+	if events[0].(map[string]any)["request_id"] != "req-corr-42" {
+		t.Fatalf("expected request_id=req-corr-42, got %v", events[0])
+	}
+	if _, has := events[1].(map[string]any)["request_id"]; has {
+		t.Fatalf("empty request_id should be omitted, got %v", events[1])
+	}
+	if _, has := events[2].(map[string]any)["request_id"]; has {
+		t.Fatalf("nil request_id should be omitted, got %v", events[2])
+	}
+}
+
+func TestRecordCommitCapturesContextRequestID(t *testing.T) {
+	pool := testdb.Pool(t, "identity_test_lifecycle")
+	ctx := httpx.WithRequestID(context.Background(), "req-ctx-99")
+
+	// Single-event commit captures context request_id.
+	tx1, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RecordCommit(ctx, tx1, []Event{UserCreated(u1)}, nil); err != nil {
+		_ = tx1.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := tx1.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Multi-event batch commit captures context request_id, while background commit leaves it NULL.
+	tx2, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RecordCommit(ctx, tx2, []Event{UserSuspended(u1), UserReactivated(u1)}, nil); err != nil {
+		_ = tx2.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := tx2.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	record(t, pool, UserDeleted(u1))
+
+	store := NewStore(pool)
+	waitHeadSeq(t, store, 4)
+	app := testApp(NewHandler(store, time.Second))
+	status, body := get(t, app, "")
+	if status != 200 {
+		t.Fatalf("status=%d body=%v", status, body)
+	}
+	events := body["events"].([]any)
+	if len(events) != 4 {
+		t.Fatalf("got %d events, want 4", len(events))
+	}
+	for i := range 3 {
+		if got := events[i].(map[string]any)["request_id"]; got != "req-ctx-99" {
+			t.Fatalf("event %d request_id = %v, want req-ctx-99", i, got)
+		}
+	}
+	if _, has := events[3].(map[string]any)["request_id"]; has {
+		t.Fatalf("background event without request_id should omit field, got %v", events[3])
 	}
 }

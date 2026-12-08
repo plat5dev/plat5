@@ -171,3 +171,206 @@ func TestPlanDiffsBlindSpotsAndErrorInterface(t *testing.T) {
 		t.Fatalf("expected blocked kind *plan.RefusedError, got %v", err)
 	}
 }
+
+func findChange(p *plan.Plan, what plan.PlanWhat, name string) *plan.Change {
+	for i := range p.Changes {
+		if p.Changes[i].What == what && p.Changes[i].Name == name {
+			return &p.Changes[i]
+		}
+	}
+	return nil
+}
+
+func hasWarning(p *plan.Plan, code string) bool {
+	for _, w := range p.Warnings {
+		if w.Code == code {
+			return true
+		}
+	}
+	return false
+}
+
+func TestPlanGuardPolicyClaimsRemoval(t *testing.T) {
+	fBase := baseFlat()
+	sEmpty := mustServed(t, fBase)
+
+	fTwo := baseFlat()
+	fTwo["policy_claims"] = []any{"amr", "idp_connection"}
+	sTwo := mustServed(t, fTwo)
+
+	fOne := baseFlat()
+	fOne["policy_claims"] = []any{"idp_connection"}
+	sOne := mustServed(t, fOne)
+
+	// 1. Adding policy_claims does NOT call PlanCounts and emits no destructive warning.
+	called := false
+	failIfCalled := countsFunc(func(context.Context, plan.CountsRequest, string) (plan.CountsResponse, error) {
+		called = true
+		return plan.CountsResponse{}, errors.New("should not be called")
+	})
+	pAdd, err := plan.MakePlan(context.Background(), 1, sEmpty, sTwo, failIfCalled, "req-add")
+	if err != nil {
+		t.Fatalf("additive policy_claims failed: %v", err)
+	}
+	if called {
+		t.Fatal("PlanCounts should not be called when only adding policy_claims")
+	}
+	ch := findChange(pAdd, plan.WhatSetting, "policy_claims")
+	if ch == nil || ch.Op != plan.OpChange || ch.Destructive || ch.Blocked != nil || len(pAdd.Warnings) != 0 {
+		t.Fatalf("expected non-destructive additive policy_claims change, got change=%+v warnings=%+v", ch, pAdd.Warnings)
+	}
+
+	// 2. Removing a claim with 0 live referencing roots emits destructive warning but does not block.
+	var gotReq plan.CountsRequest
+	zeroCounts := countsFunc(func(_ context.Context, req plan.CountsRequest, _ string) (plan.CountsResponse, error) {
+		gotReq = req
+		return plan.CountsResponse{
+			Kinds:        map[string]plan.KindCount{},
+			PolicyClaims: map[string]plan.KindCount{"amr": {Nodes: 0, Sample: []string{}}},
+		}, nil
+	})
+	pUnblocked, err := plan.ApplyPlan(context.Background(), 2, sTwo, sOne, &plan.Expect{Revision: 2}, zeroCounts, "req-rm-ok")
+	if err != nil {
+		t.Fatalf("unblocked removal should apply: %v", err)
+	}
+	if len(gotReq.PolicyClaims) != 1 || gotReq.PolicyClaims[0] != "amr" {
+		t.Fatalf("expected PlanCounts request for [amr], got %+v", gotReq)
+	}
+	ch = findChange(pUnblocked, plan.WhatSetting, "policy_claims")
+	if ch == nil || !ch.Destructive || ch.Warning == "" || ch.Blocked != nil || !hasWarning(pUnblocked, plan.WarningPolicyClaimsRemoved) {
+		t.Fatalf("expected destructive warning on policy_claims removal, got change=%+v warnings=%+v", ch, pUnblocked.Warnings)
+	}
+
+	// 3. Removing a claim referenced by live root security policies blocks MakePlan and refuses ApplyPlan.
+	inUseCounts := countsFunc(func(_ context.Context, req plan.CountsRequest, _ string) (plan.CountsResponse, error) {
+		return plan.CountsResponse{
+			Kinds: map[string]plan.KindCount{},
+			PolicyClaims: map[string]plan.KindCount{
+				"amr": {Nodes: 2, Sample: []string{"01ROOTA", "01ROOTB"}},
+			},
+		}, nil
+	})
+	pBlocked, err := plan.MakePlan(context.Background(), 2, sTwo, sOne, inUseCounts, "req-rm-blocked")
+	if err != nil {
+		t.Fatalf("MakePlan failed: %v", err)
+	}
+	ch = findChange(pBlocked, plan.WhatSetting, "policy_claims")
+	if ch == nil || !ch.Destructive || ch.Blocked == nil || ch.Blocked.Reason != plan.ReasonPolicyClaimInUse ||
+		ch.Blocked.InTheWay.Nodes != 2 || len(ch.Blocked.InTheWay.Sample) != 2 || pBlocked.Summary.Blocked != 1 {
+		t.Fatalf("expected blocked policy_claims change, got change=%+v summary=%+v", ch, pBlocked.Summary)
+	}
+	_, err = plan.ApplyPlan(context.Background(), 2, sTwo, sOne, &plan.Expect{Revision: 2}, inUseCounts, "req-rm-blocked-apply")
+	var refused *plan.RefusedError
+	if !errors.As(err, &refused) || refused.Kind != plan.RefusedInvalid || len(refused.Fields) != 1 || refused.Fields[0].Path != "policy_claims" {
+		t.Fatalf("expected blocked policy_claims RefusedInvalid, got %v", err)
+	}
+
+	// 4. PlanCounts failure fails closed with RefusedCountsUnavailable.
+	errCounts := countsFunc(func(context.Context, plan.CountsRequest, string) (plan.CountsResponse, error) {
+		return plan.CountsResponse{}, errors.New("identity down")
+	})
+	_, err = plan.MakePlan(context.Background(), 2, sTwo, sEmpty, errCounts, "req-rm-err")
+	if !errors.As(err, &refused) || refused.Kind != plan.RefusedCountsUnavailable {
+		t.Fatalf("expected RefusedCountsUnavailable, got %v", err)
+	}
+}
+
+func TestPlanGuardPermissionSeparatorChange(t *testing.T) {
+	fColon := baseFlat()
+	sColon := mustServed(t, fColon)
+
+	fDot := baseFlat()
+	fDot["permission_separator"] = "."
+	sDot := mustServed(t, fDot)
+
+	// Initial apply with custom separator is NOT destructive.
+	pInit, err := plan.MakePlan(context.Background(), 0, nil, sDot, plan.NoCounts{}, "req-init")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chInit := findChange(pInit, plan.WhatSetting, "permission_separator")
+	if chInit == nil || chInit.Op != plan.OpAdd || chInit.Destructive || hasWarning(pInit, plan.WarningPermissionSeparatorChange) {
+		t.Fatalf("initial permission_separator should be non-destructive add, got change=%+v warnings=%+v", chInit, pInit.Warnings)
+	}
+
+	// Changing separator between revisions emits destructive warning.
+	pChange, err := plan.MakePlan(context.Background(), 1, sColon, sDot, plan.NoCounts{}, "req-sep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := findChange(pChange, plan.WhatSetting, "permission_separator")
+	if ch == nil || ch.Op != plan.OpChange || !ch.Destructive || ch.Warning == "" || !hasWarning(pChange, plan.WarningPermissionSeparatorChange) {
+		t.Fatalf("expected destructive permission_separator change, got change=%+v warnings=%+v", ch, pChange.Warnings)
+	}
+}
+
+func TestPlanGuardAuthzModeSwitches(t *testing.T) {
+	rbacFlat := baseFlat()
+	sRBAC := mustServed(t, rbacFlat)
+
+	extRolesFlat := baseFlat()
+	extRolesFlat["authorizer"] = map[string]any{"mode": "authzen", "roles_property": "roles"}
+	for _, r := range extRolesFlat["roles"].(map[string]any) {
+		delete(r.(map[string]any), "permissions")
+	}
+	sExtRoles := mustServed(t, extRolesFlat)
+
+	extFlat := baseFlat()
+	delete(extFlat, "roles")
+	delete(extFlat, "creator_role")
+	delete(extFlat["kinds"].(map[string]any)["project"].(map[string]any), "bind_creator")
+	extFlat["authorizer"] = map[string]any{"mode": "authzen"}
+	sExt := mustServed(t, extFlat)
+
+	// Initial apply in RBAC emits no authz_mode setting line or warning; initial apply in external is non-destructive add.
+	pInitRBAC, err := plan.MakePlan(context.Background(), 0, nil, sRBAC, plan.NoCounts{}, "init-rbac")
+	if err != nil || findChange(pInitRBAC, plan.WhatSetting, "authz_mode") != nil || hasWarning(pInitRBAC, plan.WarningAuthzModeSwitch) {
+		t.Fatalf("initial RBAC should omit authz_mode warning, got err=%v changes=%+v warnings=%+v", err, pInitRBAC.Changes, pInitRBAC.Warnings)
+	}
+	pInitExt, err := plan.MakePlan(context.Background(), 0, nil, sExt, plan.NoCounts{}, "init-ext")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ch := findChange(pInitExt, plan.WhatSetting, "authz_mode"); ch == nil || ch.Op != plan.OpAdd || ch.Destructive || hasWarning(pInitExt, plan.WarningAuthzModeSwitch) {
+		t.Fatalf("initial external should be non-destructive add, got change=%+v warnings=%+v", ch, pInitExt.Warnings)
+	}
+
+	// All 6 directed authz_mode transitions emit destructive setting change + warning.
+	modes := []struct {
+		name   string
+		served *config.Served
+	}{
+		{config.AuthzModeRBAC, sRBAC},
+		{config.AuthzModeExternalWithRoles, sExtRoles},
+		{config.AuthzModeExternal, sExt},
+	}
+	for _, from := range modes {
+		for _, to := range modes {
+			if from.name == to.name {
+				continue
+			}
+			p, err := plan.MakePlan(context.Background(), 1, from.served, to.served, plan.NoCounts{}, from.name+"->"+to.name)
+			if err != nil {
+				t.Fatalf("%s->%s: %v", from.name, to.name, err)
+			}
+			ch := findChange(p, plan.WhatSetting, "authz_mode")
+			if ch == nil || ch.Op != plan.OpChange || !ch.Destructive || ch.Warning == "" || !hasWarning(p, plan.WarningAuthzModeSwitch) {
+				t.Fatalf("%s->%s: expected destructive authz_mode switch warning, got change=%+v warnings=%+v", from.name, to.name, ch, p.Warnings)
+			}
+		}
+	}
+
+	// Legacy served revision missing explicit authz_mode still infers rbac and detects switch to external.
+	legacyRBAC := &config.Served{
+		Gateway:  map[string]any{"kinds": sRBAC.Gateway["kinds"], "services": sRBAC.Gateway["services"], "rate_limits": sRBAC.Gateway["rate_limits"], "defaults": sRBAC.Gateway["defaults"]},
+		Identity: map[string]any{"kinds": sRBAC.Identity["kinds"], "roles": sRBAC.Identity["roles"], "deletion_grace": sRBAC.Identity["deletion_grace"]},
+		Services: sRBAC.Services,
+	}
+	pLegacy, err := plan.MakePlan(context.Background(), 1, legacyRBAC, sExt, plan.NoCounts{}, "legacy->ext")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ch := findChange(pLegacy, plan.WhatSetting, "authz_mode"); ch == nil || !ch.Destructive || !hasWarning(pLegacy, plan.WarningAuthzModeSwitch) {
+		t.Fatalf("legacy rbac -> external should emit authz_mode switch warning, got change=%+v warnings=%+v", ch, pLegacy.Warnings)
+	}
+}

@@ -1870,6 +1870,7 @@ impl crate::authorizer::Authorizer for FakePdp {
 
 fn authorizer_snapshot() -> Snapshot {
     let mut feed = fixture("catalog/gateway-feed.json");
+    feed["authz_mode"] = json!("external_with_roles");
     feed["authorizer"] = json!({
         "mode": "authzen"
     });
@@ -1879,6 +1880,7 @@ fn authorizer_snapshot() -> Snapshot {
         cache_ttl: std::time::Duration::ZERO,
         negative_cache_ttl: std::time::Duration::ZERO,
         token: None,
+        auth_scheme: crate::authorizer::DEFAULT_AUTHORIZER_AUTH_SCHEME.into(),
         roles_property: None,
         require_roles: false,
     };
@@ -1978,6 +1980,7 @@ async fn authzen_delegates_record_and_kind_resources_and_skips_any_member() {
         IP,
         Ok(jwt()),
         &mut cred,
+        snapshot.authz_mode,
         snapshot.authorizer.as_ref(),
         "r1",
     )
@@ -1999,6 +2002,7 @@ async fn authzen_delegates_record_and_kind_resources_and_skips_any_member() {
         IP,
         Ok(jwt()),
         &mut RequestCredential::default(),
+        snapshot.authz_mode,
         snapshot.authorizer.as_ref(),
         "r2",
     )
@@ -2015,6 +2019,7 @@ async fn authzen_delegates_record_and_kind_resources_and_skips_any_member() {
         IP,
         Ok(jwt()),
         &mut RequestCredential::default(),
+        snapshot.authz_mode,
         snapshot.authorizer.as_ref(),
         "r3",
     )
@@ -2041,6 +2046,7 @@ async fn credential_permissions_cannot_be_widened_by_pdp_or_rbac() {
             IP,
             Ok(jwt()),
             &mut RequestCredential::default(),
+            snapshot.authz_mode,
             snapshot.authorizer.as_ref(),
             "r4",
         )
@@ -2062,6 +2068,7 @@ async fn credential_permissions_cannot_be_widened_by_pdp_or_rbac() {
                 IP,
                 Ok(jwt()),
                 &mut RequestCredential::default(),
+                snapshot.authz_mode,
                 snapshot.authorizer.as_ref(),
                 "r4b",
             )
@@ -2076,6 +2083,7 @@ async fn credential_permissions_cannot_be_widened_by_pdp_or_rbac() {
                 IP,
                 Ok(jwt()),
                 &mut RequestCredential::default(),
+                AuthzMode::Rbac,
                 None,
                 "r4c",
             )
@@ -2094,6 +2102,7 @@ async fn credential_permissions_cannot_be_widened_by_pdp_or_rbac() {
             IP,
             Ok(jwt()),
             &mut RequestCredential::default(),
+            AuthzMode::Rbac,
             None,
             "r4d",
         )
@@ -2105,6 +2114,7 @@ async fn credential_permissions_cannot_be_widened_by_pdp_or_rbac() {
             IP,
             Ok(jwt()),
             &mut RequestCredential::default(),
+            AuthzMode::Rbac,
             None,
             "r4e",
         )
@@ -2126,6 +2136,7 @@ async fn authzen_fails_closed_503_without_counting_ip_refusals() {
             IP,
             Ok(jwt()),
             &mut RequestCredential::default(),
+            snapshot.authz_mode,
             snapshot.authorizer.as_ref(),
             "r5",
         )
@@ -2154,6 +2165,7 @@ async fn route_checks_batch_authzen_and_protect_rate_limit_buckets() {
         .check_routes_with_authorizer(
             &snapshot.routes,
             &snapshot.default_policies,
+            snapshot.authz_mode,
             snapshot.authorizer.as_ref(),
             &key_credential(),
             &checks(&[
@@ -2185,6 +2197,7 @@ async fn route_checks_batch_authzen_and_protect_rate_limit_buckets() {
         .check_routes_with_authorizer(
             &snapshot.routes,
             &snapshot.default_policies,
+            snapshot.authz_mode,
             snapshot.authorizer.as_ref(),
             &AdmitCredential::Credential("bogus-attacker-token".into()),
             &checks(&[("GET", "/orgs/acme/projects/web/docs/doc-1")]),
@@ -2220,6 +2233,7 @@ async fn route_checks_batch_authzen_and_protect_rate_limit_buckets() {
         .check_routes_with_authorizer(
             &snapshot.routes,
             &tight,
+            snapshot.authz_mode,
             snapshot.authorizer.as_ref(),
             &jwt_credential(),
             &checks(&[("GET", "/orgs/acme/projects/web/docs/doc-1")]),
@@ -2234,6 +2248,7 @@ async fn route_checks_batch_authzen_and_protect_rate_limit_buckets() {
         .check_routes_with_authorizer(
             &snapshot.routes,
             &tight,
+            snapshot.authz_mode,
             snapshot.authorizer.as_ref(),
             &jwt_credential(),
             &checks(&[
@@ -2260,6 +2275,7 @@ async fn route_checks_batch_authzen_and_protect_rate_limit_buckets() {
         .check_routes_with_authorizer(
             &snapshot.routes,
             &tight,
+            snapshot.authz_mode,
             snapshot.authorizer.as_ref(),
             &key_credential(),
             &checks(&[("GET", "/orgs/acme/projects/web/docs/doc-1")]),
@@ -2275,6 +2291,7 @@ async fn route_checks_batch_authzen_and_protect_rate_limit_buckets() {
         .check_routes_with_authorizer(
             &snapshot.routes,
             &tight,
+            snapshot.authz_mode,
             snapshot.authorizer.as_ref(),
             &key_credential(),
             &checks(&[
@@ -2293,70 +2310,89 @@ async fn route_checks_batch_authzen_and_protect_rate_limit_buckets() {
 }
 
 #[tokio::test]
-async fn narrowed_credential_refused_on_mutating_any_member_and_gated_on_member_directory() {
+async fn narrowed_credential_fails_closed_on_any_member_except_child_listing() {
     let extra = json!({
         "custom": {
             "url": "http://custom:3000",
             "timeouts": { "connect": "2s", "read": "30s" },
             "max_body_bytes": 1024,
-            "routes": [{
-                "path": "/orgs/{organization}/ping",
-                "method": "POST",
-                "scope": "organization",
-                "upstream": "/nodes/{organization.id}/ping",
-                "permissions": "any_member",
-                "rate_limit": [],
-                "audit": false,
-                "allow_deleted": false
-            }]
+            "routes": [
+                {
+                    "path": "/orgs/{organization}/ping",
+                    "method": "GET",
+                    "scope": "organization",
+                    "upstream": "/nodes/{organization.id}/ping",
+                    "permissions": "any_member",
+                    "rate_limit": [],
+                    "audit": false,
+                    "allow_deleted": false
+                },
+                {
+                    "path": "/orgs/{organization}/ping",
+                    "method": "POST",
+                    "scope": "organization",
+                    "upstream": "/nodes/{organization.id}/ping",
+                    "permissions": "any_member",
+                    "rate_limit": [],
+                    "audit": false,
+                    "allow_deleted": false
+                }
+            ]
         }
     });
     let snapshot = snapshot_with(extra, json!({}));
+    let get_ping = find(&snapshot, "GET", "/orgs/acme/ping");
     let post_ping = find(&snapshot, "POST", "/orgs/acme/ping");
     let get_membership = find(&snapshot, "GET", "/orgs/acme/membership");
+    let get_roles = find(&snapshot, "GET", "/orgs/acme/roles");
+    let get_projects = find(&snapshot, "GET", "/orgs/acme/projects");
     let lookup_members = find(&snapshot, "POST", "/orgs/acme/members/lookup");
     let get_member = find(&snapshot, "GET", "/orgs/acme/members/01m1");
 
-    // 1. Unnarrowed credential passes mutating any_member and member-directory routes.
+    // 1. Unnarrowed credential passes every any_member route.
     let p_full = rbac_pipeline(org(&[]));
-    assert!(p_full
-        .decide(&post_ping, IP, Ok(key()), &mut RequestCredential::default())
-        .await
-        .is_ok());
-    assert!(p_full
-        .decide(
-            &lookup_members,
-            IP,
-            Ok(key()),
-            &mut RequestCredential::default()
-        )
-        .await
-        .is_ok());
-    assert!(p_full
-        .decide(
-            &get_member,
-            IP,
-            Ok(key()),
-            &mut RequestCredential::default()
-        )
-        .await
-        .is_ok());
+    for route in [
+        &get_ping,
+        &post_ping,
+        &get_membership,
+        &get_roles,
+        &get_projects,
+        &lookup_members,
+        &get_member,
+    ] {
+        assert!(
+            p_full
+                .decide(route, IP, Ok(key()), &mut RequestCredential::default())
+                .await
+                .is_ok(),
+            "unnarrowed credential should pass {}",
+            route.route.path
+        );
+    }
 
-    // 2. Narrowed credential without organization:read is refused on mutating any_member
-    // and member-directory routes, while read any_member (`GET /membership`) still works.
+    // 2. Narrowed credential holding `project:read` passes child listing
+    // (`GET /orgs/acme/projects`, matching project's list_permission), and fails
+    // closed on every other any_member route (read or mutating, built-in or custom).
     let mut narrowed_proj = org(&["*"]);
     narrowed_proj.credential_permissions = Some(vec!["project:read".into()]);
     let p_narrowed = rbac_pipeline(narrowed_proj.clone());
     assert!(p_narrowed
         .decide(
-            &get_membership,
+            &get_projects,
             IP,
             Ok(key()),
             &mut RequestCredential::default()
         )
         .await
         .is_ok());
-    for route in [&post_ping, &lookup_members, &get_member] {
+    for route in [
+        &get_ping,
+        &post_ping,
+        &get_membership,
+        &get_roles,
+        &lookup_members,
+        &get_member,
+    ] {
         let err = p_narrowed
             .decide(route, IP, Ok(key()), &mut RequestCredential::default())
             .await
@@ -2372,7 +2408,10 @@ async fn narrowed_credential_refused_on_mutating_any_member_and_gated_on_member_
             &snapshot,
             &key_credential(),
             &[
+                ("GET", "/orgs/acme/projects"),
                 ("GET", "/orgs/acme/membership"),
+                ("GET", "/orgs/acme/roles"),
+                ("GET", "/orgs/acme/ping"),
                 ("POST", "/orgs/acme/ping"),
                 ("POST", "/orgs/acme/members/lookup"),
                 ("GET", "/orgs/acme/members/01m1"),
@@ -2380,40 +2419,33 @@ async fn narrowed_credential_refused_on_mutating_any_member_and_gated_on_member_
         )
         .await
         .unwrap(),
-        vec![true, false, false, false]
+        vec![true, false, false, false, false, false, false]
     );
 
-    // 3. Narrowed credential holding `organization:read` passes member-directory routes,
-    // while still being refused on mutating `any_member` routes.
+    // 3. Narrowed credential holding only `organization:read` is denied on child
+    // listing (lacks project:read) AND on member-directory / membership / roles routes.
     let mut narrowed_org = org(&["*"]);
     narrowed_org.credential_permissions = Some(vec!["organization:read".into()]);
     let p_org = rbac_pipeline(narrowed_org.clone());
-    assert!(p_org
-        .decide(
-            &lookup_members,
-            IP,
-            Ok(key()),
-            &mut RequestCredential::default()
-        )
-        .await
-        .is_ok());
-    assert!(p_org
-        .decide(
-            &get_member,
-            IP,
-            Ok(key()),
-            &mut RequestCredential::default()
-        )
-        .await
-        .is_ok());
-    assert_eq!(
-        p_org
-            .decide(&post_ping, IP, Ok(key()), &mut RequestCredential::default())
-            .await
-            .unwrap_err()
-            .rejection,
-        Rejection::Denied
-    );
+    for route in [
+        &get_projects,
+        &get_membership,
+        &get_roles,
+        &post_ping,
+        &lookup_members,
+        &get_member,
+    ] {
+        assert_eq!(
+            p_org
+                .decide(route, IP, Ok(key()), &mut RequestCredential::default())
+                .await
+                .unwrap_err()
+                .rejection,
+            Rejection::Denied,
+            "{}",
+            route.route.path
+        );
+    }
     let (p_checks_org, _) = checks_pipeline(ByChain::with(&[("acme", narrowed_org)]), AUTH_FAILURE);
     assert_eq!(
         run_checks(
@@ -2421,6 +2453,7 @@ async fn narrowed_credential_refused_on_mutating_any_member_and_gated_on_member_
             &snapshot,
             &key_credential(),
             &[
+                ("GET", "/orgs/acme/projects"),
                 ("POST", "/orgs/acme/ping"),
                 ("POST", "/orgs/acme/members/lookup"),
                 ("GET", "/orgs/acme/members/01m1"),
@@ -2428,47 +2461,95 @@ async fn narrowed_credential_refused_on_mutating_any_member_and_gated_on_member_
         )
         .await
         .unwrap(),
-        vec![false, true, true]
+        vec![false, false, false, false]
     );
 }
 
 #[tokio::test]
-async fn forward_emits_credential_permissions_header_iff_narrowed() {
-    let snapshot = catalog();
-    let get_membership = find(&snapshot, "GET", "/orgs/acme/membership");
+async fn forward_emits_credential_scope_headers_only_to_identity() {
+    let snapshot = snapshot_with(e10s(), e10s_limits());
+    let id_org = find(&snapshot, "GET", "/orgs/acme");
+    let id_user_nodes = find(&snapshot, "GET", "/user/nodes");
+    let custom_route = find(&snapshot, "POST", "/orgs/acme/projects/web/check");
 
-    // Unnarrowed: header omitted.
+    // 1. Unnarrowed on identity: both headers omitted.
     let (_, fwd_full) = harness(Ok(org(&["*"])))
-        .decide(&get_membership, Ok(key()))
+        .decide(&id_org, Ok(key()))
         .await
         .unwrap();
     assert_eq!(header(&fwd_full, CREDENTIAL_PERMISSIONS_HEADER), None);
+    assert_eq!(header(&fwd_full, ALLOWED_ROOTS_HEADER), None);
 
-    // Narrowed with explicit permissions: comma-separated header emitted.
+    // 2. Narrowed on identity: comma-separated X-Plat5-Credential-Permissions emitted; "*" stripped.
     let mut narrowed = org(&["*"]);
-    narrowed.credential_permissions = Some(vec!["project:read".into(), "project:write".into()]);
+    narrowed.credential_permissions = Some(vec![
+        "*".into(),
+        "organization:read".into(),
+        "project:write".into(),
+    ]);
     let (_, fwd_narrowed) = harness(Ok(narrowed))
-        .decide(&get_membership, Ok(key()))
+        .decide(&id_org, Ok(key()))
         .await
         .unwrap();
     assert_eq!(
         header(&fwd_narrowed, CREDENTIAL_PERMISSIONS_HEADER),
-        Some("project:read,project:write")
+        Some("organization:read,project:write")
     );
 
-    // Narrowed to empty set: empty header emitted so upstream knows the ceiling is ∅.
-    let mut empty_narrowed = org(&["*"]);
-    empty_narrowed.credential_permissions = Some(vec![]);
-    let (_, fwd_empty) = harness(Ok(empty_narrowed))
-        .decide(&get_membership, Ok(key()))
+    // 3. Direct forward() with empty or wildcard-only credential_permissions emits "" to identity.
+    for raw_perms in [vec![], vec!["*".to_string()]] {
+        let caller = Caller {
+            auth_type: AuthType::UserKey,
+            key_id: Some(KEY_ID.into()),
+            kid: None,
+            jwt_authenticated: false,
+            credential_permissions: Some(raw_perms.into_iter().filter(|p| p != "*").collect()),
+            allowed_roots: None,
+            identity: CallerIdentity::User {
+                user_id: USER.into(),
+                rate_limit_tier: None,
+            },
+        };
+        let fwd = forward(&id_user_nodes, &Admitted::Caller(caller)).unwrap();
+        assert_eq!(header(&fwd, CREDENTIAL_PERMISSIONS_HEADER), Some(""));
+    }
+
+    // 4. Root-restricted and personal-only keys emit X-Plat5-Allowed-Roots to identity on user routes.
+    let mut restricted_user = user();
+    restricted_user.allowed_roots = Some(vec!["01r1".into(), "01r2".into()]);
+    let (_, fwd_roots) = harness(Ok(restricted_user))
+        .decide(&id_user_nodes, Ok(key()))
         .await
         .unwrap();
-    assert_eq!(header(&fwd_empty, CREDENTIAL_PERMISSIONS_HEADER), Some(""));
+    assert_eq!(header(&fwd_roots, ALLOWED_ROOTS_HEADER), Some("01r1,01r2"));
+
+    let mut personal_only = user();
+    personal_only.allowed_roots = Some(vec![]);
+    let (_, fwd_no_roots) = harness(Ok(personal_only))
+        .decide(&id_user_nodes, Ok(key()))
+        .await
+        .unwrap();
+    assert_eq!(header(&fwd_no_roots, ALLOWED_ROOTS_HEADER), Some(""));
+
+    // 5. Custom services NEVER receive X-Plat5-Credential-Permissions or X-Plat5-Allowed-Roots.
+    let Required::AnyOf(custom_perms) = &custom_route.route.required else {
+        panic!("expected AnyOf on custom route");
+    };
+    let mut narrowed_custom = answer_for(&custom_route.route, &["*"]);
+    narrowed_custom.credential_permissions = Some(custom_perms.clone());
+    narrowed_custom.allowed_roots = Some(vec!["01r1".into()]);
+    let (_, fwd_custom) = harness(Ok(narrowed_custom))
+        .decide(&custom_route, Ok(key()))
+        .await
+        .unwrap();
+    assert_eq!(header(&fwd_custom, CREDENTIAL_PERMISSIONS_HEADER), None);
+    assert_eq!(header(&fwd_custom, ALLOWED_ROOTS_HEADER), None);
 }
 
 #[tokio::test]
 async fn authzen_with_roles_respects_require_roles_flag() {
     let mut feed = fixture("catalog/gateway-feed.json");
+    feed["authz_mode"] = json!("external_with_roles");
     feed["authorizer"] = json!({
         "mode": "authzen",
         "roles_property": "cerbos.roles",
@@ -2495,11 +2576,13 @@ async fn authzen_with_roles_respects_require_roles_flag() {
         cache_ttl: std::time::Duration::ZERO,
         negative_cache_ttl: std::time::Duration::ZERO,
         token: None,
+        auth_scheme: crate::authorizer::DEFAULT_AUTHORIZER_AUTH_SCHEME.into(),
         roles_property: None,
         require_roles: false,
     };
     let snapshot =
         crate::control_plane::build_with_authorizer(feed.clone(), Some(&env_spec)).unwrap();
+    assert_eq!(snapshot.authz_mode, AuthzMode::ExternalWithRoles);
     let get_plans = snapshot
         .routes
         .find_route("/orgs/acme/projects/web/plans", "GET")
@@ -2528,6 +2611,7 @@ async fn authzen_with_roles_respects_require_roles_flag() {
         IP,
         Ok(Presented::Key("k".into())),
         &mut cred,
+        snapshot.authz_mode,
         snapshot.authorizer.as_ref(),
         "r-roles-1",
     )
@@ -2568,6 +2652,7 @@ async fn authzen_with_roles_respects_require_roles_flag() {
             IP,
             Ok(Presented::Key("k".into())),
             &mut RequestCredential::default(),
+            snapshot.authz_mode,
             snapshot.authorizer.as_ref(),
             "r-roles-2a",
         )
@@ -2596,6 +2681,7 @@ async fn authzen_with_roles_respects_require_roles_flag() {
             IP,
             Ok(Presented::Key("k".into())),
             &mut RequestCredential::default(),
+            req_snapshot.authz_mode,
             req_snapshot.authorizer.as_ref(),
             "r-roles-2b",
         )
@@ -2824,6 +2910,7 @@ async fn recognized_key_auth_type_propagates_on_non_admitted_and_route_checks() 
         .check_routes_with_authorizer(
             &snapshot.routes,
             &snapshot.default_policies,
+            AuthzMode::Rbac,
             None,
             &AdmitCredential::Credential("plat5-mk-1-ip".into()),
             &checks(&[("GET", "/orgs/acme")]),
@@ -2870,6 +2957,7 @@ async fn recognized_key_auth_type_propagates_on_non_admitted_and_route_checks() 
         .check_routes_with_authorizer(
             &snapshot.routes,
             &snapshot.default_policies,
+            AuthzMode::Rbac,
             None,
             &AdmitCredential::Credential("plat5-mk-1-urf".into()),
             &checks(&[("GET", "/user")]),
@@ -2913,6 +3001,7 @@ async fn recognized_key_auth_type_propagates_on_non_admitted_and_route_checks() 
         .check_routes_with_authorizer(
             &snapshot.routes,
             &snapshot.default_policies,
+            AuthzMode::Rbac,
             None,
             &AdmitCredential::Credential("plat5-uk-1-na".into()),
             &checks(&[("GET", "/orgs/acme")]),
@@ -2951,4 +3040,510 @@ async fn recognized_key_auth_type_propagates_on_non_admitted_and_route_checks() 
         .unwrap_err();
     assert!(matches!(err.rejection, Rejection::NotFound));
     assert_eq!(cred_rip.auth_type, Some(AuthType::UserKey));
+}
+
+#[tokio::test]
+async fn explicit_authz_mode_governs_rbac_external_with_roles_and_standalone_external() {
+    let snapshot = authorizer_snapshot();
+    let project_read_route = find(&snapshot, "GET", "/orgs/acme/projects/web");
+
+    let mut ans = project(&["project:read"]);
+    ans.roles = vec!["admin".into()];
+
+    let pdp = Arc::new(FakePdp::default());
+    pdp.grant("project:read", "project", "01nproject");
+
+    // 1. AuthzMode::Rbac evaluates locally and NEVER calls the PDP even if a spec is present.
+    let (p_rbac, _) = pdp_pipeline(ans.clone(), pdp.clone());
+    p_rbac
+        .decide_with_authorizer(
+            &project_read_route,
+            IP,
+            Ok(jwt()),
+            &mut RequestCredential::default(),
+            AuthzMode::Rbac,
+            snapshot.authorizer.as_ref(),
+            "mode-rbac",
+        )
+        .await
+        .unwrap();
+    assert_eq!(pdp.calls(), 0);
+
+    // 2. AuthzMode::External calls the PDP without attaching roles, even when caller has roles.
+    let (p_ext, _) = pdp_pipeline(ans.clone(), pdp.clone());
+    p_ext
+        .decide_with_authorizer(
+            &project_read_route,
+            IP,
+            Ok(jwt()),
+            &mut RequestCredential::default(),
+            AuthzMode::External,
+            snapshot.authorizer.as_ref(),
+            "mode-ext",
+        )
+        .await
+        .unwrap();
+    assert_eq!(pdp.calls(), 1);
+    let sent_ext = pdp.seen.lock().unwrap()[0].clone();
+    assert!(!sent_ext.subject.properties.contains_key("roles"));
+
+    // 3. AuthzMode::ExternalWithRoles attaches roles under default "roles" when roles_property is None.
+    let (p_ext_roles, _) = pdp_pipeline(ans.clone(), pdp.clone());
+    p_ext_roles
+        .decide_with_authorizer(
+            &project_read_route,
+            IP,
+            Ok(jwt()),
+            &mut RequestCredential::default(),
+            AuthzMode::ExternalWithRoles,
+            snapshot.authorizer.as_ref(),
+            "mode-ext-roles",
+        )
+        .await
+        .unwrap();
+    assert_eq!(pdp.calls(), 2);
+    let sent_roles = pdp.seen.lock().unwrap()[1].clone();
+    assert_eq!(
+        sent_roles.subject.properties.get("roles"),
+        Some(&json!(["admin"]))
+    );
+
+    // 4. External modes fail closed (503 Unavailable) when authorizer spec is missing,
+    // on both direct requests and POST /access/routes.
+    for mode in [AuthzMode::External, AuthzMode::ExternalWithRoles] {
+        let err = p_ext
+            .decide_with_authorizer(
+                &project_read_route,
+                IP,
+                Ok(jwt()),
+                &mut RequestCredential::default(),
+                mode,
+                None,
+                "mode-missing-spec",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.rejection, Rejection::Unavailable);
+
+        let p_checks = pdp_pipeline_for(
+            ByChain::with(&[("acme/web", ans.clone())]),
+            Arc::new(MemCounter::default()),
+            pdp.clone(),
+        );
+        let rc_err = p_checks
+            .check_routes_with_authorizer(
+                &snapshot.routes,
+                &snapshot.default_policies,
+                mode,
+                None,
+                &jwt_credential(),
+                &checks(&[("GET", "/orgs/acme/projects/web")]),
+                IP,
+                "mode-missing-spec-rc",
+                &mut RequestCredential::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(rc_err, Rejection::Unavailable);
+    }
+}
+
+#[tokio::test]
+async fn route_checks_caps_expanded_authzen_evaluations_at_max_batch_evaluations() {
+    let mut feed = fixture("catalog/gateway-feed.json");
+    feed["authz_mode"] = json!("external");
+    feed["authorizer"] = json!({ "mode": "authzen" });
+    feed["services"]["multi"] = json!({
+        "url": "http://multi:3000",
+        "timeouts": { "connect": "2s", "read": "30s" },
+        "max_body_bytes": 1048576,
+        "routes": [{
+            "path": "/orgs/{organization}/projects/{project}/items/{item_id}",
+            "method": "GET",
+            "scope": "project",
+            "upstream": "/projects/{project.id}/items/{item_id}",
+            "permissions": ["item:read", "item:admin"],
+            "rate_limit": [],
+            "audit": false,
+            "allow_deleted": false
+        }]
+    });
+    let env_spec = crate::authorizer::AuthorizerSpec {
+        url: "http://topaz:8383".into(),
+        timeout: std::time::Duration::from_secs(2),
+        cache_ttl: std::time::Duration::ZERO,
+        negative_cache_ttl: std::time::Duration::ZERO,
+        token: None,
+        auth_scheme: crate::authorizer::DEFAULT_AUTHORIZER_AUTH_SCHEME.into(),
+        roles_property: None,
+        require_roles: false,
+    };
+    let snapshot = crate::control_plane::build_with_authorizer(feed, Some(&env_spec)).unwrap();
+
+    let mut ans = project(&["item:read"]);
+    ans.roles = vec!["viewer".into()];
+    let pdp = Arc::new(FakePdp::default());
+    pdp.grant("item:read", "project", "01nproject");
+
+    let pipeline = pdp_pipeline_for(
+        ByChain::with(&[("acme/web", ans)]),
+        Arc::new(MemCounter::default()),
+        pdp.clone(),
+    );
+
+    // 51 checks * 2 required permissions = 102 expanded AuthZEN evaluations > MAX_BATCH_EVALUATIONS (100).
+    let too_many: Vec<Check> = (0..51)
+        .map(|i| Check {
+            method: "GET".into(),
+            path: format!("/orgs/acme/projects/web/items/{i}"),
+        })
+        .collect();
+    let err = pipeline
+        .check_routes_with_authorizer(
+            &snapshot.routes,
+            &snapshot.default_policies,
+            AuthzMode::External,
+            snapshot.authorizer.as_ref(),
+            &jwt_credential(),
+            &too_many,
+            IP,
+            "cap-over",
+            &mut RequestCredential::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 422);
+    assert!(matches!(err, Rejection::BatchLimitExceeded(_)));
+    assert_eq!(
+        pdp.calls(),
+        0,
+        "oversized batch must fail before calling PDP"
+    );
+
+    // 50 checks * 2 permissions = 100 == MAX_BATCH_EVALUATIONS -> allowed in 1 batch PDP call.
+    let at_limit = &too_many[..50];
+    let ok = pipeline
+        .check_routes_with_authorizer(
+            &snapshot.routes,
+            &snapshot.default_policies,
+            AuthzMode::External,
+            snapshot.authorizer.as_ref(),
+            &jwt_credential(),
+            at_limit,
+            IP,
+            "cap-ok",
+            &mut RequestCredential::default(),
+        )
+        .await
+        .expect("100 expanded evaluations must succeed");
+    assert_eq!(ok.allowed, vec![true; 50]);
+    assert_eq!(pdp.batch_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn route_checks_caps_distinct_uncached_not_admitted_probes_and_counts_refusal() {
+    let snapshot = catalog();
+    let identity = ByChain::with(&[]);
+    let (p, counter) = checks_pipeline(identity.clone(), AUTH_FAILURE);
+
+    // 25 probes against the SAME unauthorized org share 1 negative-cache miss and succeed.
+    let same_org: Vec<Check> = (0..25)
+        .map(|_| Check {
+            method: "GET".into(),
+            path: "/orgs/same-nope".into(),
+        })
+        .collect();
+    let res = p
+        .check_routes(
+            &snapshot.routes,
+            &snapshot.default_policies,
+            &jwt_credential(),
+            &same_org,
+            IP,
+        )
+        .await
+        .expect("repeated cached NotAdmitted checks must succeed");
+    assert_eq!(res.allowed, vec![false; 25]);
+    assert_eq!(identity.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(counter.count(IP_BUCKET), 0);
+
+    // 25 DISTINCT uncached nonexistent org probes must fail closed after MAX_UNCACHED_NOT_ADMITTED + 1
+    // and count a refusal on the failed-auth IP limiter without amplifying to 25 identity calls.
+    let distinct_probes: Vec<Check> = (0..25)
+        .map(|i| Check {
+            method: "GET".into(),
+            path: format!("/orgs/probe-{i}"),
+        })
+        .collect();
+    let calls_before = identity.calls.load(Ordering::SeqCst);
+    let err = p
+        .check_routes(
+            &snapshot.routes,
+            &snapshot.default_policies,
+            &jwt_credential(),
+            &distinct_probes,
+            IP,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 422);
+    assert!(matches!(err, Rejection::BatchLimitExceeded(_)));
+    assert_eq!(
+        identity.calls.load(Ordering::SeqCst) - calls_before,
+        MAX_UNCACHED_NOT_ADMITTED + 1,
+        "must abort immediately once uncached NotAdmitted limit is exceeded"
+    );
+    assert_eq!(
+        counter.count(IP_BUCKET),
+        1,
+        "excessive uncached NotAdmitted probes must count against failed-auth IP limiter"
+    );
+}
+
+#[tokio::test]
+async fn user_route_permissions_gate_narrowed_credentials_and_share_cache() {
+    let extra = json!({
+        "notes": {
+            "url": "http://notes:3000",
+            "timeouts": { "connect": "2s", "read": "30s" },
+            "max_body_bytes": 1048576,
+            "routes": [
+                {
+                    "path": "/user/api/notes",
+                    "method": "GET",
+                    "scope": "user",
+                    "upstream": "/users/{user.id}/api/notes",
+                    "permissions": ["personal:notes:read", "bot:read"],
+                    "rate_limit": [],
+                    "audit": false,
+                    "allow_deleted": false
+                },
+                {
+                    "path": "/user/api/notes",
+                    "method": "POST",
+                    "scope": "user",
+                    "upstream": "/users/{user.id}/api/notes",
+                    "permissions": ["personal:notes:write"],
+                    "rate_limit": [],
+                    "audit": true,
+                    "allow_deleted": false
+                }
+            ]
+        }
+    });
+    let snapshot = snapshot_with(extra, json!({}));
+    let get_notes = find(&snapshot, "GET", "/user/api/notes");
+    let post_notes = find(&snapshot, "POST", "/user/api/notes");
+    let get_user = find(&snapshot, "GET", "/user");
+
+    // 1. Unscoped JWT and unrestricted user_key pass permissioned user routes without X-Plat5-Credential-Permissions.
+    let h_jwt = harness(Ok(user()));
+    let (_, fwd_jwt) = h_jwt.decide(&get_notes, Ok(jwt())).await.unwrap();
+    assert!(h_jwt.last_request().allow_scoped_user);
+    assert_eq!(header(&fwd_jwt, USER_ID_HEADER), Some(USER));
+    assert_eq!(header(&fwd_jwt, CREDENTIAL_PERMISSIONS_HEADER), None);
+
+    let mut unrestricted_uk = user();
+    unrestricted_uk.jwt_authenticated = false;
+    unrestricted_uk.key_id = Some(KEY_ID.into());
+    unrestricted_uk.key_type = Some("user_key".into());
+    let h_uk = harness(Ok(unrestricted_uk));
+    let (_, fwd_uk) = h_uk.decide(&post_notes, Ok(key())).await.unwrap();
+    assert_eq!(header(&fwd_uk, USER_ID_HEADER), Some(USER));
+    assert_eq!(header(&fwd_uk, CREDENTIAL_PERMISSIONS_HEADER), None);
+
+    // 2. Narrowed user_key: allowed when credential_permissions matches, denied when it misses,
+    //    UserRouteForbidden on un-permissioned GET /user — all sharing ONE admit cache entry.
+    let mut narrowed_uk = user();
+    narrowed_uk.jwt_authenticated = false;
+    narrowed_uk.key_id = Some(KEY_ID.into());
+    narrowed_uk.key_type = Some("user_key".into());
+    narrowed_uk.credential_permissions = Some(vec!["bot:read".into(), "*".into()]);
+    let h_narrow = harness(Ok(narrowed_uk.clone()));
+
+    let (_, fwd_narrow) = h_narrow.decide(&get_notes, Ok(key())).await.unwrap();
+    assert_eq!(fwd_narrow.path, format!("/users/{USER}/api/notes"));
+    assert_eq!(header(&fwd_narrow, USER_ID_HEADER), Some(USER));
+    assert_eq!(
+        header(&fwd_narrow, CREDENTIAL_PERMISSIONS_HEADER),
+        None,
+        "custom services must never receive X-Plat5-Credential-Permissions"
+    );
+    assert_eq!(
+        header(&fwd_narrow, ALLOWED_ROOTS_HEADER),
+        None,
+        "custom services must never receive X-Plat5-Allowed-Roots"
+    );
+
+    let (post_res, post_cred) = h_narrow.run(&post_notes, Ok(key())).await;
+    let denied = post_res.unwrap_err();
+    assert_eq!(denied, Rejection::Denied);
+    assert_eq!(
+        denied.body(&post_notes.route).details,
+        Some(json!({ "permissions": ["personal:notes:write"] }))
+    );
+    assert_eq!(post_cred.user_id.as_deref(), Some(USER));
+    assert_eq!(h_narrow.counter.count(IP_BUCKET), 1);
+
+    let (unperm_res, _) = h_narrow.run(&get_user, Ok(key())).await;
+    assert_eq!(unperm_res.unwrap_err(), Rejection::UserRouteForbidden);
+    assert_eq!(
+        h_narrow.counter.count(IP_BUCKET),
+        1,
+        "UserRouteForbidden on un-permissioned user route is not counted on IP limiter"
+    );
+    assert_eq!(
+        h_narrow.calls(),
+        1,
+        "all three user routes must share a single admit cache entry"
+    );
+
+    // 3. Narrowed key with only ["*"] is denied ("*" is never a wildcard on credential permissions).
+    let mut star_only = narrowed_uk.clone();
+    star_only.credential_permissions = Some(vec!["*".into()]);
+    let h_star = harness(Ok(star_only));
+    assert_eq!(
+        h_star.run(&get_notes, Ok(key())).await.0.unwrap_err(),
+        Rejection::Denied
+    );
+
+    // 4. Scoped JWT behaves identically to a narrowed user_key.
+    let mut scoped_jwt_ans = user();
+    scoped_jwt_ans.credential_permissions = Some(vec!["personal:notes:read".into()]);
+    let h_sjwt = harness(Ok(scoped_jwt_ans));
+    assert!(h_sjwt.decide(&get_notes, Ok(jwt())).await.is_ok());
+    assert_eq!(
+        h_sjwt.run(&post_notes, Ok(jwt())).await.0.unwrap_err(),
+        Rejection::Denied
+    );
+    assert_eq!(
+        h_sjwt.run(&get_user, Ok(jwt())).await.0.unwrap_err(),
+        Rejection::UserRouteForbidden
+    );
+
+    // 5. Service account / member key / root-pinned user_key (user_id: None) gets UserRouteForbidden
+    //    even on permissioned user routes.
+    let h_sa = harness(Ok(user_route_forbidden()));
+    assert_eq!(
+        h_sa.run(&get_notes, Ok(key())).await.0.unwrap_err(),
+        Rejection::UserRouteForbidden
+    );
+    assert!(h_sa.counter.buckets().is_empty());
+
+    // 6. External authorizer modes evaluate user-route permissions locally and NEVER call the PDP.
+    let pdp = Arc::new(FakePdp::default());
+    let env_spec = crate::authorizer::AuthorizerSpec {
+        url: "http://topaz:8383".into(),
+        timeout: std::time::Duration::from_secs(2),
+        cache_ttl: std::time::Duration::ZERO,
+        negative_cache_ttl: std::time::Duration::ZERO,
+        token: None,
+        auth_scheme: crate::authorizer::DEFAULT_AUTHORIZER_AUTH_SCHEME.into(),
+        roles_property: None,
+        require_roles: false,
+    };
+    let (p_ext, _) = pdp_pipeline(narrowed_uk.clone(), pdp.clone());
+    for mode in [AuthzMode::External, AuthzMode::ExternalWithRoles] {
+        p_ext
+            .decide_with_authorizer(
+                &get_notes,
+                IP,
+                Ok(key()),
+                &mut RequestCredential::default(),
+                mode,
+                Some(&env_spec),
+                "user-ext-ok",
+            )
+            .await
+            .expect("matching narrowed user key must pass under external authz");
+        let err = p_ext
+            .decide_with_authorizer(
+                &post_notes,
+                IP,
+                Ok(key()),
+                &mut RequestCredential::default(),
+                mode,
+                Some(&env_spec),
+                "user-ext-deny",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.rejection, Rejection::Denied);
+    }
+    assert_eq!(
+        pdp.calls(),
+        0,
+        "user-scope permissions must never invoke external AuthZEN PDP"
+    );
+
+    // 7. POST /access/routes evaluates permissioned & un-permissioned user routes in one admit call.
+    let identity = ByChain::with(&[("", narrowed_uk)]);
+    let (p_rc, _) = checks_pipeline(identity.clone(), AUTH_FAILURE);
+    let got = run_checks(
+        &p_rc,
+        &snapshot,
+        &key_credential(),
+        &[
+            ("GET", "/user/api/notes"),
+            ("POST", "/user/api/notes"),
+            ("GET", "/user"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(got, vec![true, false, false]);
+    assert_eq!(identity.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn rate_limit_tiers_apply_per_user_tier() {
+    let extra = json!({
+        "notes": {
+            "url": "http://notes:3000",
+            "timeouts": { "connect": "2s", "read": "30s" },
+            "max_body_bytes": 1048576,
+            "routes": [{
+                "path": "/user/api/notes",
+                "method": "GET",
+                "scope": "user",
+                "upstream": "/users/{user.id}/api/notes",
+                "permissions": null,
+                "rate_limit": ["user-api"],
+                "audit": false,
+                "allow_deleted": false
+            }]
+        }
+    });
+    let limits = json!({
+        "user-api": {
+            "requests": 1,
+            "window": "10s",
+            "tiers": {
+                "pro": { "requests": 5, "window": "60s" }
+            }
+        }
+    });
+    let snapshot = snapshot_with(extra, limits);
+    let get_notes = find(&snapshot, "GET", "/user/api/notes");
+
+    // 1. Default user (rate_limit_tier: None) gets limit 1 / 10s.
+    let h_default = harness(Ok(user()));
+    let passed = h_default.run(&get_notes, Ok(jwt())).await.0.unwrap();
+    assert_eq!(passed.rate_limit.unwrap().limit, 1);
+    assert!(matches!(
+        h_default.run(&get_notes, Ok(jwt())).await.0,
+        Err(Rejection::RateLimited {
+            retry_after: 10,
+            ..
+        })
+    ));
+
+    // 2. User with rate_limit_tier: Some("pro") gets 5 / 60s.
+    let mut pro_user = user();
+    pro_user.rate_limit_tier = Some("pro".into());
+    let h_pro = harness(Ok(pro_user));
+    let passed_pro = h_pro.run(&get_notes, Ok(jwt())).await.0.unwrap();
+    let info = passed_pro.rate_limit.unwrap();
+    assert_eq!(info.limit, 5);
+    assert_eq!(info.remaining, 4);
 }

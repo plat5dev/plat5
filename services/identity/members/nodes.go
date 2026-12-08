@@ -2,10 +2,12 @@ package members
 
 import (
 	"context"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/plat5dev/plat5/identity/access"
+	"github.com/plat5dev/plat5/identity/errors"
 	"github.com/plat5dev/plat5/identity/feed"
 	"github.com/plat5dev/plat5/identity/internal/dbx"
 	"github.com/plat5dev/plat5/identity/internal/id"
@@ -33,9 +35,11 @@ func (s *Store) CreateChild(ctx context.Context, snap *feed.Snapshot, parentID s
 	if err != nil {
 		return nil, nil, op.Reject(err, nodes.ErrNotFound)
 	}
-	w.event(lifecycle.NodeEvent(lifecycle.TypeNodeCreated, n.Kind, n.ID, n.RootID, n.ParentID))
 
-	var b *rbac.Binding
+	var (
+		b               *rbac.Binding
+		creatorMemberID string
+	)
 	if callerID != "" {
 		m, err := s.lockedMember(ctx, w, callerID)
 		if err == ErrNotFound || (err == nil && (m.removed || m.suspended || m.rootID != n.RootID)) {
@@ -44,13 +48,17 @@ func (s *Store) CreateChild(ctx context.Context, snap *feed.Snapshot, parentID s
 		if err != nil {
 			return nil, nil, op.Fail(err)
 		}
+		creatorMemberID = m.id
 		if k, _ := snap.Kind(n.Kind); k.BindCreator && snap.ManagesRoles() {
-			if b, err = rbac.InsertMemberBindingTx(ctx, w.tx, m.id, n.ID, snap.CreatorRole, nil, s.now().UTC()); err != nil {
-				return nil, nil, op.Fail(err)
+			if creatorRole := snap.CreatorRoleFor(n.Kind); creatorRole != "" {
+				if b, err = rbac.InsertMemberBindingTx(ctx, w.tx, m.id, n.ID, creatorRole, nil, s.now().UTC()); err != nil {
+					return nil, nil, op.Fail(err)
+				}
+				w.invalidate(lifecycle.InvalidateMember(m.id))
 			}
-			w.invalidate(lifecycle.InvalidateMember(m.id))
 		}
 	}
+	w.event(lifecycle.NodeCreatedEvent(n.Kind, n.ID, n.RootID, n.ParentID, creatorMemberID))
 	if err := w.commit(ctx); err != nil {
 		return nil, nil, op.Fail(err)
 	}
@@ -69,6 +77,9 @@ func (s *Store) CreateRoot(ctx context.Context, snap *feed.Snapshot, in nodes.Cr
 	defer cancel()
 	defer op.End()
 
+	if access.CredentialScopeFromContext(ctx).RootsRestricted {
+		return nil, "", op.Expected("forbidden", ErrForbidden)
+	}
 	if userID != "" && !id.Valid(userID) {
 		return nil, "", op.Expected("bad caller", ErrBadCaller)
 	}
@@ -85,7 +96,8 @@ func (s *Store) CreateRoot(ctx context.Context, snap *feed.Snapshot, in nodes.Cr
 	if err != nil {
 		return nil, "", op.Reject(err, nodes.ErrNotFound)
 	}
-	w.event(lifecycle.NodeEvent(lifecycle.TypeNodeCreated, n.Kind, n.ID, n.RootID, n.ParentID))
+	nodeEventIdx := len(w.events)
+	w.event(lifecycle.NodeCreatedEvent(n.Kind, n.ID, n.RootID, n.ParentID, ""))
 
 	var memberID string
 	if userID != "" {
@@ -103,11 +115,15 @@ func (s *Store) CreateRoot(ctx context.Context, snap *feed.Snapshot, in nodes.Cr
 		if err != nil {
 			return nil, "", op.Fail(err)
 		}
+		creatorCopy := memberID
+		w.events[nodeEventIdx].CreatorMemberID = &creatorCopy
 		if k, _ := snap.Kind(n.Kind); k.BindCreator && snap.ManagesRoles() {
-			if _, err := rbac.InsertMemberBindingTx(ctx, w.tx, memberID, n.ID, snap.CreatorRole, nil, s.now().UTC()); err != nil {
-				return nil, "", op.Fail(err)
+			if creatorRole := snap.CreatorRoleFor(n.Kind); creatorRole != "" {
+				if _, err := rbac.InsertMemberBindingTx(ctx, w.tx, memberID, n.ID, creatorRole, nil, s.now().UTC()); err != nil {
+					return nil, "", op.Fail(err)
+				}
+				w.invalidate(lifecycle.InvalidateMember(memberID))
 			}
-			w.invalidate(lifecycle.InvalidateMember(memberID))
 		}
 		w.invalidate(lifecycle.InvalidateUser(u.ID))
 	}
@@ -135,9 +151,14 @@ type listed struct {
 // caller must be an active, unsuspended member of the parent's tree whose
 // principal admit accepts. Without one, the full list.
 func (s *Store) ListChildren(ctx context.Context, snap *feed.Snapshot, parentID, kind, callerID string, deleted bool, limit int, startingAfter string) ([]*nodes.Node, bool, error) {
-	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "list_children", 4*dbx.DefaultTimeout)
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "list_children", access.ExternalAuthzTimeout(snap))
 	defer cancel()
 	defer op.End()
+
+	caller := access.CallerFromContext(ctx)
+	if caller.FailClosed {
+		return nil, false, op.Expected("forbidden", errors.ForbiddenError("member_identity_required", "node", parentID))
+	}
 
 	parent, err := s.nodes.Get(ctx, parentID)
 	if err != nil {
@@ -182,6 +203,11 @@ func (s *Store) ListChildren(ctx context.Context, snap *feed.Snapshot, parentID,
 		return out, hasMore, nil
 	}
 
+	if caller.HasCredentialPerms && !caller.HasCredentialPerm(k.ListPermission) {
+		op.OK("ok")
+		return []*nodes.Node{}, false, nil
+	}
+
 	if !snap.ExternalAuthz() {
 		out, hasMore, err := s.listChildrenRBACSQL(ctx, snap, parent, k, callerID, status, limit, startingAfter)
 		if err != nil {
@@ -191,16 +217,10 @@ func (s *Store) ListChildren(ctx context.Context, snap *feed.Snapshot, parentID,
 		return out, hasMore, nil
 	}
 
+	now := s.now().UTC()
 	fetch := func(after string, n int) ([]*listed, error) {
-		rows, err := s.pool.Query(ctx, `
-			SELECT `+nodes.Columns("n")+`, $6::text, $7::text
-			FROM nodes n
-			WHERE n.parent_id = $1 AND n.kind = $2 AND n.status = $3 AND n.id > $4
-			  AND NOT EXISTS (
-			      SELECT 1 FROM node_ancestors a JOIN nodes an ON an.id = a.ancestor_id
-			      WHERE a.node_id = n.id AND a.depth > 0 AND an.status <> 'active')
-			ORDER BY n.id LIMIT $5
-		`, parent.ID, kind, status, after, n, callerID, callerType)
+		query, args := listChildrenAuthorizerQuery(snap, parent.ID, kind, status, after, n, callerID, callerType, now)
+		rows, err := s.pool.Query(ctx, query, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -212,6 +232,72 @@ func (s *Store) ListChildren(ctx context.Context, snap *feed.Snapshot, parentID,
 	}
 	op.OK("ok")
 	return out, hasMore, nil
+}
+
+// listChildrenAuthorizerQuery builds the candidate query for ListChildren in
+// external-authorizer mode. When authorizer + roles + require_roles is enabled,
+// candidates are anchored on unexpired counting bindings (direct or group) on
+// parent/ancestors or directly on the child, mirroring access/search.go.
+func listChildrenAuthorizerQuery(
+	snap *feed.Snapshot,
+	parentID, kind, status, after string,
+	limit int,
+	callerID, callerType string,
+	now time.Time,
+) (string, []any) {
+	if snap.ExternalAuthz() && snap.ManagesRoles() && snap.RequireRoles() {
+		kinds, roles := snap.BindablePairs()
+		return `
+			WITH caller_bindings AS (
+				SELECT node_id, role FROM bindings WHERE member_id = $6 AND (expires_at IS NULL OR expires_at > $10)
+				UNION ALL
+				SELECT b.node_id, b.role
+				FROM group_members gm
+				JOIN bindings b ON b.group_id = gm.group_id
+				WHERE gm.member_id = $6 AND (b.expires_at IS NULL OR b.expires_at > $10)
+			),
+			bound_nodes AS (
+				SELECT DISTINCT
+					CASE
+						WHEN sa.ancestor_id IS NOT NULL THEN $1
+						ELSE b.node_id
+					END AS anchor_id,
+					bn.status AS bind_status
+				FROM caller_bindings b
+				JOIN nodes bn ON bn.id = b.node_id
+				LEFT JOIN node_ancestors sa ON sa.node_id = $1 AND sa.ancestor_id = bn.id
+				WHERE (
+					(sa.ancestor_id IS NOT NULL AND bn.status = 'active')
+					OR (bn.parent_id = $1 AND bn.kind = $2 AND bn.status = $3)
+				)
+				  AND (bn.kind, b.role) IN (SELECT * FROM unnest($8::text[], $9::text[]))
+			),
+			visible_ids AS (
+				SELECT DISTINCT n.id
+				FROM bound_nodes g
+				JOIN nodes n ON (g.anchor_id = $1 AND n.parent_id = $1) OR n.id = g.anchor_id
+				WHERE n.parent_id = $1 AND n.kind = $2 AND n.status = $3 AND n.id > $4
+				  AND (g.bind_status = 'active' OR g.anchor_id = n.id)
+				  AND NOT EXISTS (
+				      SELECT 1 FROM node_ancestors a JOIN nodes an ON an.id = a.ancestor_id
+				      WHERE a.node_id = n.id AND a.depth > 0 AND an.status <> 'active')
+			)
+			SELECT ` + nodes.Columns("n") + `, $6::text, $7::text
+			FROM visible_ids v
+			JOIN nodes n ON n.id = v.id
+			ORDER BY n.id ASC
+			LIMIT $5
+		`, []any{parentID, kind, status, after, limit, callerID, callerType, kinds, roles, now}
+	}
+	return `
+		SELECT ` + nodes.Columns("n") + `, $6::text, $7::text
+		FROM nodes n
+		WHERE n.parent_id = $1 AND n.kind = $2 AND n.status = $3 AND n.id > $4
+		  AND NOT EXISTS (
+		      SELECT 1 FROM node_ancestors a JOIN nodes an ON an.id = a.ancestor_id
+		      WHERE a.node_id = n.id AND a.depth > 0 AND an.status <> 'active')
+		ORDER BY n.id LIMIT $5
+	`, []any{parentID, kind, status, after, limit, callerID, callerType}
 }
 
 func (s *Store) listChildrenPlain(ctx context.Context, q dbx.Querier, parentID, kind, status string, limit int, startingAfter string) ([]*nodes.Node, bool, error) {
@@ -324,7 +410,7 @@ func (s *Store) listChildrenRBACSQL(
 // ListUserNodes is /users/{user_id}/nodes: nodes of kind (every kind when
 // empty) across every tree the user is in, filtered to what they can see.
 func (s *Store) ListUserNodes(ctx context.Context, snap *feed.Snapshot, userID, kind string, deleted bool, limit int, startingAfter string) ([]*nodes.Node, bool, error) {
-	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "list_user_nodes", 4*dbx.DefaultTimeout)
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "list_user_nodes", access.ExternalAuthzTimeout(snap))
 	defer cancel()
 	defer op.End()
 
@@ -337,6 +423,28 @@ func (s *Store) ListUserNodes(ctx context.Context, snap *feed.Snapshot, userID, 
 		return []*nodes.Node{}, false, nil
 	}
 
+	credScope := access.CredentialScopeFromContext(ctx)
+	if credScope.RootsRestricted && len(credScope.AllowedRoots) == 0 {
+		op.OK("ok")
+		return []*nodes.Node{}, false, nil
+	}
+	if credScope.Narrowed && snap != nil {
+		anyAllowed := false
+		for name, k := range snap.Kinds {
+			if kind != "" && name != kind {
+				continue
+			}
+			if credScope.Allows(k.ListPermission) {
+				anyAllowed = true
+				break
+			}
+		}
+		if !anyAllowed {
+			op.OK("ok")
+			return []*nodes.Node{}, false, nil
+		}
+	}
+
 	status := statusOf(deleted)
 	if !snap.ExternalAuthz() {
 		out, hasMore, err := s.listUserNodesRBACSQL(ctx, snap, u.principalID, kind, status, limit, startingAfter)
@@ -347,17 +455,14 @@ func (s *Store) ListUserNodes(ctx context.Context, snap *feed.Snapshot, userID, 
 		return out, hasMore, nil
 	}
 
+	allowedRoots := credScope.AllowedRoots
+	if allowedRoots == nil {
+		allowedRoots = []string{}
+	}
+	now := s.now().UTC()
 	fetch := func(after string, n int) ([]*listed, error) {
-		rows, err := s.pool.Query(ctx, `
-			SELECT `+nodes.Columns("n")+`, m.id, 'user'::text
-			FROM nodes n
-			JOIN members m ON m.root_id = n.root_id AND m.principal_id = $1 AND m.removed_at IS NULL AND m.suspended_at IS NULL
-			WHERE ($2 = '' OR n.kind = $2) AND n.status = $3 AND n.id > $4
-			  AND NOT EXISTS (
-			      SELECT 1 FROM node_ancestors a JOIN nodes an ON an.id = a.ancestor_id
-			      WHERE a.node_id = n.id AND a.depth > 0 AND an.status <> 'active')
-			ORDER BY n.id LIMIT $5
-		`, u.principalID, kind, status, after, n)
+		query, args := listUserNodesAuthorizerQuery(snap, u.principalID, kind, status, after, n, now, credScope.RootsRestricted, allowedRoots)
+		rows, err := s.pool.Query(ctx, query, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -371,6 +476,79 @@ func (s *Store) ListUserNodes(ctx context.Context, snap *feed.Snapshot, userID, 
 	return out, hasMore, nil
 }
 
+// listUserNodesAuthorizerQuery builds the candidate query for ListUserNodes in
+// external-authorizer mode. When authorizer + roles + require_roles is enabled,
+// candidates are anchored on unexpired counting bindings across the user's
+// active memberships, mirroring access/search.go.
+func listUserNodesAuthorizerQuery(
+	snap *feed.Snapshot,
+	principalID, kind, status, after string,
+	limit int,
+	now time.Time,
+	rootsRestricted bool,
+	allowedRoots []string,
+) (string, []any) {
+	if snap.ExternalAuthz() && snap.ManagesRoles() && snap.RequireRoles() {
+		kinds, roles := snap.BindablePairs()
+		return `
+			WITH user_members AS (
+				SELECT m.id, m.root_id
+				FROM members m
+				WHERE m.principal_id = $1 AND m.removed_at IS NULL AND m.suspended_at IS NULL
+				  AND (NOT $9 OR m.root_id = ANY($10::text[]))
+			),
+			user_bindings AS (
+				SELECT m.id AS member_id, m.root_id, b.node_id, b.role
+				FROM user_members m
+				JOIN bindings b ON b.member_id = m.id
+				WHERE b.expires_at IS NULL OR b.expires_at > $8
+				UNION ALL
+				SELECT m.id AS member_id, m.root_id, b.node_id, b.role
+				FROM user_members m
+				JOIN group_members gm ON gm.member_id = m.id
+				JOIN bindings b ON b.group_id = gm.group_id
+				WHERE b.expires_at IS NULL OR b.expires_at > $8
+			),
+			bound_nodes AS (
+				SELECT DISTINCT b.member_id, b.root_id, b.node_id, bn.status AS bind_status
+				FROM user_bindings b
+				JOIN nodes bn ON bn.id = b.node_id
+				WHERE (bn.kind, b.role) IN (SELECT * FROM unnest($6::text[], $7::text[]))
+			),
+			visible_ids AS (
+				SELECT DISTINCT n.id, bn.member_id
+				FROM bound_nodes bn
+				JOIN node_ancestors a ON a.ancestor_id = bn.node_id
+				JOIN nodes n ON n.id = a.node_id
+				WHERE n.root_id = bn.root_id
+				  AND ($2 = '' OR n.kind = $2)
+				  AND n.status = $3
+				  AND n.id > $4
+				  AND (bn.bind_status = 'active' OR bn.node_id = n.id)
+				  AND NOT EXISTS (
+				      SELECT 1 FROM node_ancestors da JOIN nodes dn ON dn.id = da.ancestor_id
+				      WHERE da.node_id = n.id AND da.depth > 0 AND dn.status <> 'active')
+			)
+			SELECT ` + nodes.Columns("n") + `, v.member_id, 'user'::text
+			FROM visible_ids v
+			JOIN nodes n ON n.id = v.id
+			ORDER BY n.id ASC
+			LIMIT $5
+		`, []any{principalID, kind, status, after, limit, kinds, roles, now, rootsRestricted, allowedRoots}
+	}
+	return `
+		SELECT ` + nodes.Columns("n") + `, m.id, 'user'::text
+		FROM nodes n
+		JOIN members m ON m.root_id = n.root_id AND m.principal_id = $1 AND m.removed_at IS NULL AND m.suspended_at IS NULL
+		WHERE ($2 = '' OR n.kind = $2) AND n.status = $3 AND n.id > $4
+		  AND (NOT $6 OR m.root_id = ANY($7::text[]))
+		  AND NOT EXISTS (
+		      SELECT 1 FROM node_ancestors a JOIN nodes an ON an.id = a.ancestor_id
+		      WHERE a.node_id = n.id AND a.depth > 0 AND an.status <> 'active')
+		ORDER BY n.id LIMIT $5
+	`, []any{principalID, kind, status, after, limit, rootsRestricted, allowedRoots}
+}
+
 func (s *Store) listUserNodesRBACSQL(
 	ctx context.Context,
 	snap *feed.Snapshot,
@@ -381,10 +559,14 @@ func (s *Store) listUserNodesRBACSQL(
 	if snap == nil {
 		return []*nodes.Node{}, false, nil
 	}
+	credScope := access.CredentialScopeFromContext(ctx)
 	var targetKinds, targetPerms []string
 	var grantTargetKinds, grantBindKinds, grantBindRoles []string
 	for name, k := range snap.Kinds {
 		if kindFilter != "" && name != kindFilter {
+			continue
+		}
+		if !credScope.Allows(k.ListPermission) {
 			continue
 		}
 		targetKinds = append(targetKinds, name)
@@ -400,12 +582,17 @@ func (s *Store) listUserNodesRBACSQL(
 		return []*nodes.Node{}, false, nil
 	}
 
+	allowedRoots := credScope.AllowedRoots
+	if allowedRoots == nil {
+		allowedRoots = []string{}
+	}
 	now := s.now().UTC()
 	rows, err := s.pool.Query(ctx, `
 		WITH user_members AS (
 			SELECT m.id, m.root_id
 			FROM members m
 			WHERE m.principal_id = $1 AND m.removed_at IS NULL AND m.suspended_at IS NULL
+			  AND (NOT $12 OR m.root_id = ANY($13::text[]))
 		),
 		user_bindings AS (
 			SELECT m.root_id, b.node_id, b.role
@@ -454,7 +641,7 @@ func (s *Store) listUserNodesRBACSQL(
 	`, principalID, status, startingAfter, limit+1, now,
 		targetKinds, targetPerms,
 		grantTargetKinds, grantBindKinds, grantBindRoles,
-		snap.CustomRoles)
+		snap.CustomRoles, credScope.RootsRestricted, allowedRoots)
 	if err != nil {
 		return nil, false, err
 	}
@@ -522,12 +709,13 @@ func (s *Store) visible(ctx context.Context, snap *feed.Snapshot, cands []*liste
 		return out, nil
 	}
 
+	credScope := access.CredentialScopeFromContext(ctx)
 	var extIDs []string
 	var extCands []*listed
 	var actions []string
 	for _, c := range cands {
 		k, ok := snap.Kind(c.Kind)
-		if !ok {
+		if !ok || !credScope.Allows(k.ListPermission) {
 			continue
 		}
 		extIDs = append(extIDs, c.ID)
@@ -560,7 +748,7 @@ func (s *Store) visible(ctx context.Context, snap *feed.Snapshot, cands []*liste
 		rolesProp := ""
 		if managesRoles {
 			roles = access.ResolveRoles(snap, held[i])
-			if len(roles) == 0 && snap.Authorizer.RequireRoles {
+			if len(roles) == 0 && snap.RequireRoles() {
 				continue
 			}
 			rolesProp = snap.Authorizer.RolesProperty

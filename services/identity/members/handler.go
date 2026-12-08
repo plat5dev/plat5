@@ -31,7 +31,22 @@ func NewHandler(store *Store, src *feed.Source) *Handler {
 	return &Handler{store: store, src: src}
 }
 
-func (h *Handler) Mount(r fiber.Router) {
+func (h *Handler) Mount(r fiber.Router, operatorOnly ...fiber.Handler) {
+	mountOp := func(reg func(string, any, ...any) fiber.Router, path string, handler fiber.Handler) {
+		var chain []any
+		for _, mw := range operatorOnly {
+			if mw != nil {
+				chain = append(chain, mw)
+			}
+		}
+		if len(chain) == 0 {
+			reg(path, handler)
+			return
+		}
+		chain = append(chain, handler)
+		reg(path, chain[0], chain[1:]...)
+	}
+
 	r.Get("/nodes/:node_id/children/:kind", h.ListChildren)
 	r.Post("/nodes/:node_id/children/:kind", h.CreateChild)
 	r.Post("/roots/:kind", h.CreateRoot)
@@ -39,7 +54,7 @@ func (h *Handler) Mount(r fiber.Router) {
 	r.Patch("/nodes/:node_id/security-policy", h.PatchSecurityPolicy)
 
 	r.Get("/nodes/:node_id/members", h.ListMembers)
-	r.Post("/nodes/:node_id/members", h.AddMember)
+	mountOp(r.Post, "/nodes/:node_id/members", h.AddMember)
 	r.Post("/nodes/:node_id/members/lookup", h.LookupMembers)
 	r.Get("/nodes/:node_id/members/:member_id", h.GetMember)
 	r.Patch("/nodes/:node_id/members/:member_id/status", h.SetMemberStatus)
@@ -48,17 +63,20 @@ func (h *Handler) Mount(r fiber.Router) {
 	r.Post("/nodes/:node_id/members/:member_id/keys", h.CreateMemberKey)
 	r.Patch("/nodes/:node_id/members/:member_id/keys/:key_id", h.PatchMemberKey)
 	r.Delete("/nodes/:node_id/members/:member_id/keys/:key_id", h.RevokeMemberKey)
-	r.Get("/members/:member_id/user", h.MemberUser)
+	mountOp(r.Get, "/members/:member_id/user", h.MemberUser)
 
-	r.Get("/users", h.LookupUser)
+	mountOp(r.Get, "/users", h.LookupUser)
 	r.Get("/users/:user_id", h.GetUser)
 	r.Patch("/users/:user_id", h.SetName)
 	r.Delete("/users/:user_id", h.DeleteAccount)
-	r.Patch("/users/:user_id/status", h.SetStatus)
-	r.Get("/users/:user_id/idp-links", h.ListIdPLinks)
-	r.Post("/users/:user_id/idp-links", h.AddIdPLink)
-	r.Delete("/users/:user_id/idp-links/:link_id", h.DeleteIdPLink)
+	mountOp(r.Patch, "/users/:user_id/status", h.SetStatus)
+	mountOp(r.Get, "/users/:user_id/rate-limit-tier", h.GetUserRateLimitTier)
+	mountOp(r.Patch, "/users/:user_id/rate-limit-tier", h.SetUserRateLimitTier)
+	mountOp(r.Get, "/users/:user_id/idp-links", h.ListIdPLinks)
+	mountOp(r.Post, "/users/:user_id/idp-links", h.AddIdPLink)
+	mountOp(r.Delete, "/users/:user_id/idp-links/:link_id", h.DeleteIdPLink)
 	r.Get("/users/:user_id/nodes", h.UserNodes)
+	r.Get("/users/:user_id/memberships", h.UserMemberships)
 	r.Get("/users/:user_id/keys", h.ListUserKeys)
 	r.Post("/users/:user_id/keys", h.CreateUserKey)
 	r.Patch("/users/:user_id/keys/:key_id", h.PatchUserKey)
@@ -97,6 +115,20 @@ type UserResponse struct {
 	Status string  `json:"status"`
 }
 
+type UserMembershipRootResponse struct {
+	ID          string  `json:"id"`
+	Kind        string  `json:"kind"`
+	Slug        *string `json:"slug"`
+	DisplayName string  `json:"display_name"`
+	Status      string  `json:"status"`
+}
+
+type UserMembershipResponse struct {
+	MemberID string                     `json:"member_id"`
+	Status   string                     `json:"status"`
+	Root     UserMembershipRootResponse `json:"root"`
+}
+
 type IdPLinkResponse struct {
 	ID        string `json:"id"`
 	Issuer    string `json:"issuer"`
@@ -119,6 +151,8 @@ type UserKeyResponse struct {
 	AllowedCIDRs       []string `json:"allowed_cidrs"`
 	AllowedPermissions []string `json:"allowed_permissions"`
 	AllowedRoots       []string `json:"allowed_roots"`
+	AllowUserScope     bool     `json:"allow_user_scope"`
+	AllowTreeScope     bool     `json:"allow_tree_scope"`
 	ExpiresAt          *string  `json:"expires_at"`
 	CreatedAt          string   `json:"created_at"`
 	RevokedAt          *string  `json:"revoked_at"`
@@ -223,6 +257,7 @@ func userKeyResponse(k *UserKey) UserKeyResponse {
 	return UserKeyResponse{
 		ID: k.ID, Name: k.Name, KeyPrefix: k.KeyPrefix,
 		AllowedCIDRs: cidrs, AllowedPermissions: perms, AllowedRoots: roots,
+		AllowUserScope: k.AllowUserScope, AllowTreeScope: k.AllowTreeScope,
 		ExpiresAt: httpx.FormatTimePtr(k.ExpiresAt),
 		CreatedAt: httpx.FormatTime(k.CreatedAt), RevokedAt: httpx.FormatTimePtr(k.RevokedAt),
 		Key: k.Secret,
@@ -278,6 +313,9 @@ func mapErr(c fiber.Ctx, err error, msg, resource, resourceID string) error {
 	var resID any
 	if resourceID != "" {
 		resID = resourceID
+	}
+	if stderrors.Is(err, ErrForbidden) {
+		return errors.ForbiddenError("allowed_roots", resource, resID)
 	}
 	return httpx.MapDB(c.Context(), err, msg, httpx.DBErr{NotFound: ErrNotFound, Resource: resource, ResourceID: resID})
 }

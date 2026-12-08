@@ -2,7 +2,9 @@ package config
 
 import (
 	"bytes"
+	"encoding"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -18,9 +20,15 @@ import (
 )
 
 const (
-	schemaBase = "https://plat5.com/schema/"
-	maxErrors  = 50
+	schemaBase             = "https://plat5.com/schema/"
+	maxErrors              = 50
+	maxNormalizedJSONBytes = 16 << 20 // 16 MiB
+	maxNormalizedJSONDepth = 1024
 )
+
+// ErrNormalizedJSONTooLarge is returned by NormalizeJSON when the serialized
+// JSON payload exceeds maxNormalizedJSONBytes.
+var ErrNormalizedJSONTooLarge = fmt.Errorf("normalized JSON exceeds %d bytes", maxNormalizedJSONBytes)
 
 var (
 	schemaOnce       sync.Once
@@ -400,13 +408,142 @@ func FieldPath(instance any, location []string) string {
 	return b.String()
 }
 
+type boundedJSONWriter struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (w *boundedJSONWriter) remaining() int {
+	return w.max - w.buf.Len()
+}
+
+func (w *boundedJSONWriter) Write(p []byte) (int, error) {
+	if len(p) > w.remaining() {
+		return 0, ErrNormalizedJSONTooLarge
+	}
+	return w.buf.Write(p)
+}
+
+func (w *boundedJSONWriter) WriteByte(c byte) error {
+	if w.remaining() < 1 {
+		return ErrNormalizedJSONTooLarge
+	}
+	return w.buf.WriteByte(c)
+}
+
+func (w *boundedJSONWriter) WriteString(s string) error {
+	if len(s) > w.remaining() {
+		return ErrNormalizedJSONTooLarge
+	}
+	_, err := w.buf.WriteString(s)
+	return err
+}
+
+func writeBoundedJSON(w *boundedJSONWriter, v any, depth int) error {
+	if depth > maxNormalizedJSONDepth {
+		return errors.New("JSON nesting depth exceeded")
+	}
+	if v == nil {
+		return w.WriteString("null")
+	}
+	switch t := v.(type) {
+	case json.Marshaler:
+		b, err := json.Marshal(t)
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(b)
+		return err
+	case encoding.TextMarshaler:
+		b, err := json.Marshal(t)
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(b)
+		return err
+	case map[string]any:
+		if t == nil {
+			return w.WriteString("null")
+		}
+		if err := w.WriteByte('{'); err != nil {
+			return err
+		}
+		keys := make([]string, 0, len(t))
+		for k := range t {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for i, k := range keys {
+			if i > 0 {
+				if err := w.WriteByte(','); err != nil {
+					return err
+				}
+			}
+			if len(k)+2 > w.remaining() {
+				return ErrNormalizedJSONTooLarge
+			}
+			kb, err := json.Marshal(k)
+			if err != nil {
+				return err
+			}
+			if _, err := w.Write(kb); err != nil {
+				return err
+			}
+			if err := w.WriteByte(':'); err != nil {
+				return err
+			}
+			if err := writeBoundedJSON(w, t[k], depth+1); err != nil {
+				return err
+			}
+		}
+		return w.WriteByte('}')
+	case []any:
+		if t == nil {
+			return w.WriteString("null")
+		}
+		if err := w.WriteByte('['); err != nil {
+			return err
+		}
+		for i, item := range t {
+			if i > 0 {
+				if err := w.WriteByte(','); err != nil {
+					return err
+				}
+			}
+			if err := writeBoundedJSON(w, item, depth+1); err != nil {
+				return err
+			}
+		}
+		return w.WriteByte(']')
+	case string:
+		if len(t)+2 > w.remaining() {
+			return ErrNormalizedJSONTooLarge
+		}
+		b, err := json.Marshal(t)
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(b)
+		return err
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(b)
+		return err
+	}
+}
+
 // NormalizeJSON round-trips a Go value (e.g. from YAML unmarshaling) through
 // JSON with UseNumber() so schema validation and struct decoding see canonical JSON types.
+// Output size is bounded to maxNormalizedJSONBytes (16 MiB) to guard against expansion bombs.
 func NormalizeJSON(v any) (any, []byte, error) {
-	raw, err := json.Marshal(v)
-	if err != nil {
+	w := boundedJSONWriter{max: maxNormalizedJSONBytes}
+	if err := writeBoundedJSON(&w, v, 0); err != nil {
 		return nil, nil, err
 	}
+	raw := w.buf.Bytes()
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var out any

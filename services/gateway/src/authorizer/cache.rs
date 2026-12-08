@@ -297,6 +297,7 @@ mod tests {
 
     use serde_json::json;
 
+    use super::super::config::DEFAULT_AUTHORIZER_AUTH_SCHEME;
     use super::*;
     use crate::authorizer::{AuthzenAction, AuthzenResource, AuthzenSubject};
 
@@ -336,6 +337,7 @@ mod tests {
             cache_ttl: Duration::from_secs(cache_secs),
             negative_cache_ttl: Duration::from_secs(cache_secs),
             token: None,
+            auth_scheme: DEFAULT_AUTHORIZER_AUTH_SCHEME.into(),
             roles_property: None,
             require_roles: false,
         }

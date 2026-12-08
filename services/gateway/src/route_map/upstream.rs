@@ -238,7 +238,6 @@ fn is_unreserved_or_subdelim(b: u8) -> bool {
                 | b'*'
                 | b'+'
                 | b','
-                | b';'
                 | b'='
         )
 }
@@ -349,6 +348,12 @@ mod tests {
         assert_eq!(fill("a b"), Ok("/w/a%20b".into()));
         assert_eq!(fill("a%20b"), Ok("/w/a%20b".into()));
         assert_eq!(fill("%41"), Ok("/w/A".into()));
+        // Semicolons (raw or percent-encoded) are always encoded as %3B to
+        // block servlet/Spring matrix path-param traversal (`..;foo`).
+        assert_eq!(fill("..;foo"), Ok("/w/..%3Bfoo".into()));
+        assert_eq!(fill("..%3bfoo"), Ok("/w/..%3Bfoo".into()));
+        assert_eq!(fill("..%3Bfoo"), Ok("/w/..%3Bfoo".into()));
+        assert_eq!(fill("a;b=1"), Ok("/w/a%3Bb=1".into()));
 
         // Resource IDs stay decoded rather than URI-encoded.
         let p = params(&[("id", "doc 1")]);

@@ -32,8 +32,9 @@ func LatestVersion() string {
 }
 
 // Migrate applies migrations as the schema owner and grants appRole exact
-// runtime privileges (no DDL, no schema ownership, append-only on events,
-// immutable log_state.timeline_id).
+// runtime privileges (no DDL, no schema ownership, append-only on events and
+// node_ancestors, no DELETE on soft-deleted nodes/members, immutable
+// log_state.timeline_id).
 func Migrate(ctx context.Context, pool *pgxpool.Pool, appRole string) error {
 	return MigrateWithOptions(ctx, pool, appRole, false, nil)
 }
@@ -81,12 +82,17 @@ func MigrateSchemaWithOptions(ctx context.Context, pool *pgxpool.Pool, schema st
 
 func grantAppRole(ctx context.Context, conn *pgxpool.Conn, quotedSchema, appRole string) error {
 	role := pgx.Identifier{appRole}.Sanitize()
-	crudTables := []string{
+	// Tables that keep permanent tombstones (soft-delete/purge/remove only):
+	// identity_app never executes DELETE FROM nodes or DELETE FROM members.
+	noDeleteTables := []string{
 		"nodes",
-		"node_ancestors",
+		"members",
+	}
+	// Tables where runtime operations genuinely DELETE rows (account erasure,
+	// member/SA removal, tree purge teardown, RBAC/invite/invalidation cleanup).
+	crudTables := []string{
 		"principals",
 		"idp_links",
-		"members",
 		"groups",
 		"group_members",
 		"custom_roles",
@@ -107,8 +113,12 @@ func grantAppRole(ctx context.Context, conn *pgxpool.Conn, quotedSchema, appRole
 		"GRANT SELECT ON " + quotedSchema + ".log_state TO " + role,
 		"GRANT UPDATE (pruned_xid, pruned_seq) ON " + quotedSchema + ".log_state TO " + role,
 		"GRANT SELECT, INSERT ON " + quotedSchema + ".events TO " + role,
+		"GRANT SELECT, INSERT ON " + quotedSchema + ".node_ancestors TO " + role,
 		"GRANT USAGE, SELECT ON SEQUENCE " + quotedSchema + ".events_id_seq TO " + role,
 		"GRANT USAGE, SELECT ON SEQUENCE " + quotedSchema + ".admit_invalidations_id_seq TO " + role,
+	}
+	for _, tbl := range noDeleteTables {
+		grants = append(grants, "GRANT SELECT, INSERT, UPDATE ON "+quotedSchema+"."+tbl+" TO "+role)
 	}
 	for _, tbl := range crudTables {
 		grants = append(grants, "GRANT SELECT, INSERT, UPDATE, DELETE ON "+quotedSchema+"."+tbl+" TO "+role)
@@ -125,8 +135,9 @@ func grantAppRole(ctx context.Context, conn *pgxpool.Conn, quotedSchema, appRole
 
 // CheckAppRole refuses to start `identity serve` if the connected role is a
 // superuser, owns schema identity, can create objects in the schema, can
-// mutate/delete/truncate lifecycle events or log_state.timeline_id, or lacks
-// required runtime grants.
+// mutate/delete/truncate lifecycle events, node_ancestors, or
+// log_state.timeline_id, can delete/truncate soft-deleted nodes or members, or
+// lacks required runtime grants.
 func CheckAppRole(ctx context.Context, pool *pgxpool.Pool) error {
 	var table *string
 	if err := pool.QueryRow(ctx, `SELECT to_regclass('identity.nodes')::text`).Scan(&table); err != nil {
@@ -148,7 +159,7 @@ func CheckAppRole(ctx context.Context, pool *pgxpool.Pool) error {
 
 	var me string
 	var isSuper, ownsSchema, canCreate bool
-	var canMutateEvents, canTamperState bool
+	var canMutateEvents, canTamperState, canMutateProtected bool
 	var canReadWriteNodes, canWriteEvents, canState, canSeq bool
 	if err := pool.QueryRow(ctx, `
 		SELECT current_user,
@@ -161,10 +172,21 @@ func CheckAppRole(ctx context.Context, pool *pgxpool.Pool) error {
 			(has_table_privilege('identity.log_state', 'INSERT')
 				OR has_table_privilege('identity.log_state', 'DELETE')
 				OR has_column_privilege('identity.log_state', 'timeline_id', 'UPDATE')),
+			(has_table_privilege('identity.nodes', 'DELETE')
+				OR has_table_privilege('identity.nodes', 'TRUNCATE')
+				OR has_table_privilege('identity.node_ancestors', 'UPDATE')
+				OR has_table_privilege('identity.node_ancestors', 'DELETE')
+				OR has_table_privilege('identity.node_ancestors', 'TRUNCATE')
+				OR has_table_privilege('identity.members', 'DELETE')
+				OR has_table_privilege('identity.members', 'TRUNCATE')),
 			(has_table_privilege('identity.nodes', 'SELECT')
 				AND has_table_privilege('identity.nodes', 'INSERT')
 				AND has_table_privilege('identity.nodes', 'UPDATE')
-				AND has_table_privilege('identity.nodes', 'DELETE')
+				AND has_table_privilege('identity.node_ancestors', 'SELECT')
+				AND has_table_privilege('identity.node_ancestors', 'INSERT')
+				AND has_table_privilege('identity.members', 'SELECT')
+				AND has_table_privilege('identity.members', 'INSERT')
+				AND has_table_privilege('identity.members', 'UPDATE')
 				AND has_table_privilege('identity.service_account_api_keys', 'INSERT')
 				AND has_table_privilege('identity.admit_invalidations', 'DELETE')),
 			(has_table_privilege('identity.events', 'SELECT')
@@ -177,10 +199,10 @@ func CheckAppRole(ctx context.Context, pool *pgxpool.Pool) error {
 		FROM pg_roles r
 		JOIN pg_namespace n ON n.nspname = 'identity'
 		WHERE r.rolname = current_user
-	`).Scan(&me, &isSuper, &ownsSchema, &canCreate, &canMutateEvents, &canTamperState, &canReadWriteNodes, &canWriteEvents, &canState, &canSeq); err != nil {
+	`).Scan(&me, &isSuper, &ownsSchema, &canCreate, &canMutateEvents, &canTamperState, &canMutateProtected, &canReadWriteNodes, &canWriteEvents, &canState, &canSeq); err != nil {
 		return err
 	}
-	if isSuper || ownsSchema || canCreate || canMutateEvents || canTamperState {
+	if isSuper || ownsSchema || canCreate || canMutateEvents || canTamperState || canMutateProtected {
 		return fmt.Errorf("%w: role %q holds elevated or DDL privileges on schema identity; run serve as the least-privilege app role", ErrBadAppRole, me)
 	}
 	if !canReadWriteNodes || !canWriteEvents || !canState || !canSeq {

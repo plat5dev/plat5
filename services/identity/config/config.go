@@ -16,27 +16,32 @@ import (
 )
 
 const (
-	defaultPort              = "3000"
-	defaultInternalPort      = "3001"
-	defaultSecretBrand       = "plat5"
-	maxSecretBrandLen        = 32
-	defaultAuthorizerTimeout = 2 * time.Second
+	defaultPort                 = "3000"
+	defaultInternalPort         = "3001"
+	defaultSecretBrand          = "plat5"
+	maxSecretBrandLen           = 32
+	minOrchestrationTokenLen    = 16
+	defaultAuthorizerTimeout    = 2 * time.Second
+	defaultAuthorizerAuthScheme = "Bearer"
+	maxTimeoutDurationMs        = int64(36_500) * 86_400 * 1000 // 36500d, safely inside int64 ns
 )
 
 // Config is process-level identity service configuration.
 // OTEL_* and LOG_LEVEL stay in the shared telemetry package.
 // There is no SMTP configuration: identity does not send invite (or any) email.
 type Config struct {
-	Port                     string
-	InternalPort             string
-	DatabaseURL              string
-	AppRole                  string
-	SecretBrand              string
-	ControlPlaneURL          string
-	Authorizer               *feed.Authorizer
-	GatewaySigningKeys       map[string]ed25519.PublicKey
-	OperatorSigningKeys      map[string]ed25519.PublicKey
-	RequireUpstreamSignature bool
+	Port                       string
+	InternalPort               string
+	DatabaseURL                string
+	AppRole                    string
+	SecretBrand                string
+	ControlPlaneURL            string
+	Authorizer                 *feed.Authorizer
+	OrchestrationToken         string
+	GatewaySigningKeys         map[string]ed25519.PublicKey
+	OperatorSigningKeys        map[string]ed25519.PublicKey
+	UpstreamSigningAuthorities []string
+	RequireUpstreamSignature   bool
 }
 
 // Load reads configuration for the given subcommand (`serve`, `migrate`, `healthcheck`).
@@ -104,8 +109,14 @@ func LoadFrom(cmd string, lookupEnv func(string) (string, bool)) (Config, error)
 		}
 		urlRaw, urlSet := lookupEnv("AUTHORIZER_URL")
 		tokRaw, tokSet := lookupEnv("AUTHORIZER_TOKEN")
+		schemeRaw, schemeSet := lookupEnv("AUTHORIZER_AUTH_SCHEME")
 		timeoutRaw, timeoutSet := lookupEnv("AUTHORIZER_TIMEOUT")
-		authorizer, err := parseAuthorizerEnv(urlRaw, urlSet, tokRaw, tokSet, timeoutRaw, timeoutSet)
+		authorizer, err := parseAuthorizerEnv(urlRaw, urlSet, tokRaw, tokSet, schemeRaw, schemeSet, timeoutRaw, timeoutSet)
+		if err != nil {
+			return Config{}, err
+		}
+		orchRaw, orchSet := lookupEnv("ORCHESTRATION_TOKEN")
+		orchToken, err := parseOrchestrationToken(orchRaw, orchSet)
 		if err != nil {
 			return Config{}, err
 		}
@@ -121,6 +132,13 @@ func LoadFrom(cmd string, lookupEnv func(string) (string, bool)) (Config, error)
 			opKeys, err = signing.ParsePublicKeys(raw)
 			if err != nil {
 				return Config{}, fmt.Errorf("OPERATOR_SIGNING_PUBLIC_KEYS: %w", err)
+			}
+		}
+		var authorities []string
+		if raw := strings.TrimSpace(getenv("UPSTREAM_SIGNING_AUTHORITIES")); raw != "" {
+			authorities, err = signing.ParseAuthorities(raw)
+			if err != nil {
+				return Config{}, fmt.Errorf("UPSTREAM_SIGNING_AUTHORITIES: %w", err)
 			}
 		}
 		requireSig := false
@@ -139,15 +157,17 @@ func LoadFrom(cmd string, lookupEnv func(string) (string, bool)) (Config, error)
 		}
 
 		return Config{
-			Port:                     port,
-			InternalPort:             intPort,
-			DatabaseURL:              databaseURL,
-			SecretBrand:              brand,
-			ControlPlaneURL:          controlPlane,
-			Authorizer:               authorizer,
-			GatewaySigningKeys:       gwKeys,
-			OperatorSigningKeys:      opKeys,
-			RequireUpstreamSignature: requireSig,
+			Port:                       port,
+			InternalPort:               intPort,
+			DatabaseURL:                databaseURL,
+			SecretBrand:                brand,
+			ControlPlaneURL:            controlPlane,
+			Authorizer:                 authorizer,
+			OrchestrationToken:         orchToken,
+			GatewaySigningKeys:         gwKeys,
+			OperatorSigningKeys:        opKeys,
+			UpstreamSigningAuthorities: authorities,
+			RequireUpstreamSignature:   requireSig,
 		}, nil
 
 	default:
@@ -173,14 +193,112 @@ func hasNonPrintableASCII(s string) bool {
 	return false
 }
 
-func parseAuthorizerEnv(urlRaw string, urlSet bool, tokRaw string, tokSet bool, timeoutRaw string, timeoutSet bool) (*feed.Authorizer, error) {
+// isHTTPToken reports whether s is a non-empty RFC 7235 / RFC 7230 HTTP token (`1*tchar`).
+func isHTTPToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		isSym := c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' ||
+			c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' ||
+			c == '`' || c == '|' || c == '~'
+		if !isAlpha && !isDigit && !isSym {
+			return false
+		}
+	}
+	return true
+}
+
+func parseOrchestrationToken(raw string, set bool) (string, error) {
+	if !set {
+		return "", nil
+	}
+	if hasControlChar(raw) || hasNonPrintableASCII(raw) {
+		return "", fmt.Errorf("ORCHESTRATION_TOKEN must contain only printable ASCII HTTP header characters")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	for _, r := range trimmed {
+		if unicode.IsSpace(r) {
+			return "", fmt.Errorf("ORCHESTRATION_TOKEN must not contain whitespace")
+		}
+	}
+	if len(trimmed) < minOrchestrationTokenLen {
+		return "", fmt.Errorf("ORCHESTRATION_TOKEN must be at least %d characters", minOrchestrationTokenLen)
+	}
+	return trimmed, nil
+}
+
+// parseAuthorizerTimeout parses a positive duration with unit ms, s, m, h, or d
+// (e.g. 500ms, 2s, 1m, 1h, 1d), rejecting zero, negative, leading zeros, invalid
+// units, and values exceeding 36500d (matching gateway and operator).
+func parseAuthorizerTimeout(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, fmt.Errorf("%q is not a positive duration such as 500ms, 2s, 1m, 1h, or 1d", raw)
+	}
+	var numPart string
+	var multMs int64
+	switch {
+	case strings.HasSuffix(s, "ms"):
+		numPart = s[:len(s)-2]
+		multMs = 1
+	case strings.HasSuffix(s, "s"):
+		numPart = s[:len(s)-1]
+		multMs = 1_000
+	case strings.HasSuffix(s, "m"):
+		numPart = s[:len(s)-1]
+		multMs = 60_000
+	case strings.HasSuffix(s, "h"):
+		numPart = s[:len(s)-1]
+		multMs = 3_600_000
+	case strings.HasSuffix(s, "d"):
+		numPart = s[:len(s)-1]
+		multMs = 86_400_000
+	default:
+		return 0, fmt.Errorf("%q is not a positive duration such as 500ms, 2s, 1m, 1h, or 1d", raw)
+	}
+	if len(numPart) == 0 || numPart[0] < '1' || numPart[0] > '9' {
+		return 0, fmt.Errorf("%q is not a positive duration such as 500ms, 2s, 1m, 1h, or 1d", raw)
+	}
+	for i := 1; i < len(numPart); i++ {
+		if numPart[i] < '0' || numPart[i] > '9' {
+			return 0, fmt.Errorf("%q is not a positive duration such as 500ms, 2s, 1m, 1h, or 1d", raw)
+		}
+	}
+	n, err := strconv.ParseInt(numPart, 10, 64)
+	if err != nil || n <= 0 || n > maxTimeoutDurationMs/multMs {
+		return 0, fmt.Errorf("%q exceeds maximum duration (36500d)", raw)
+	}
+	return time.Duration(n*multMs) * time.Millisecond, nil
+}
+
+func parseAuthorizerEnv(urlRaw string, urlSet bool, tokRaw string, tokSet bool, schemeRaw string, schemeSet bool, timeoutRaw string, timeoutSet bool) (*feed.Authorizer, error) {
 	timeout := defaultAuthorizerTimeout
 	if timeoutSet && strings.TrimSpace(timeoutRaw) != "" {
-		d, err := feed.ParseDuration(strings.TrimSpace(timeoutRaw))
+		d, err := parseAuthorizerTimeout(timeoutRaw)
 		if err != nil {
 			return nil, fmt.Errorf("AUTHORIZER_TIMEOUT: %w", err)
 		}
 		timeout = d
+	}
+
+	authScheme := defaultAuthorizerAuthScheme
+	if schemeSet {
+		if hasControlChar(schemeRaw) || hasNonPrintableASCII(schemeRaw) {
+			return nil, fmt.Errorf("AUTHORIZER_AUTH_SCHEME must be a valid RFC 7235 auth scheme token")
+		}
+		if trimmed := strings.TrimSpace(schemeRaw); trimmed != "" {
+			if !isHTTPToken(trimmed) {
+				return nil, fmt.Errorf("AUTHORIZER_AUTH_SCHEME %q must be a valid RFC 7235 auth scheme token", schemeRaw)
+			}
+			authScheme = trimmed
+		}
 	}
 
 	if tokSet && hasControlChar(tokRaw) {
@@ -234,9 +352,10 @@ func parseAuthorizerEnv(urlRaw string, urlSet bool, tokRaw string, tokSet bool, 
 
 	u := strings.TrimRight(trimmedURL, "/")
 	return &feed.Authorizer{
-		URL:     u,
-		Timeout: timeout,
-		Token:   trimmedTok,
+		URL:        u,
+		Timeout:    timeout,
+		Token:      trimmedTok,
+		AuthScheme: authScheme,
 	}, nil
 }
 

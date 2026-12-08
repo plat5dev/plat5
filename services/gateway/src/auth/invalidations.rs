@@ -34,6 +34,13 @@ const RETRY_BACKOFF: &[Duration] = &[
     Duration::from_secs(5),
     Duration::from_secs(10),
 ];
+/// Short backoff when a poll hits a lagging identity replica reporting an older
+/// `config_revision`, preventing tight CPU/HTTP spin-loops behind a load balancer.
+const LAGGING_BACKOFF: &[Duration] = &[
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+];
 
 /// Opaque Postgres 17 commit-visibility cursor: `"<timeline>:<xid8>:<seq>"` (`P4-1`, `B-2`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -287,6 +294,22 @@ impl InvalidationTracker {
             .unwrap_or(0)
     }
 
+    /// `config_revision` query value sent on steady-state invalidation long-polls.
+    ///
+    /// Normally echoes `feed_config_revision`. When the gateway's control-plane
+    /// snapshot rewound below `feed_config_revision` (CP PITR rewind without an
+    /// identity DB timeline reset), sends `snap.saturating_sub(1).max(0)` so
+    /// identity's `currentRev > clientConfigRev` check wakes immediately once
+    /// identity serves `snap` instead of blocking for `> old_rev`.
+    pub(crate) fn poll_config_revision(&self) -> i64 {
+        let st = self.inner.state.read().unwrap_or_else(|e| e.into_inner());
+        let feed = st.feed_config_revision.unwrap_or(0);
+        match st.snapshot_config_revision {
+            Some(snap) if snap < feed => snap.saturating_sub(1).max(0),
+            _ => feed,
+        }
+    }
+
     pub fn cursor(&self) -> Option<InvalidationCursor> {
         self.inner
             .state
@@ -300,15 +323,19 @@ impl InvalidationTracker {
     ///
     /// - Before initial sync: returns `Ok(None)` (entries stay valid until
     ///   initial sync bumps `global_gen`).
-    /// - Once synced: parses `answer_cursor`. If empty (e.g. unknown API key),
-    ///   stamps `stamp.cursor`. If present and on the same timeline as
-    ///   `stamp.cursor`, takes `min(stamp.cursor, answer_cursor)` so an
-    ///   in-flight invalidation can never be hidden. If the timeline forked
-    ///   mid-flight, returns `Err(UncacheableCursor)` so the caller serves the answer uncached.
+    /// - Once synced: parses `answer_cursor_raw`. If empty and `answer_valid`
+    ///   is `false` (e.g. unknown API key), stamps `stamp.cursor`. If empty and
+    ///   `answer_valid` is `true`, returns `Err(UncacheableCursor)` so the
+    ///   caller serves the answer uncached rather than masking revocations. If
+    ///   present and on the same timeline as `stamp.cursor`, takes
+    ///   `min(stamp.cursor, answer_cursor)` so an in-flight invalidation can
+    ///   never be hidden. If the timeline forked mid-flight, returns
+    ///   `Err(UncacheableCursor)` so the caller serves the answer uncached.
     pub fn entry_cursor(
         &self,
         stamp: &AdmitStamp,
         answer_cursor_raw: &str,
+        answer_valid: bool,
     ) -> Result<Option<InvalidationCursor>, UncacheableCursor> {
         if !stamp.synced {
             return Ok(None);
@@ -317,6 +344,9 @@ impl InvalidationTracker {
             return Ok(None);
         };
         if answer_cursor_raw.trim().is_empty() {
+            if answer_valid {
+                return Err(UncacheableCursor);
+            }
             return Ok(Some(stamp_cur.clone()));
         }
         let Some(ans_cur) = InvalidationCursor::parse(answer_cursor_raw) else {
@@ -398,9 +428,16 @@ impl InvalidationTracker {
 
     /// Applies one page from `GET /internal/admit-invalidations`.
     pub async fn apply_page(&self, page: FeedPage, initial_sync: bool) {
+        let _ = self.apply_page_checked(page, initial_sync).await;
+    }
+
+    /// Applies one page from `GET /internal/admit-invalidations` and returns
+    /// `true` when the page came from a lagging replica reporting an older
+    /// `config_revision` without a `reset`/timeline change.
+    pub(crate) async fn apply_page_checked(&self, page: FeedPage, initial_sync: bool) -> bool {
         let Some(head_cursor) = InvalidationCursor::parse(&page.head) else {
             warn!(head = %page.head, "ignoring invalidation page with unparseable head cursor");
-            return;
+            return false;
         };
 
         if initial_sync {
@@ -412,7 +449,7 @@ impl InvalidationTracker {
             st.synced = true;
             // Flush anything cached before initial sync connected.
             st.global_gen = st.global_gen.wrapping_add(1);
-            return;
+            return false;
         }
 
         let timeline_changed = {
@@ -437,11 +474,12 @@ impl InvalidationTracker {
                 metrics::record_admit_invalidation("config_revision");
             }
             metrics::record_admit_invalidation("reset");
-            return;
+            return false;
         }
 
         // Apply per-target epochs BEFORE advancing `cursor` so concurrent
         // lookups never observe the new cursor without the new epochs.
+        let had_events = !page.events.is_empty();
         let mut max_seen = self.cursor().unwrap_or_else(|| head_cursor.clone());
         let mut max_user: Option<InvalidationCursor> = None;
 
@@ -460,7 +498,7 @@ impl InvalidationTracker {
                 st.global_gen = st.global_gen.wrapping_add(1);
                 drop(st);
                 metrics::record_admit_invalidation("reset");
-                return;
+                return false;
             }
             if ev_cursor.pos() > max_seen.pos() {
                 max_seen = ev_cursor.clone();
@@ -488,14 +526,46 @@ impl InvalidationTracker {
         }
 
         let mut st = self.inner.state.write().unwrap_or_else(|e| e.into_inner());
-        let rev_changed = st
-            .feed_config_revision
-            .is_some_and(|prev| prev != page.config_revision);
-        st.feed_config_revision = Some(page.config_revision);
-        if rev_changed {
-            st.global_gen = st.global_gen.wrapping_add(1);
+        let mut rev_advanced = false;
+        let mut lagging_revision = false;
+        match st.feed_config_revision {
+            None => {
+                st.feed_config_revision = Some(page.config_revision);
+            }
+            Some(cur) if page.config_revision > cur => {
+                st.feed_config_revision = Some(page.config_revision);
+                st.global_gen = st.global_gen.wrapping_add(1);
+                rev_advanced = true;
+            }
+            Some(cur) if page.config_revision < cur => {
+                if st.snapshot_config_revision == Some(page.config_revision) {
+                    // Control-plane PITR rewind without an identity DB timeline
+                    // reset: adopt the rewound revision and flush stale entries.
+                    st.feed_config_revision = Some(page.config_revision);
+                    st.global_gen = st.global_gen.wrapping_add(1);
+                    rev_advanced = true;
+                } else {
+                    // Lagging identity replica behind a LB during rolling apply/upgrade:
+                    // keep the higher revision and do NOT thrash global_gen.
+                    lagging_revision = true;
+                }
+            }
+            Some(cur) => {
+                // When polling with a lower revision (snapshot_config_revision < feed),
+                // identity immediately echoes `cur` with no events; back off to avoid
+                // a tight spin-loop until both sides converge.
+                if !had_events && st.snapshot_config_revision.is_some_and(|snap| snap < cur) {
+                    lagging_revision = true;
+                }
+            }
         }
-        st.cursor = Some(max_seen);
+        let should_advance_cursor = st
+            .cursor
+            .as_ref()
+            .is_none_or(|prev| !prev.same_timeline(&max_seen) || max_seen.pos() > prev.pos());
+        if should_advance_cursor {
+            st.cursor = Some(max_seen);
+        }
         if let Some(u) = max_user {
             let should_advance = st
                 .user_cursor
@@ -506,9 +576,10 @@ impl InvalidationTracker {
             }
         }
         drop(st);
-        if rev_changed {
+        if rev_advanced {
             metrics::record_admit_invalidation("config_revision");
         }
+        lagging_revision
     }
 
     /// Spawns the background long-poll follower against identity's internal port.
@@ -628,9 +699,10 @@ pub(crate) async fn follow_loop(
     }
 
     // 2. Steady-state long-poll loop.
+    let mut lagging_streak = 0usize;
     loop {
         let after = tracker.cursor().map(|c| c.to_string()).unwrap_or_default();
-        let rev = tracker.feed_config_revision();
+        let rev = tracker.poll_config_revision();
         let query = [
             ("after", after.as_str()),
             ("config_revision", &rev.to_string()),
@@ -651,7 +723,15 @@ pub(crate) async fn follow_loop(
                     disconnected_logged = false;
                 }
                 attempt = 0;
-                tracker.apply_page(page, false).await;
+                if tracker.apply_page_checked(page, false).await {
+                    let delay = LAGGING_BACKOFF[lagging_streak.min(LAGGING_BACKOFF.len() - 1)];
+                    lagging_streak = lagging_streak.saturating_add(1);
+                    if sleep_or_shutdown(delay, &mut shutdown).await {
+                        return;
+                    }
+                } else {
+                    lagging_streak = 0;
+                }
             }
             Ok(None) => {
                 if disconnected_logged {
@@ -659,12 +739,14 @@ pub(crate) async fn follow_loop(
                     disconnected_logged = false;
                 }
                 attempt = 0;
+                lagging_streak = 0;
             }
             Err(err) => {
                 if !disconnected_logged {
                     warn!(error = %err, "admit invalidation feed disconnected; falling back to TTL until reconnected");
                     disconnected_logged = true;
                 }
+                lagging_streak = 0;
                 let delay = RETRY_BACKOFF[attempt.min(RETRY_BACKOFF.len() - 1)];
                 attempt = attempt.saturating_add(1);
                 if sleep_or_shutdown(delay, &mut shutdown).await {
@@ -746,7 +828,7 @@ mod tests {
         let other_tree = admitted(&[("organization", "01org2")], &["organization:read"]);
         let user_ans = user();
 
-        let c = tracker.entry_cursor(&stamp, &cur(10)).unwrap();
+        let c = tracker.entry_cursor(&stamp, &cur(10), true).unwrap();
         assert!(
             tracker
                 .is_fresh(&tree_ans, stamp.global_gen, c.as_ref(), 1)
@@ -846,7 +928,7 @@ mod tests {
 
         // Member invalidation hits MEMBER at seq 13.
         let stamp2 = tracker.snapshot_before_admit();
-        let c2 = tracker.entry_cursor(&stamp2, &cur(13)).unwrap();
+        let c2 = tracker.entry_cursor(&stamp2, &cur(13), true).unwrap();
         assert!(
             tracker
                 .is_fresh(&tree_ans, stamp2.global_gen, c2.as_ref(), 1)
@@ -892,7 +974,7 @@ mod tests {
 
         let stamp = tracker.snapshot_before_admit();
         let ans = user();
-        let c = tracker.entry_cursor(&stamp, "tl1:500:50").unwrap();
+        let c = tracker.entry_cursor(&stamp, "tl1:500:50", true).unwrap();
         assert!(
             tracker
                 .is_fresh(&ans, stamp.global_gen, c.as_ref(), 41)
@@ -926,10 +1008,129 @@ mod tests {
         assert!(tracker.accepts_config_revision(3));
         assert!(!tracker.accepts_config_revision(41));
         let stamp_after = tracker.snapshot_before_admit();
-        let c_after = tracker.entry_cursor(&stamp_after, "tl2:120:0").unwrap();
+        let c_after = tracker
+            .entry_cursor(&stamp_after, "tl2:120:0", true)
+            .unwrap();
         assert!(
             tracker
                 .is_fresh(&ans, stamp_after.global_gen, c_after.as_ref(), 3)
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn cp_pitr_rewind_without_identity_reset_adopts_rewound_revision_and_heals_cache() {
+        let tracker = InvalidationTracker::new(Duration::from_secs(300));
+        tracker.observe_snapshot_revision(41);
+        tracker
+            .apply_page(
+                FeedPage {
+                    head: "tl1:500:50".into(),
+                    config_revision: 41,
+                    reset: false,
+                    events: vec![],
+                },
+                true,
+            )
+            .await;
+
+        let stamp_41 = tracker.snapshot_before_admit();
+        let ans = user();
+        let cur_41 = tracker.entry_cursor(&stamp_41, "tl1:500:50", true).unwrap();
+        assert!(tracker.accepts_config_revision(41));
+        assert_eq!(tracker.poll_config_revision(), 41);
+        assert!(
+            tracker
+                .is_fresh(&ans, stamp_41.global_gen, cur_41.as_ref(), 41)
+                .await
+        );
+
+        // Control plane does PITR rewind 41 -> 3 while identity DB stays on the
+        // same timeline `tl1` (no `reset: true`).
+        tracker.observe_snapshot_revision(3);
+        let gen_after_snap = tracker.global_gen();
+        assert!(gen_after_snap > stamp_41.global_gen);
+        assert!(!tracker.accepts_config_revision(41));
+        assert!(
+            !tracker.accepts_config_revision(3),
+            "until identity feed catches up, rev 3 is served uncached"
+        );
+        assert!(
+            tracker.poll_config_revision() < 3,
+            "poll revision must drop below 3 so identity wakes at rev 3 instead of blocking for > 41"
+        );
+
+        // While identity hasn't rewound yet (still returning 41 with no events),
+        // apply_page_checked requests backoff without thrashing global_gen.
+        assert!(
+            tracker
+                .apply_page_checked(
+                    FeedPage {
+                        head: "tl1:500:50".into(),
+                        config_revision: 41,
+                        reset: false,
+                        events: vec![],
+                    },
+                    false,
+                )
+                .await
+        );
+        assert_eq!(tracker.global_gen(), gen_after_snap);
+        assert_eq!(tracker.feed_config_revision(), 41);
+
+        // A lagging replica reporting an unrelated lower revision (e.g. 2 != snap 3)
+        // is still treated as lagging and does not overwrite feed_config_revision.
+        assert!(
+            tracker
+                .apply_page_checked(
+                    FeedPage {
+                        head: "tl1:500:50".into(),
+                        config_revision: 2,
+                        reset: false,
+                        events: vec![],
+                    },
+                    false,
+                )
+                .await
+        );
+        assert_eq!(tracker.global_gen(), gen_after_snap);
+        assert_eq!(tracker.feed_config_revision(), 41);
+
+        // Once identity reports rev 3 on the same timeline `tl1` with `reset: false`,
+        // gateway adopts feed_config_revision = 3, bumps global_gen, and restores caching.
+        assert!(
+            !tracker
+                .apply_page_checked(
+                    FeedPage {
+                        head: "tl1:500:50".into(),
+                        config_revision: 3,
+                        reset: false,
+                        events: vec![],
+                    },
+                    false,
+                )
+                .await
+        );
+        assert_eq!(tracker.feed_config_revision(), 3);
+        assert!(
+            tracker.global_gen() > gen_after_snap,
+            "adopting rewound feed revision must bump global_gen"
+        );
+        assert!(tracker.accepts_config_revision(3));
+        assert!(!tracker.accepts_config_revision(41));
+        assert_eq!(tracker.poll_config_revision(), 3);
+
+        // Prior rev 41 entry stays invalid; new rev 3 entries cache normally.
+        assert!(
+            !tracker
+                .is_fresh(&ans, stamp_41.global_gen, cur_41.as_ref(), 41)
+                .await
+        );
+        let stamp_3 = tracker.snapshot_before_admit();
+        let cur_3 = tracker.entry_cursor(&stamp_3, "tl1:500:50", true).unwrap();
+        assert!(
+            tracker
+                .is_fresh(&ans, stamp_3.global_gen, cur_3.as_ref(), 3)
                 .await
         );
     }
@@ -1062,5 +1263,216 @@ mod tests {
         );
         assert_eq!(tracker.feed_config_revision(), 3);
         assert_eq!(tracker.cursor().unwrap().to_string(), "tl2:100:0");
+    }
+
+    #[tokio::test]
+    async fn empty_cursor_is_uncacheable_for_valid_admits_and_allowed_for_invalid_keys() {
+        let tracker = InvalidationTracker::new(Duration::from_secs(300));
+        // Before initial sync, empty cursor returns Ok(None) for TTL fallback.
+        let pre_sync = tracker.snapshot_before_admit();
+        assert_eq!(tracker.entry_cursor(&pre_sync, "", true), Ok(None));
+        assert_eq!(tracker.entry_cursor(&pre_sync, "", false), Ok(None));
+
+        tracker
+            .apply_page(
+                FeedPage {
+                    head: cur(10),
+                    config_revision: 1,
+                    reset: false,
+                    events: vec![],
+                },
+                true,
+            )
+            .await;
+
+        let stamp = tracker.snapshot_before_admit();
+        // Once synced, valid answers with an empty cursor MUST NOT be cached.
+        assert_eq!(
+            tracker.entry_cursor(&stamp, "", true),
+            Err(UncacheableCursor)
+        );
+        assert_eq!(
+            tracker.entry_cursor(&stamp, "   ", true),
+            Err(UncacheableCursor)
+        );
+        // Invalid credentials (valid == false) keep the stamp cursor fallback.
+        assert_eq!(
+            tracker.entry_cursor(&stamp, "", false),
+            Ok(Some(InvalidationCursor::parse(&cur(10)).unwrap()))
+        );
+    }
+
+    #[tokio::test]
+    async fn lagging_replica_alternating_revisions_do_not_bounce_or_thrash_global_gen() {
+        use std::sync::Mutex;
+        use std::time::Instant;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Direct apply_page_checked verification.
+        let tracker = InvalidationTracker::new(Duration::from_secs(300));
+        assert!(
+            !tracker
+                .apply_page_checked(
+                    FeedPage {
+                        head: cur(10),
+                        config_revision: 1,
+                        reset: false,
+                        events: vec![],
+                    },
+                    true,
+                )
+                .await
+        );
+        assert!(
+            !tracker
+                .apply_page_checked(
+                    FeedPage {
+                        head: cur(10),
+                        config_revision: 2,
+                        reset: false,
+                        events: vec![],
+                    },
+                    false,
+                )
+                .await
+        );
+        let gen_at_rev2 = tracker.global_gen();
+        assert_eq!(tracker.feed_config_revision(), 2);
+
+        // Alternating rev 1 / rev 2 from lagging vs fresh replicas behind a LB:
+        // must NOT overwrite feed_config_revision downward or thrash global_gen.
+        for _ in 0..5 {
+            assert!(
+                tracker
+                    .apply_page_checked(
+                        FeedPage {
+                            head: cur(10),
+                            config_revision: 1,
+                            reset: false,
+                            events: vec![],
+                        },
+                        false,
+                    )
+                    .await,
+                "rev 1 < cur 2 must be reported as lagging"
+            );
+            assert_eq!(tracker.feed_config_revision(), 2);
+            assert_eq!(tracker.global_gen(), gen_at_rev2);
+
+            assert!(
+                !tracker
+                    .apply_page_checked(
+                        FeedPage {
+                            head: cur(10),
+                            config_revision: 2,
+                            reset: false,
+                            events: vec![],
+                        },
+                        false,
+                    )
+                    .await
+            );
+            assert_eq!(tracker.feed_config_revision(), 2);
+            assert_eq!(tracker.global_gen(), gen_at_rev2);
+        }
+
+        // 2. End-to-end follow_loop: alternating rev 2 / rev 1 responses stay at
+        //    config_revision=2, never thrash global_gen, and apply backoff sleep.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let queries_ref = seen_queries.clone();
+        let (done_tx, mut done_rx) = watch::channel(false);
+
+        tokio::spawn(async move {
+            let mut step = 0usize;
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                queries_ref.lock().unwrap().push(req_line);
+                step += 1;
+                let resp = match step {
+                    1 => {
+                        let body = r#"{"head":"tl1:100:10","config_revision":2,"reset":false,"events":[]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    2 | 4 => {
+                        // Lagging replica still at rev 1.
+                        let body = r#"{"head":"tl1:100:10","config_revision":1,"reset":false,"events":[]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    3 => {
+                        // Fresh replica at rev 2.
+                        let body = r#"{"head":"tl1:100:10","config_revision":2,"reset":false,"events":[]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    _ => {
+                        let _ = done_tx.send(true);
+                        "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let loop_tracker = InvalidationTracker::new(Duration::from_secs(300));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let started = Instant::now();
+        let handle = tokio::spawn(follow_loop(
+            loop_tracker.clone(),
+            client,
+            format!("http://{addr}/internal/admit-invalidations"),
+            shutdown_rx,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(4), done_rx.wait_for(|&d| d))
+            .await
+            .expect("follow_loop completed alternating polls")
+            .unwrap();
+        let elapsed = started.elapsed();
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+
+        assert!(
+            elapsed >= Duration::from_millis(400),
+            "two lagging rev-1 responses must back off instead of tight-spinning (elapsed={elapsed:?})"
+        );
+        assert_eq!(loop_tracker.feed_config_revision(), 2);
+        // Only initial sync bumped global_gen (0 -> 1); no thrashing from rev 1 responses.
+        assert_eq!(loop_tracker.global_gen(), 1);
+        let qs = seen_queries.lock().unwrap().clone();
+        for q in qs.iter().skip(1) {
+            assert!(
+                q.contains("config_revision=2"),
+                "follower must keep sending config_revision=2, got: {q}"
+            );
+        }
     }
 }

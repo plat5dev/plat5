@@ -47,7 +47,12 @@ func (h *Handler) AddMember(c fiber.Ctx) error {
 	if req.IdP != nil {
 		in.Issuer, in.Subject = req.IdP.Issuer, req.IdP.Subject
 	}
-	m, b, err := h.store.AddMember(access.WithFiberCaller(c), h.src.Current(), httpx.PathParam(c, "node_id"), in)
+	nodeID := httpx.PathParam(c, "node_id")
+	ctx, err := access.FiberCallerContext(c, nodeID)
+	if err != nil {
+		return err
+	}
+	m, b, err := h.store.AddMember(ctx, h.src.Current(), nodeID, in)
 	if err != nil {
 		return mapErr(c, err, "failed to add member", "member", "")
 	}
@@ -190,8 +195,13 @@ func (h *Handler) CreateInvite(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
+	nodeID := httpx.PathParam(c, "node_id")
+	ctx, err := access.FiberCallerContext(c, nodeID)
+	if err != nil {
+		return err
+	}
 	snap := h.src.Current()
-	inv, err := h.store.CreateInvite(access.WithFiberCaller(c), snap, httpx.PathParam(c, "node_id"), in)
+	inv, err := h.store.CreateInvite(ctx, snap, nodeID, in)
 	if err != nil {
 		return mapErr(c, err, "failed to create invite", "invite", "")
 	}
@@ -222,7 +232,8 @@ func (h *Handler) Redeem(c fiber.Ctx) error {
 		return err
 	}
 	userID := httpx.PathParam(c, "user_id")
-	r, err := h.store.Redeem(c.Context(), h.src.Current(), userID, strings.TrimSpace(req.Token))
+	ctx := access.WithCredentialScope(c.Context(), access.CredentialScopeFromFiber(c))
+	r, err := h.store.Redeem(ctx, h.src.Current(), userID, strings.TrimSpace(req.Token))
 	if err != nil {
 		return mapErr(c, err, "failed to redeem invite", "user", userID)
 	}

@@ -14,9 +14,10 @@ import (
 )
 
 const (
-	DefaultListLimit = 50
-	MaxListLimit     = 100
-	MaxBodyBytes     = 1 << 20 // 1 MiB
+	DefaultListLimit   = 50
+	MaxListLimit       = 100
+	PublicMaxBodyBytes = 64 << 10 // 64 KiB, aligned with gateway Content-Digest body buffer
+	MaxBodyBytes       = 1 << 20  // 1 MiB (internal write/ingestion surface)
 )
 
 type loggerKey struct{}

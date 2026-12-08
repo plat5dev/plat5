@@ -43,6 +43,8 @@ const (
 	treeLockSpace int32 = 0x706c6135 // "pla5"
 	// slugLockSpace serializes concurrent auto-generated root slugs on the same base.
 	slugLockSpace int32 = 0x706c6136 // "pla6"
+	// sweeperLockSpace serializes periodic Sweeper ticks per schema across replicas.
+	sweeperLockSpace int32 = 0x706c6137 // "pla7"
 )
 
 var ErrNotFound = stderrors.New("node not found")
@@ -70,6 +72,7 @@ type Store struct {
 	pool         *pgxpool.Pool
 	tracer       trace.Tracer
 	now          func() time.Time
+	customClock  bool
 	onInvalidate func()
 	onEvent      func()
 }
@@ -90,20 +93,35 @@ func (s *Store) WithEventNotifier(fn func()) {
 	s.onEvent = fn
 }
 
-func (s *Store) notify(res lifecycle.CommitResult) {
+func (s *Store) notify(ctx context.Context, res lifecycle.CommitResult) {
 	if res.WroteEvents && s.onEvent != nil {
 		s.onEvent()
 	}
 	if res.WroteInvalidations && s.onInvalidate != nil {
 		s.onInvalidate()
 	}
+	lifecycle.NotifyCommit(ctx, s.pool, res)
 }
 
 // WithClock is the store with a fixed notion of now, for tests of grace.
 func (s *Store) WithClock(now func() time.Time) *Store {
 	c := *s
 	c.now = now
+	c.customClock = true
 	return &c
+}
+
+// dbNow returns Postgres's authoritative now() in production to avoid clock
+// skew across replicas, while honoring an injected WithClock in tests.
+func (s *Store) dbNow(ctx context.Context, q dbx.Querier) (time.Time, error) {
+	if s.customClock && s.now != nil {
+		return s.now().UTC(), nil
+	}
+	var now time.Time
+	if err := q.QueryRow(ctx, `SELECT now()`).Scan(&now); err != nil {
+		return time.Time{}, err
+	}
+	return now.UTC(), nil
 }
 
 const nodeColumns = `id, kind, parent_id, root_id, slug, display_name, status, rate_limit_tier, deleted_at, purge_after, deletion_id, created_at, updated_at`
@@ -165,7 +183,7 @@ func (s *Store) Create(ctx context.Context, snap *feed.Snapshot, in CreateInput)
 	if err := tx.Commit(ctx); err != nil {
 		return nil, op.Fail(err)
 	}
-	s.notify(res)
+	s.notify(ctx, res)
 	metrics.RecordNodeOps("created", 1)
 	op.OK("created")
 	return n, nil
@@ -416,6 +434,22 @@ func (s *Store) GetRateLimitTier(ctx context.Context, nodeID string) (*string, e
 	return n.RateLimitTier, nil
 }
 
+// ValidateRateLimitTier normalizes and validates an optional rate_limit_tier
+// value against the deployment's configured tiers. Nil returns (nil, nil).
+func ValidateRateLimitTier(snap *feed.Snapshot, tier *string) (*string, error) {
+	if tier == nil {
+		return nil, nil
+	}
+	t := strings.TrimSpace(*tier)
+	if !rateLimitTierRe.MatchString(t) {
+		return nil, errors.FieldError("rate_limit_tier", "Tier must be 1 to 64 lowercase letters, digits, ':', '.', '_' or '-'.")
+	}
+	if snap == nil || !snap.RateLimitTiers[t] {
+		return nil, errors.FieldError("rate_limit_tier", fmt.Sprintf("Unknown rate limit tier %q.", t))
+	}
+	return &t, nil
+}
+
 // SetRateLimitTier sets or clears a root node's rate_limit_tier, validating
 // non-nil values against the deployment's configured rate-limit tiers.
 // Non-root nodes return ErrNotFound. Changing the tier emits a root admit invalidation.
@@ -423,16 +457,9 @@ func (s *Store) SetRateLimitTier(ctx context.Context, snap *feed.Snapshot, nodeI
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "set_node_rate_limit_tier", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
-	var normalized *string
-	if tier != nil {
-		t := strings.TrimSpace(*tier)
-		if !rateLimitTierRe.MatchString(t) {
-			return nil, nil, op.Expected("invalid", errors.FieldError("rate_limit_tier", "Tier must be 1 to 64 lowercase letters, digits, ':', '.', '_' or '-'."))
-		}
-		if snap == nil || !snap.RateLimitTiers[t] {
-			return nil, nil, op.Expected("unknown tier", errors.FieldError("rate_limit_tier", fmt.Sprintf("Unknown rate limit tier %q.", t)))
-		}
-		normalized = &t
+	normalized, err := ValidateRateLimitTier(snap, tier)
+	if err != nil {
+		return nil, nil, op.Expected("invalid", err)
 	}
 	if !id.Valid(nodeID) {
 		return nil, nil, op.Expected("not found", ErrNotFound)
@@ -468,7 +495,7 @@ func (s *Store) SetRateLimitTier(ctx context.Context, snap *feed.Snapshot, nodeI
 	if err := tx.Commit(ctx); err != nil {
 		return nil, nil, op.Fail(err)
 	}
-	s.notify(commitRes)
+	s.notify(ctx, commitRes)
 	op.OK("ok")
 	return before, normalized, nil
 }

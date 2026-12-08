@@ -61,7 +61,7 @@ func generateBuiltinTemplates(c *Config, serviceName string) []builtinRouteTempl
 	sort.Strings(kindNames)
 
 	managesRoles := c.Authorizer == nil || c.ManagesRoles()
-	customRolesRoutes := c.Authorizer == nil
+	customRolesRoutes := c.Authorizer == nil && c.CustomRoles.Enabled
 
 	var out []builtinRouteTemplate
 	if serviceName == AuditService {
@@ -279,7 +279,8 @@ func generateBuiltinTemplates(c *Config, serviceName string) []builtinRouteTempl
 		builtinRouteTemplate{scope: UserScope, path: "/user", upstream: userPrefix, method: "PATCH"},
 		builtinRouteTemplate{scope: UserScope, path: "/user", upstream: userPrefix, method: "DELETE", requireJWT: true},
 		builtinRouteTemplate{scope: UserScope, path: "/user/nodes", upstream: userPrefix + "/nodes", method: "GET"},
-		builtinRouteTemplate{scope: UserScope, path: "/user/keys", upstream: userPrefix + "/keys", method: "GET"},
+		builtinRouteTemplate{scope: UserScope, path: "/user/memberships", upstream: userPrefix + "/memberships", method: "GET"},
+		builtinRouteTemplate{scope: UserScope, path: "/user/keys", upstream: userPrefix + "/keys", method: "GET", requireJWT: true},
 		builtinRouteTemplate{scope: UserScope, path: "/user/keys", upstream: userPrefix + "/keys", method: "POST", requireJWT: true},
 		builtinRouteTemplate{scope: UserScope, path: "/user/keys/{key_id}", upstream: userPrefix + "/keys/{key_id}", method: "PATCH", requireJWT: true},
 		builtinRouteTemplate{scope: UserScope, path: "/user/keys/{key_id}", upstream: userPrefix + "/keys/{key_id}", method: "DELETE", requireJWT: true},
@@ -306,7 +307,7 @@ func expandBuiltin(
 	pubPaths := make([]string, len(templates))
 	keys := make([]routeShapeKey, len(templates))
 	for i, tpl := range templates {
-		pub := computePublicPath(c, tpl.scope, tpl.path)
+		pub := computePublicPath(c, tpl.scope, "", tpl.path)
 		pubPaths[i] = pub
 		k := makeRouteShapeKey(tpl.method, pub)
 		keys[i] = k
@@ -409,10 +410,15 @@ func expandBuiltin(
 		if ov, hasOv := overridesByKey[k]; hasOv {
 			ovAt := fmt.Sprintf("%s.overrides.%s", serviceName, ov.raw)
 			if ov.cfg.Permissions != nil {
-				if !isKind {
+				if !isKind && !scopeInfo.isUser {
 					*errs = append(*errs, FieldError{
 						Path:    ovAt + ".permissions",
 						Message: fmt.Sprintf("a %s route takes no permissions", tpl.scope),
+					})
+				} else if scopeInfo.isUser && ov.cfg.Permissions.AnyMember {
+					*errs = append(*errs, FieldError{
+						Path:    ovAt + ".permissions",
+						Message: "any_member is only valid in a kind scope; list permissions or omit permissions on a user route",
 					})
 				} else {
 					perms = ov.cfg.Permissions
@@ -431,6 +437,16 @@ func expandBuiltin(
 			}
 			if ov.cfg.RequireJWT != nil {
 				requireJWT = *ov.cfg.RequireJWT
+			}
+			if scopeInfo.isUser && requireJWT && perms != nil {
+				errPath := ovAt + ".permissions"
+				if ov.cfg.Permissions == nil {
+					errPath = ovAt + ".require_jwt"
+				}
+				*errs = append(*errs, FieldError{
+					Path:    errPath,
+					Message: "permissions on a user route cannot be combined with require_jwt: true (require_jwt refuses all API keys and narrowed tokens)",
+				})
 			}
 			if ov.cfg.Resource != nil {
 				params, _ := CheckPath(tpl.path)

@@ -57,6 +57,17 @@ func (s *Store) CreateUserKey(ctx context.Context, userID string, in UserKeyCrea
 	if err != nil {
 		return nil, op.Expected("invalid", err)
 	}
+	allowUserScope := true
+	if in.AllowUserScope != nil {
+		allowUserScope = *in.AllowUserScope
+	}
+	allowTreeScope := true
+	if in.AllowTreeScope != nil {
+		allowTreeScope = *in.AllowTreeScope
+	}
+	if err := validateUserKeyScopes(allowUserScope, allowTreeScope, allowedRoots); err != nil {
+		return nil, op.Expected("invalid", err)
+	}
 	if in.ExpiresAt != nil && !in.ExpiresAt.After(s.now().UTC()) {
 		return nil, op.Expected("invalid", errors.FieldError("expires_at", "Expiry must be in the future."))
 	}
@@ -74,11 +85,11 @@ func (s *Store) CreateUserKey(ctx context.Context, userID string, in UserKeyCrea
 		return nil, op.Fail(err)
 	}
 	k, err := scanUserKey(w.tx.QueryRow(ctx, `
-		INSERT INTO user_api_keys (id, user_id, name, key_prefix, key_hash, allowed_cidrs, allowed_permissions, allowed_roots, expires_at, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		INSERT INTO user_api_keys (id, user_id, name, key_prefix, key_hash, allowed_cidrs, allowed_permissions, allowed_roots, allow_user_scope, allow_tree_scope, expires_at, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		RETURNING `+userKeyColumns,
 		id.New(), userID, name, secret.DisplayPrefix(key, prefix), secret.Hash(key),
-		cidrs, perms, allowedRoots, in.ExpiresAt, s.now().UTC()))
+		cidrs, perms, allowedRoots, allowUserScope, allowTreeScope, in.ExpiresAt, s.now().UTC()))
 	if dbx.IsForeignKeyViolation(err) {
 		return nil, op.Expected("not found", ErrNotFound)
 	}
@@ -99,7 +110,7 @@ func (s *Store) UpdateUserKey(ctx context.Context, userID, keyID string, patch U
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "update_user_key", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
-	if patch.Name == nil && patch.AllowedCIDRs == nil && patch.AllowedPermissions == nil && patch.AllowedRoots == nil && !patch.ExpiresAtSet {
+	if patch.Name == nil && patch.AllowedCIDRs == nil && patch.AllowedPermissions == nil && patch.AllowedRoots == nil && patch.AllowUserScope == nil && patch.AllowTreeScope == nil && !patch.ExpiresAtSet {
 		return nil, nil, op.Expected("invalid", errors.FieldError("", "Nothing to update."))
 	}
 	var newName *string
@@ -176,18 +187,29 @@ func (s *Store) UpdateUserKey(ctx context.Context, userID, keyID string, patch U
 	if patch.AllowedRoots != nil {
 		allowedRoots = newAllowedRoots
 	}
+	allowUserScope := before.AllowUserScope
+	if patch.AllowUserScope != nil {
+		allowUserScope = *patch.AllowUserScope
+	}
+	allowTreeScope := before.AllowTreeScope
+	if patch.AllowTreeScope != nil {
+		allowTreeScope = *patch.AllowTreeScope
+	}
+	if err := validateUserKeyScopes(allowUserScope, allowTreeScope, allowedRoots); err != nil {
+		return nil, nil, op.Expected("invalid", err)
+	}
 	expiresAt := before.ExpiresAt
 	if patch.ExpiresAtSet {
 		expiresAt = patch.ExpiresAt
 	}
 	after, err := scanUserKey(w.tx.QueryRow(ctx, `
-		UPDATE user_api_keys SET name = $3, allowed_cidrs = $4, allowed_permissions = $5, allowed_roots = $6, expires_at = $7
+		UPDATE user_api_keys SET name = $3, allowed_cidrs = $4, allowed_permissions = $5, allowed_roots = $6, allow_user_scope = $7, allow_tree_scope = $8, expires_at = $9
 		WHERE id = $1 AND user_id = $2
-		RETURNING `+userKeyColumns, keyID, userID, name, cidrs, perms, allowedRoots, expiresAt))
+		RETURNING `+userKeyColumns, keyID, userID, name, cidrs, perms, allowedRoots, allowUserScope, allowTreeScope, expiresAt))
 	if err != nil {
 		return nil, nil, op.Fail(err)
 	}
-	if patch.AllowedCIDRs != nil || patch.AllowedPermissions != nil || patch.AllowedRoots != nil || patch.ExpiresAtSet {
+	if patch.AllowedCIDRs != nil || patch.AllowedPermissions != nil || patch.AllowedRoots != nil || patch.AllowUserScope != nil || patch.AllowTreeScope != nil || patch.ExpiresAtSet {
 		w.invalidate(lifecycle.InvalidateKey(keyID))
 	}
 	if err := w.commit(ctx); err != nil {
@@ -220,9 +242,9 @@ func (s *Store) RevokeUserKey(ctx context.Context, userID, keyID string) (*UserK
 		UPDATE user_api_keys k SET revoked_at = COALESCE(k.revoked_at, $3)
 		FROM (SELECT id, revoked_at FROM user_api_keys WHERE id = $1 AND user_id = $2 FOR UPDATE) old
 		WHERE k.id = old.id
-		RETURNING k.id, k.name, k.key_prefix, k.allowed_cidrs, k.allowed_permissions, k.allowed_roots, k.expires_at, k.created_at, k.revoked_at, old.revoked_at IS NULL
+		RETURNING k.id, k.name, k.key_prefix, k.allowed_cidrs, k.allowed_permissions, k.allowed_roots, k.allow_user_scope, k.allow_tree_scope, k.expires_at, k.created_at, k.revoked_at, old.revoked_at IS NULL
 	`, keyID, userID, s.now().UTC()).Scan(
-		&k.ID, &k.Name, &k.KeyPrefix, &k.AllowedCIDRs, &k.AllowedPermissions, &k.AllowedRoots, &k.ExpiresAt, &k.CreatedAt, &k.RevokedAt, &changed,
+		&k.ID, &k.Name, &k.KeyPrefix, &k.AllowedCIDRs, &k.AllowedPermissions, &k.AllowedRoots, &k.AllowUserScope, &k.AllowTreeScope, &k.ExpiresAt, &k.CreatedAt, &k.RevokedAt, &changed,
 	)
 	if dbx.IsNoRows(err) {
 		return nil, false, op.Expected("not found", ErrNotFound)

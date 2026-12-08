@@ -163,7 +163,11 @@ func (p *HTTPPDP) evalChunk(ctx context.Context, authz feed.Authorizer, reqs []A
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if authz.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+authz.Token)
+		scheme := authz.AuthScheme
+		if scheme == "" {
+			scheme = "Bearer"
+		}
+		req.Header.Set("Authorization", scheme+" "+authz.Token)
 	}
 	if rid := httpx.RequestID(ctx); rid != "" {
 		req.Header.Set("X-Request-ID", rid)

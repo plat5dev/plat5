@@ -34,7 +34,8 @@
         {
           "method": "GET",
           "scope": "user",
-          "upstream": "/users/{user.id}/audit-events"
+          "upstream": "/users/{user.id}/audit-events",
+          "user_param": "user.id"
         }
       ],
       "timeouts": {
@@ -500,15 +501,6 @@
           "upstream": "/nodes/{organization.id}/memberships/{member.id}"
         },
         {
-          "method": "GET",
-          "node_param": "organization.id",
-          "permissions": [
-            "organization:bindings:read"
-          ],
-          "scope": "organization",
-          "upstream": "/nodes/{organization.id}/permissions"
-        },
-        {
           "method": "POST",
           "node_param": "organization.id",
           "permissions": [
@@ -525,36 +517,9 @@
           "upstream": "/nodes/{organization.id}/roles"
         },
         {
-          "method": "POST",
-          "node_param": "organization.id",
-          "permissions": [
-            "organization:bindings:write"
-          ],
-          "scope": "organization",
-          "upstream": "/nodes/{organization.id}/roles"
-        },
-        {
           "method": "GET",
           "node_param": "organization.id",
           "permissions": "any_member",
-          "scope": "organization",
-          "upstream": "/nodes/{organization.id}/roles/{role_id}"
-        },
-        {
-          "method": "PATCH",
-          "node_param": "organization.id",
-          "permissions": [
-            "organization:bindings:write"
-          ],
-          "scope": "organization",
-          "upstream": "/nodes/{organization.id}/roles/{role_id}"
-        },
-        {
-          "method": "DELETE",
-          "node_param": "organization.id",
-          "permissions": [
-            "organization:bindings:write"
-          ],
           "scope": "organization",
           "upstream": "/nodes/{organization.id}/roles/{role_id}"
         },
@@ -848,47 +813,62 @@
         {
           "method": "GET",
           "scope": "user",
-          "upstream": "/users/{user.id}"
+          "upstream": "/users/{user.id}",
+          "user_param": "user.id"
         },
         {
           "method": "PATCH",
           "scope": "user",
-          "upstream": "/users/{user.id}"
+          "upstream": "/users/{user.id}",
+          "user_param": "user.id"
         },
         {
           "method": "DELETE",
           "scope": "user",
-          "upstream": "/users/{user.id}"
+          "upstream": "/users/{user.id}",
+          "user_param": "user.id"
         },
         {
           "method": "POST",
           "scope": "user",
-          "upstream": "/users/{user.id}/invites/redeem"
+          "upstream": "/users/{user.id}/invites/redeem",
+          "user_param": "user.id"
         },
         {
           "method": "GET",
           "scope": "user",
-          "upstream": "/users/{user.id}/keys"
+          "upstream": "/users/{user.id}/keys",
+          "user_param": "user.id"
         },
         {
           "method": "POST",
           "scope": "user",
-          "upstream": "/users/{user.id}/keys"
+          "upstream": "/users/{user.id}/keys",
+          "user_param": "user.id"
         },
         {
           "method": "PATCH",
           "scope": "user",
-          "upstream": "/users/{user.id}/keys/{key_id}"
+          "upstream": "/users/{user.id}/keys/{key_id}",
+          "user_param": "user.id"
         },
         {
           "method": "DELETE",
           "scope": "user",
-          "upstream": "/users/{user.id}/keys/{key_id}"
+          "upstream": "/users/{user.id}/keys/{key_id}",
+          "user_param": "user.id"
         },
         {
           "method": "GET",
           "scope": "user",
-          "upstream": "/users/{user.id}/nodes"
+          "upstream": "/users/{user.id}/memberships",
+          "user_param": "user.id"
+        },
+        {
+          "method": "GET",
+          "scope": "user",
+          "upstream": "/users/{user.id}/nodes",
+          "user_param": "user.id"
         }
       ],
       "timeouts": {

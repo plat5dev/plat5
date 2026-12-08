@@ -86,14 +86,31 @@ func normalizeRoleDescription(raw string) (string, error) {
 	return desc, nil
 }
 
-func validateCustomRoleFields(snap *feed.Snapshot, bindableAt, perms []string) ([]string, []string, error) {
+func filterKinds(kinds []string, allowed map[string]bool) []string {
+	if len(kinds) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, len(kinds))
+	for _, k := range kinds {
+		if allowed[k] {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func validateCustomRoleFields(snap *feed.Snapshot, rootKind string, bindableAt, perms []string) ([]string, []string, error) {
 	if len(bindableAt) == 0 {
 		return nil, nil, errors.FieldError("bindable_at", "Choose at least one kind.")
 	}
+	subtree := snap.SubtreeKinds(rootKind)
 	cleanKinds := make([]string, 0, len(bindableAt))
 	for _, k := range bindableAt {
 		if _, ok := snap.Kind(k); !ok {
 			return nil, nil, errors.FieldError("bindable_at", fmt.Sprintf("%q is not a kind.", k))
+		}
+		if !subtree[k] {
+			return nil, nil, errors.FieldError("bindable_at", fmt.Sprintf("%q does not belong to the %s tree.", k, rootKind))
 		}
 		if !slices.Contains(cleanKinds, k) {
 			cleanKinds = append(cleanKinds, k)
@@ -150,12 +167,11 @@ func scanCustomRole(row dbx.Scannable) (RoleView, error) {
 	return r, nil
 }
 
-func predefinedRoleView(r feed.Role) RoleView {
+func predefinedRoleViewWithBindable(r feed.Role, bindable []string) RoleView {
 	perms := r.Permissions
 	if perms == nil {
 		perms = []string{}
 	}
-	bindable := append([]string(nil), r.BindableAt...)
 	if bindable == nil {
 		bindable = []string{}
 	}
@@ -173,31 +189,85 @@ func predefinedRoleView(r feed.Role) RoleView {
 	}
 }
 
+func listPredefinedRolesForNode(snap *feed.Snapshot, nodeKind string, all bool) []RoleView {
+	rootKind := snap.RootKindOf(nodeKind)
+	subtree := snap.SubtreeKinds(rootKind)
+	out := []RoleView{}
+	for _, slug := range snap.RoleSlugs() {
+		r := snap.Roles[slug]
+		bindable := filterKinds(r.BindableAt, subtree)
+		if len(bindable) == 0 {
+			continue
+		}
+		if all || r.BindableAtKind(nodeKind) {
+			out = append(out, predefinedRoleViewWithBindable(r, bindable))
+		}
+	}
+	return out
+}
+
+func getPredefinedRoleForRoot(snap *feed.Snapshot, rootKind, roleRef string) (*RoleView, bool) {
+	r, ok := snap.Role(roleRef)
+	if !ok {
+		return nil, false
+	}
+	bindable := filterKinds(r.BindableAt, snap.SubtreeKinds(rootKind))
+	if len(bindable) == 0 {
+		return nil, false
+	}
+	v := predefinedRoleViewWithBindable(r, bindable)
+	return &v, true
+}
+
+func listPermissionsForRoot(snap *feed.Snapshot, rootKind string) []PermissionView {
+	subtree := snap.SubtreeKinds(rootKind)
+	catalog := snap.PermissionCatalog()
+	names := make([]string, 0, len(catalog))
+	for name := range catalog {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]PermissionView, 0, len(names))
+	for _, name := range names {
+		meta := catalog[name]
+		var bindable []string
+		if len(meta.BindableAt) > 0 {
+			bindable = filterKinds(meta.BindableAt, subtree)
+			if len(bindable) == 0 {
+				continue
+			}
+		} else {
+			bindable = []string{}
+		}
+		out = append(out, PermissionView{
+			Name:        name,
+			Description: meta.Description,
+			BindableAt:  bindable,
+			Assignable:  meta.Assignable,
+		})
+	}
+	return out
+}
+
 // ListRoles returns predefined and root custom roles bindable at nodeID's kind (or
 // all roles in the tree when all is true on a root node; all=true on a
-// non-root returns 422).
-func (s *Store) ListRoles(ctx context.Context, snap *feed.Snapshot, nodeID string, all bool) ([]RoleView, error) {
+// non-root returns 422), along with the tree's effective creator_role.
+func (s *Store) ListRoles(ctx context.Context, snap *feed.Snapshot, nodeID string, all bool) ([]RoleView, string, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "list_roles", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
 
 	if !snap.ManagesRoles() {
-		return nil, op.Expected("disabled", ErrDisabled)
+		return nil, "", op.Expected("disabled", ErrDisabled)
 	}
 	n, err := s.nodes.Get(ctx, nodeID)
 	if err != nil {
-		return nil, op.Reject(err, nodes.ErrNotFound)
+		return nil, "", op.Reject(err, nodes.ErrNotFound)
 	}
 	if all && n.ParentID != nil {
-		return nil, op.Expected("invalid", errors.FieldError("all", "The all parameter is only valid on a root node."))
+		return nil, "", op.Expected("invalid", errors.FieldError("all", "The all parameter is only valid on a root node."))
 	}
-	out := []RoleView{}
-	for _, slug := range snap.RoleSlugs() {
-		r := snap.Roles[slug]
-		if all || r.BindableAtKind(n.Kind) {
-			out = append(out, predefinedRoleView(r))
-		}
-	}
+	out := listPredefinedRolesForNode(snap, n.Kind, all)
 	if snap.CustomRoles {
 		rows, err := s.pool.Query(ctx, `
 			SELECT id, display_name, description, permissions, bindable_at, created_at, updated_at
@@ -206,20 +276,20 @@ func (s *Store) ListRoles(ctx context.Context, snap *feed.Snapshot, nodeID strin
 			ORDER BY id ASC
 		`, n.RootID, all, n.Kind)
 		if err != nil {
-			return nil, op.Fail(err)
+			return nil, "", op.Fail(err)
 		}
 		customs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (RoleView, error) { return scanCustomRole(r) })
 		if err != nil {
-			return nil, op.Fail(err)
+			return nil, "", op.Fail(err)
 		}
 		out = append(out, customs...)
 	}
 	op.OK("ok")
-	return out, nil
+	return out, snap.CreatorRoleFor(n.Kind), nil
 }
 
-// GetRole reads one role by slug (predefined) or ULID (custom role in rootID).
-// Root-only: non-root nodes return nodes.ErrNotFound.
+// GetRole reads one role by slug (predefined in rootID's kind subtree) or ULID
+// (custom role in rootID). Root-only: non-root nodes return nodes.ErrNotFound.
 func (s *Store) GetRole(ctx context.Context, snap *feed.Snapshot, rootID, roleRef string) (*RoleView, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "get_role", dbx.DefaultTimeout)
 	defer cancel()
@@ -228,13 +298,13 @@ func (s *Store) GetRole(ctx context.Context, snap *feed.Snapshot, rootID, roleRe
 	if !snap.ManagesRoles() {
 		return nil, op.Expected("disabled", ErrDisabled)
 	}
-	if err := s.checkRoot(ctx, rootID); err != nil {
+	root, err := s.getRoot(ctx, rootID)
+	if err != nil {
 		return nil, op.Reject(err, nodes.ErrNotFound)
 	}
-	if r, ok := snap.Role(roleRef); ok {
-		v := predefinedRoleView(r)
+	if v, ok := getPredefinedRoleForRoot(snap, root.Kind, roleRef); ok {
 		op.OK("ok")
-		return &v, nil
+		return v, nil
 	}
 	if !snap.CustomRoles || !id.Valid(roleRef) {
 		return nil, op.Expected("not found", ErrNotFound)
@@ -253,9 +323,13 @@ func (s *Store) GetRole(ctx context.Context, snap *feed.Snapshot, rootID, roleRe
 	return &r, nil
 }
 
-func collidesWithPredefinedRole(snap *feed.Snapshot, displayName string) bool {
+func collidesWithPredefinedRole(snap *feed.Snapshot, rootKind, displayName string) bool {
+	subtree := snap.SubtreeKinds(rootKind)
 	lower := strings.ToLower(displayName)
 	for slug, r := range snap.Roles {
+		if len(filterKinds(r.BindableAt, subtree)) == 0 {
+			continue
+		}
 		if strings.ToLower(slug) == lower {
 			return true
 		}
@@ -282,14 +356,7 @@ func (s *Store) CreateCustomRole(ctx context.Context, snap *feed.Snapshot, rootI
 	if err != nil {
 		return nil, op.Expected("invalid", err)
 	}
-	if collidesWithPredefinedRole(snap, displayName) {
-		return nil, op.Expected("conflict", errors.ConflictError("A role with that name already exists.", "display_name", displayName))
-	}
 	desc, err := normalizeRoleDescription(in.Description)
-	if err != nil {
-		return nil, op.Expected("invalid", err)
-	}
-	bindableAt, perms, err := validateCustomRoleFields(snap, in.BindableAt, in.Permissions)
 	if err != nil {
 		return nil, op.Expected("invalid", err)
 	}
@@ -305,6 +372,13 @@ func (s *Store) CreateCustomRole(ctx context.Context, snap *feed.Snapshot, rootI
 	}
 	if err := nodes.Writable(root); err != nil {
 		return nil, op.Reject(err)
+	}
+	if collidesWithPredefinedRole(snap, root.Kind, displayName) {
+		return nil, op.Expected("conflict", errors.ConflictError("A role with that name already exists.", "display_name", displayName))
+	}
+	bindableAt, perms, err := validateCustomRoleFields(snap, root.Kind, in.BindableAt, in.Permissions)
+	if err != nil {
+		return nil, op.Expected("invalid", err)
 	}
 	now := s.now().UTC()
 	if err := access.CheckPermsCeilingTx(ctx, w.tx, snap, root.ID, perms, access.CallerFromContext(ctx), now); err != nil {
@@ -345,11 +419,10 @@ func (s *Store) PatchCustomRole(ctx context.Context, snap *feed.Snapshot, rootID
 	if patch.DisplayName == nil && patch.Description == nil && patch.Permissions == nil && patch.BindableAt == nil {
 		return nil, nil, op.Expected("invalid", errors.FieldError("", "Nothing to update."))
 	}
-	if _, isPredefined := snap.Role(roleID); isPredefined {
-		return nil, nil, op.Expected("predefined role", errors.FieldError("role_id", "Predefined roles cannot be edited."))
-	}
 	if !id.Valid(roleID) {
-		return nil, nil, op.Expected("not found", ErrNotFound)
+		if _, isPredefined := snap.Role(roleID); !isPredefined {
+			return nil, nil, op.Expected("not found", ErrNotFound)
+		}
 	}
 
 	w, err := s.begin(ctx)
@@ -360,6 +433,12 @@ func (s *Store) PatchCustomRole(ctx context.Context, snap *feed.Snapshot, rootID
 	root, err := s.lockedRoot(ctx, w, rootID)
 	if err != nil {
 		return nil, nil, op.Reject(err, nodes.ErrNotFound)
+	}
+	if _, isPredefined := getPredefinedRoleForRoot(snap, root.Kind, roleID); isPredefined {
+		return nil, nil, op.Expected("predefined role", errors.FieldError("role_id", "Predefined roles cannot be edited."))
+	}
+	if !id.Valid(roleID) {
+		return nil, nil, op.Expected("not found", ErrNotFound)
 	}
 	if err := nodes.Writable(root); err != nil {
 		return nil, nil, op.Reject(err)
@@ -380,7 +459,7 @@ func (s *Store) PatchCustomRole(ctx context.Context, snap *feed.Snapshot, rootID
 		if displayName, err = normalizeRoleDisplayName(*patch.DisplayName); err != nil {
 			return nil, nil, op.Expected("invalid", err)
 		}
-		if collidesWithPredefinedRole(snap, displayName) {
+		if collidesWithPredefinedRole(snap, root.Kind, displayName) {
 			return nil, nil, op.Expected("conflict", errors.ConflictError("A role with that name already exists.", "display_name", displayName))
 		}
 	}
@@ -399,7 +478,7 @@ func (s *Store) PatchCustomRole(ctx context.Context, snap *feed.Snapshot, rootID
 		perms = *patch.Permissions
 	}
 	if patch.BindableAt != nil || patch.Permissions != nil {
-		if bindableAt, perms, err = validateCustomRoleFields(snap, bindableAt, perms); err != nil {
+		if bindableAt, perms, err = validateCustomRoleFields(snap, root.Kind, bindableAt, perms); err != nil {
 			return nil, nil, op.Expected("invalid", err)
 		}
 		if err := access.CheckPermsCeilingTx(ctx, w.tx, snap, root.ID, perms, access.CallerFromContext(ctx), s.now().UTC()); err != nil {
@@ -447,9 +526,6 @@ func (s *Store) DeleteCustomRole(ctx context.Context, snap *feed.Snapshot, rootI
 	if !snap.CustomRoles {
 		return nil, op.Expected("disabled", errors.FieldError("custom_roles", "Custom roles are not enabled for this deployment."))
 	}
-	if _, isPredefined := snap.Role(roleID); isPredefined {
-		return nil, op.Expected("predefined role", errors.FieldError("role_id", "Predefined roles cannot be deleted."))
-	}
 	w, err := s.begin(ctx)
 	if err != nil {
 		return nil, op.Fail(err)
@@ -458,6 +534,9 @@ func (s *Store) DeleteCustomRole(ctx context.Context, snap *feed.Snapshot, rootI
 	root, err := s.lockedRoot(ctx, w, rootID)
 	if err != nil {
 		return nil, op.Reject(err, nodes.ErrNotFound)
+	}
+	if _, isPredefined := getPredefinedRoleForRoot(snap, root.Kind, roleID); isPredefined {
+		return nil, op.Expected("predefined role", errors.FieldError("role_id", "Predefined roles cannot be deleted."))
 	}
 	if !id.Valid(roleID) {
 		op.OK("unchanged")
@@ -492,7 +571,7 @@ func (s *Store) DeleteCustomRole(ctx context.Context, snap *feed.Snapshot, rootI
 	return &before, nil
 }
 
-// ListPermissions returns the deployment's permission catalog for rootID.
+// ListPermissions returns the deployment's permission catalog scoped to rootID's kind subtree.
 func (s *Store) ListPermissions(ctx context.Context, snap *feed.Snapshot, rootID string) ([]PermissionView, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "list_permissions", dbx.DefaultTimeout)
 	defer cancel()
@@ -501,29 +580,11 @@ func (s *Store) ListPermissions(ctx context.Context, snap *feed.Snapshot, rootID
 	if snap.ExternalAuthz() {
 		return nil, op.Expected("disabled", ErrDisabled)
 	}
-	if err := s.checkRoot(ctx, rootID); err != nil {
+	root, err := s.getRoot(ctx, rootID)
+	if err != nil {
 		return nil, op.Reject(err, nodes.ErrNotFound)
 	}
-	catalog := snap.PermissionCatalog()
-	names := make([]string, 0, len(catalog))
-	for name := range catalog {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	out := make([]PermissionView, 0, len(names))
-	for _, name := range names {
-		meta := catalog[name]
-		bindable := append([]string(nil), meta.BindableAt...)
-		if bindable == nil {
-			bindable = []string{}
-		}
-		out = append(out, PermissionView{
-			Name:        name,
-			Description: meta.Description,
-			BindableAt:  bindable,
-			Assignable:  meta.Assignable,
-		})
-	}
+	out := listPermissionsForRoot(snap, root.Kind)
 	op.OK("ok")
 	return out, nil
 }

@@ -23,15 +23,30 @@ func NewHandler(store *Store, src *feed.Source) *Handler {
 	return &Handler{store: store, src: src}
 }
 
-func (h *Handler) Mount(r fiber.Router) {
-	r.Get("/nodes", h.List)
+func (h *Handler) Mount(r fiber.Router, operatorOnly ...fiber.Handler) {
+	mountOp := func(reg func(string, any, ...any) fiber.Router, path string, handler fiber.Handler) {
+		var chain []any
+		for _, mw := range operatorOnly {
+			if mw != nil {
+				chain = append(chain, mw)
+			}
+		}
+		if len(chain) == 0 {
+			reg(path, handler)
+			return
+		}
+		chain = append(chain, handler)
+		reg(path, chain[0], chain[1:]...)
+	}
+
+	mountOp(r.Get, "/nodes", h.List)
 	r.Get("/nodes/:node_id", h.Get)
 	r.Patch("/nodes/:node_id", h.Update)
-	r.Get("/nodes/:node_id/rate-limit-tier", h.GetRateLimitTier)
-	r.Patch("/nodes/:node_id/rate-limit-tier", h.SetRateLimitTier)
+	mountOp(r.Get, "/nodes/:node_id/rate-limit-tier", h.GetRateLimitTier)
+	mountOp(r.Patch, "/nodes/:node_id/rate-limit-tier", h.SetRateLimitTier)
 	r.Delete("/nodes/:node_id", h.Delete)
 	r.Post("/nodes/:node_id/restore", h.Restore)
-	r.Post("/nodes/:node_id/release-slug", h.ReleaseSlug)
+	mountOp(r.Post, "/nodes/:node_id/release-slug", h.ReleaseSlug)
 }
 
 // NodeResponse is the one node shape (docs/reference/api/identity.md#node).

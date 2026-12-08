@@ -11,11 +11,16 @@ volumes:
 
 networks:
   # App / edge network: gateway + upstream application services.
+  # App containers on `plat5` have no direct route to `plat5_internal` or `plat5_data` (S-2).
   plat5:
     driver: bridge
-  # Isolated backend network: Postgres, Valkey, control-plane, identity, and audit.
-  # App containers on `plat5` have no direct route to `plat5_internal` (S-2).
+  # Private backend network (egress-capable): control-plane, identity, audit,
+  # migrate jobs, and gateway. Isolated from app containers on `plat5` while
+  # allowing outbound egress for OIDC JWKS, external AuthZEN PDPs, OTLP, and managed DBs.
   plat5_internal:
+    driver: bridge
+  # Strictly internal datastore network (no outbound egress): Postgres and Valkey.
+  plat5_data:
     driver: bridge
     internal: true
 
@@ -39,7 +44,7 @@ services:
       - ./postgres-init.sh:/docker-entrypoint-initdb.d/10-plat5-roles.sh:ro
       - pg_data:/var/lib/postgresql/data
     networks:
-      - plat5_internal
+      - plat5_data
     stop_grace_period: 30s
     deploy:
       resources:
@@ -60,18 +65,21 @@ services:
     labels:
       service.name: valkey
       service.namespace: infra
+    environment:
+      VALKEY_PASSWORD: ${VALKEY_PASSWORD:-}
+      VALKEY_MAXMEMORY: ${VALKEY_MAXMEMORY:-256mb}
+      VALKEY_MAXMEMORY_POLICY: ${VALKEY_MAXMEMORY_POLICY:-allkeys-lru}
     command:
-      - valkey-server
-      - --save
-      - ""
-      - --appendonly
-      - "no"
-      - --maxmemory
-      - "${VALKEY_MAXMEMORY:-256mb}"
-      - --maxmemory-policy
-      - "${VALKEY_MAXMEMORY_POLICY:-allkeys-lru}"
+      - /bin/sh
+      - -ec
+      - |
+        set -- valkey-server --save "" --appendonly no --maxmemory "$$VALKEY_MAXMEMORY" --maxmemory-policy "$$VALKEY_MAXMEMORY_POLICY"
+        if [ -n "$$VALKEY_PASSWORD" ]; then
+          set -- "$$@" --requirepass "$$VALKEY_PASSWORD"
+        fi
+        exec docker-entrypoint.sh "$$@"
     networks:
-      - plat5_internal
+      - plat5_data
     stop_grace_period: 15s
     deploy:
       resources:
@@ -79,7 +87,9 @@ services:
           cpus: "1.0"
           memory: 384M
     healthcheck:
-      test: ["CMD", "valkey-cli", "ping"]
+      test:
+        - CMD-SHELL
+        - 'if [ -n "$$VALKEY_PASSWORD" ]; then [ "$$(VALKEYCLI_AUTH="$$VALKEY_PASSWORD" valkey-cli ping)" = "PONG" ]; else [ "$$(valkey-cli ping)" = "PONG" ]; fi'
       interval: 10s
       timeout: 3s
       retries: 5
@@ -91,8 +101,12 @@ services:
     environment:
       DATABASE_URL: ${CONTROL_PLANE_OWNER_DATABASE_URL:-postgres://control_plane_owner:${CONTROL_PLANE_OWNER_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable}
       APP_ROLE: control_plane_app
+      SSL_CERT_FILE: ${SSL_CERT_FILE:-}
+    volumes:
+      - ${PLAT5_CONFIG_DIR:-./config}:/etc/plat5:ro
     networks:
       - plat5_internal
+      - plat5_data
     depends_on:
       postgres:
         condition: service_healthy
@@ -112,8 +126,10 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
       AUTH_CONFIG_FILE: ${AUTH_CONFIG_FILE:-}
+      JWKS_MAX_STALE_TTL: ${JWKS_MAX_STALE_TTL:-}
       DATABASE_URL: ${CONTROL_PLANE_DATABASE_URL:-postgres://control_plane_app:${CONTROL_PLANE_APP_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable}
       IDENTITY_INTERNAL_URL: http://identity:3001
+      SSL_CERT_FILE: ${SSL_CERT_FILE:-}
       OTEL_SERVICE_NAME: control-plane
       OTEL_RESOURCE_ATTRIBUTES: service.namespace=edge,deployment.environment=prod
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
@@ -123,6 +139,7 @@ services:
       - ${PLAT5_CONFIG_DIR:-./config}:/etc/plat5:ro
     networks:
       - plat5_internal
+      - plat5_data
     depends_on:
       control-plane-migrate:
         condition: service_completed_successfully
@@ -163,6 +180,7 @@ services:
       AUTH_EMAIL_VERIFIED_CLAIM: ${AUTH_EMAIL_VERIFIED_CLAIM:-}
       AUTH_TRUST_EMAIL_CLAIM: ${AUTH_TRUST_EMAIL_CLAIM:-}
       AUTH_SCOPE_CLAIM: ${AUTH_SCOPE_CLAIM:-}
+      JWKS_MAX_STALE_TTL: ${JWKS_MAX_STALE_TTL:-}
       IDENTITY_INTERNAL_URL: http://identity:3001
       ADMIT_CACHE_TTL: ${ADMIT_CACHE_TTL:-5m}
       ADMIT_NEGATIVE_CACHE_TTL: ${ADMIT_NEGATIVE_CACHE_TTL:-10s}
@@ -173,7 +191,7 @@ services:
       RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
       VALKEY_URL: ${VALKEY_URL:-redis://valkey:6379}
       SSL_CERT_FILE: ${SSL_CERT_FILE:-}
-      VALKEY_KEY_PREFIX: ${VALKEY_KEY_PREFIX:-}
+      VALKEY_KEY_PREFIX: ${VALKEY_KEY_PREFIX:-plat5:rl:}
       RATE_LIMIT_AUTH_FAILURE_REQUESTS: ${RATE_LIMIT_AUTH_FAILURE_REQUESTS:-60}
       RATE_LIMIT_AUTH_FAILURE_WINDOW: ${RATE_LIMIT_AUTH_FAILURE_WINDOW:-60s}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
@@ -198,6 +216,7 @@ services:
     networks:
       - plat5
       - plat5_internal
+      - plat5_data
     depends_on:
       valkey:
         condition: service_healthy
@@ -229,8 +248,12 @@ services:
     environment:
       DATABASE_URL: ${IDENTITY_OWNER_DATABASE_URL:-postgres://identity_owner:${IDENTITY_OWNER_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable}
       APP_ROLE: identity_app
+      SSL_CERT_FILE: ${SSL_CERT_FILE:-}
+    volumes:
+      - ${PLAT5_CONFIG_DIR:-./config}:/etc/plat5:ro
     networks:
       - plat5_internal
+      - plat5_data
     depends_on:
       postgres:
         condition: service_healthy
@@ -250,8 +273,10 @@ services:
       SECRET_BRAND: ${SECRET_BRAND:-plat5}
       DATABASE_URL: ${IDENTITY_DATABASE_URL:-postgres://identity_app:${IDENTITY_APP_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable}
       CONTROL_PLANE_URL: http://control-plane:5003
+      SSL_CERT_FILE: ${SSL_CERT_FILE:-}
       UPSTREAM_SIGNING_PUBLIC_KEYS: ${UPSTREAM_SIGNING_PUBLIC_KEYS:-}
       OPERATOR_SIGNING_PUBLIC_KEYS: ${OPERATOR_SIGNING_PUBLIC_KEYS:-}
+      UPSTREAM_SIGNING_AUTHORITIES: ${IDENTITY_SIGNING_AUTHORITIES:-}
       REQUIRE_UPSTREAM_SIGNATURE: ${REQUIRE_UPSTREAM_SIGNATURE:-false}
       AUTHORIZER_URL: ${AUTHORIZER_URL:-}
       AUTHORIZER_TOKEN: ${AUTHORIZER_TOKEN:-}
@@ -261,8 +286,11 @@ services:
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
       OTEL_METRIC_EXPORT_INTERVAL: ${OTEL_METRIC_EXPORT_INTERVAL:-}
+    volumes:
+      - ${PLAT5_CONFIG_DIR:-./config}:/etc/plat5:ro
     networks:
       - plat5_internal
+      - plat5_data
     depends_on:
       identity-migrate:
         condition: service_completed_successfully
@@ -289,8 +317,12 @@ services:
     environment:
       DATABASE_URL: ${AUDIT_OWNER_DATABASE_URL:-postgres://audit_owner:${AUDIT_OWNER_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable}
       WRITER_ROLE: audit_writer
+      SSL_CERT_FILE: ${SSL_CERT_FILE:-}
+    volumes:
+      - ${PLAT5_CONFIG_DIR:-./config}:/etc/plat5:ro
     networks:
       - plat5_internal
+      - plat5_data
     depends_on:
       postgres:
         condition: service_healthy
@@ -309,16 +341,22 @@ services:
       INTERNAL_PORT: 3003
       LOG_LEVEL: ${LOG_LEVEL:-info}
       DATABASE_URL: ${AUDIT_DATABASE_URL:-postgres://audit_writer:${AUDIT_WRITER_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-plat5}?sslmode=disable}
+      SSL_CERT_FILE: ${SSL_CERT_FILE:-}
+      AUDIT_PENDING_TIMEOUT: ${AUDIT_PENDING_TIMEOUT:-15m}
       UPSTREAM_SIGNING_PUBLIC_KEYS: ${UPSTREAM_SIGNING_PUBLIC_KEYS:-}
       OPERATOR_SIGNING_PUBLIC_KEYS: ${OPERATOR_SIGNING_PUBLIC_KEYS:-}
+      UPSTREAM_SIGNING_AUTHORITIES: ${AUDIT_SIGNING_AUTHORITIES:-}
       REQUIRE_UPSTREAM_SIGNATURE: ${REQUIRE_UPSTREAM_SIGNATURE:-false}
       OTEL_SERVICE_NAME: audit
       OTEL_RESOURCE_ATTRIBUTES: service.namespace=audit,deployment.environment=prod
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
       OTEL_METRIC_EXPORT_INTERVAL: ${OTEL_METRIC_EXPORT_INTERVAL:-}
+    volumes:
+      - ${PLAT5_CONFIG_DIR:-./config}:/etc/plat5:ro
     networks:
       - plat5_internal
+      - plat5_data
     depends_on:
       audit-migrate:
         condition: service_completed_successfully

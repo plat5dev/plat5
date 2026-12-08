@@ -24,10 +24,13 @@ e10s:
             GET:
             POST: { permissions: catalog:write }
     user:
+      path_prefix: /user
+      upstream_prefix: /users/{user.id}
       routes:
-        - path: /user/notification-settings
-          upstream: /users/{user.id}/notification-settings
-          methods: [GET, PUT]
+        - path: /notification-settings
+          methods:
+            GET: { permissions: user:notifications:read }
+            PUT: { permissions: user:notifications:write }
     public:
       routes:
         - path: /health
@@ -50,17 +53,19 @@ With the kinds in [`plat5.yml` (kinds)](plat5-yml.md#kinds), the versions route 
 
 | Field | Type | Rule |
 |-------|------|------|
-| `upstream_prefix` | `string?` | Prepended to each route's path to make its default upstream. Placeholders with a dot only ([below](#upstream)) |
+| `path_prefix` | `string?` | Optional literal public path prefix prepended to each route's `path` in this scope (`/` adds nothing). Must be a canonical path with no `{params}`. Never prepended to upstream |
+| `upstream_prefix` | `string?` | Prepended to each route's `path` to make its default upstream (`path_prefix` is not included). Placeholders with a dot only ([below](#upstream)) |
 | `routes` | `array<route>` | At least one |
 
 ### Route fields
 
 | Field | Type | Rule |
 |-------|------|------|
-| `path` | `string` | In a kind scope, relative to the node: `/` is the node itself. In `user` and `public`, absolute |
+| `path_prefix` | `string?` | Optional literal public path prefix override for this route, replacing the scope's `path_prefix` (`""` opts out of the scope's prefix — useful when wrapping a built-in route in the same scope block; must be canonical with no `{params}` when non-empty; never prepended to upstream) |
+| `path` | `string` | In a kind scope, relative to the node (and optional `path_prefix`): `/` is the node (or `path_prefix`) itself. In `user` and `public`, absolute unless `path_prefix` is set on the scope or route |
 | `upstream` | `string?` | A full upstream template, replacing `upstream_prefix` plus `path` |
 | `methods` | `array<string> \| map<string, null \| method>` | The verbs: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`. A list is a map with no overrides. In a map, each verb's `permissions`, `rate_limit`, `audit`, `require_jwt`, and `resource` override the route's |
-| `permissions` | `string \| array<string> \| "any_member"?` | Any one of these permissions admits (single permission string or list), or `any_member` for any active member of the tree (tenancy check; authorizer not consulted). Required for every verb in a kind scope, from the route or the verb. Not in `user` or `public` |
+| `permissions` | `string \| array<string> \| "any_member"?` | Any one of these permissions admits (single permission string or list), or `any_member` for any active member of the tree (kind scopes only; authorizer not consulted). Required for every verb in a kind scope, from the route or the verb. Optional in `user` scope (permission string or list only, never `any_member`, and cannot be combined with `require_jwt: true`) to gate narrowed credentials ([below](#permissions)). Not in `public` |
 | `rate_limit` | `string \| array<string> \| false?` | Policies from `rate_limits` (single policy name or list; [rate limits](plat5-yml.md#rate-limits)). Omitted: `defaults.rate_limit` if set, else unlimited. `false`: unlimited |
 | `audit` | `bool?` | Omitted: the method default. Not in `public` |
 | `allow_deleted` | `bool?` | Default `false`. `true` lets the route's node be deleted (not purged); its own bindings are kept until purge and still count here, so whoever managed the node can restore it. For identity's restore route ([`reference/api/internal.md`](../api/internal.md#admit)). Kind scopes only |
@@ -73,9 +78,9 @@ Unknown fields are **422**.
 
 | Scope | Public path | Placeholders | Permissions |
 |-------|-------------|--------------|-------------|
-| A kind, e.g. `project` | Each kind's `path` piece, root first, then the route's `path`: `/orgs/{organization}/projects/{project}` + `/plans/{plan_id}/versions` | `{<kind>.id}` for the node and each ancestor; `{member.id}`, the caller in that tree | Required |
-| `user` | The route's `path`, as written | `{user.id}`, the caller | None |
-| `public` | The route's `path`, as written | None | None |
+| A kind, e.g. `project` | Each kind's `path` piece, root first, then optional `path_prefix`, then the route's `path`: `/orgs/{organization}/projects/{project}` + `/plans/{plan_id}/versions` | `{<kind>.id}` for the node and each ancestor; `{member.id}`, the caller in that tree | Required |
+| `user` | Optional `path_prefix` plus the route's `path` | `{user.id}`, the caller | Optional (gates narrowed credentials) |
+| `public` | Optional `path_prefix` plus the route's `path` | None | None |
 
 - **Kind params.** The kind pieces' params (`{organization}`, `{project}`) take a slug or a node id; the gateway resolves each under the previous node ([`concepts/access.md`](../../concepts/access.md#how-a-request-is-decided)). They never reach a service, so they never appear in an upstream.
 - **The route's own params** are free: letters, digits, and `_`, not starting with a digit, at most 64 characters. They can't be a kind name. Each param is a whole segment: `/files/{name}.json` is **422**.
@@ -111,6 +116,8 @@ After admit, and before the rate limit, in built-in RBAC mode the caller's permi
 
 A route permission that no role grants is legal in built-in RBAC mode: only `*` grants it, which is deliberate for routes meant for admins alone.
 
+On a **`user`** route, `permissions` is optional (a single permission string or non-empty list; never `any_member`, and cannot be combined with `require_jwt: true`). Un-narrowed user credentials (unscoped JWTs and unrestricted personal `user_key`s with `allow_user_scope: true`) pass every non-`require_jwt` `user` route regardless of `permissions`. A personal `user_key` narrowed by `allowed_permissions` (with `allow_user_scope: true`, regardless of `allow_tree_scope` or `allowed_roots`) or a scoped JWT may call a `user` route **only** when the route declares `permissions` and the credential's `allowed_permissions` / scopes share at least one permission (exact match; `*` is never a wildcard). Un-permissioned `user` routes refuse narrowed credentials with **403**. `user`-scope permissions are checked solely against credential permissions (never node bindings or an external `authorizer`) and do not enter root custom-role `permission_catalog`.
+
 ## `audit`
 
 Whether the gateway records this route and method in the audit log ([`concepts/audit.md`](../../concepts/audit.md)).
@@ -135,11 +142,11 @@ No route may match `/access/routes`, in any method: the gateway answers [route c
 
 The [schema](../../concepts/config.md#schema) defines the shape, and the control plane checks it on every apply, with the [rules](../../concepts/config.md#validation-at-apply) that tie the documents together. Route rules:
 
-- Paths are canonical and refused, not rewritten: no trailing `/` (except `/`), no uppercase outside `{params}`, no empty segment
+- Paths (and optional scope/route `path_prefix`) are canonical and refused, not rewritten: no trailing `/` (except `/`), no uppercase outside `{params}`, no empty segment; `path_prefix` takes no `{params}` (`""` on a route opts out of the scope's `path_prefix`)
 - A path is visible ASCII, at most 1024 bytes, at most 32 params
 - `methods` not empty; map keys are uppercase verbs other than `OPTIONS`
 - Placeholders and upstreams as [above](#upstream)
-- `permissions` stated for every verb in a kind scope; absent in `user` and `public`
+- `permissions` stated for every verb in a kind scope; optional in `user` (no `any_member`, not combined with `require_jwt: true`); absent in `public`
 - `allow_deleted` and `resource` only in kind scopes; `audit` not in `public`
 - `resource` (`{ type, id }`) requires top-level `authorizer` in config and `permissions != "any_member"`, and any `{placeholder}` in `resource.id` must exist in the scope's chain or route params
 - Every `rate_limit` name is a policy; a policy with `count_at` only in a kind scope, at that kind or an ancestor

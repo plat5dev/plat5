@@ -189,6 +189,7 @@ impl Gateway {
                 &ip,
                 presented,
                 &mut ctx.credential,
+                snapshot.authz_mode,
                 snapshot.authorizer.as_ref(),
                 request_id,
             )
@@ -252,7 +253,7 @@ impl Gateway {
         };
 
         // When upstream signing v2 is enabled, compute SHA-256 Content-Digest
-        // for non-streaming bodies that fit inside Pingora's 64 KiB replay buffer.
+        // for empty and non-streaming bodies up to Pingora's 64 KiB replay buffer.
         let content_digest = if self.upstream_signer.is_some() {
             match prebuffer_body_digest(session, ctx).await {
                 Ok(digest) => digest,
@@ -285,22 +286,35 @@ impl Gateway {
                     ..AuditState::default()
                 });
             } else {
-                // Arm outcome tracking BEFORE the intent write so if the intent
-                // actually committed on audit before timing out here, logging()
-                // resolves it to `rejected` (404 from audit if it never landed).
-                ctx.audit = Some(AuditState {
-                    occurred_at: Some(intent.occurred_at.clone()),
-                    ..AuditState::default()
-                });
-                if self.audit.write_intent(&intent).await.is_err() {
-                    return response::write_rejection(
-                        cors,
-                        session,
-                        ctx,
-                        route,
-                        Rejection::Unavailable,
-                    )
-                    .await;
+                match self.audit.write_intent(&intent).await {
+                    Ok(()) => {
+                        ctx.audit = Some(AuditState {
+                            occurred_at: Some(intent.occurred_at.clone()),
+                            ..AuditState::default()
+                        });
+                    }
+                    Err(err) => {
+                        // Only arm a bounded cleanup PATCH when the PUT failed
+                        // ambiguously (timeout / mid-stream IO) and may have
+                        // committed unseen. Definitive refusals (connect refused,
+                        // 4xx/5xx, open breaker) must NOT amplify outages with
+                        // background PATCH retries.
+                        if err == audit::IntentNotWritten::Ambiguous {
+                            ctx.audit = Some(AuditState {
+                                occurred_at: Some(intent.occurred_at.clone()),
+                                cleanup_only: true,
+                                ..AuditState::default()
+                            });
+                        }
+                        return response::write_rejection(
+                            cors,
+                            session,
+                            ctx,
+                            route,
+                            Rejection::Unavailable,
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -331,8 +345,56 @@ enum BodyDigestError {
     Io(Box<Error>),
 }
 
-/// Buffers non-streaming request bodies up to 64 KiB into Pingora's retry
-/// buffer to compute an RFC 9530 SHA-256 `Content-Digest` for `X-Plat5-Signature v2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DigestPlan {
+    /// Request has no body (no `Transfer-Encoding`, `Content-Length` absent or `0`).
+    Empty,
+    /// Buffer up to 64 KiB into Pingora's retry buffer and compute its SHA-256 digest.
+    Buffer,
+    /// Stream without prebuffering (`Content-Digest` omitted).
+    Stream,
+}
+
+fn plan_body_digest(
+    has_transfer_encoding: bool,
+    content_length: Option<u64>,
+    max_body_bytes: u64,
+) -> DigestPlan {
+    if has_transfer_encoding {
+        if max_body_bytes <= MAX_DIGEST_BUFFER_BYTES {
+            DigestPlan::Buffer
+        } else {
+            DigestPlan::Stream
+        }
+    } else {
+        match content_length {
+            Some(0) | None => DigestPlan::Empty,
+            Some(len) if len <= MAX_DIGEST_BUFFER_BYTES && len <= max_body_bytes => {
+                DigestPlan::Buffer
+            }
+            Some(_) => DigestPlan::Stream,
+        }
+    }
+}
+
+fn finalize_prebuffered_digest(total: u64, truncated: bool, hasher: Sha256) -> Option<String> {
+    if truncated {
+        return None;
+    }
+    if total == 0 {
+        return Some(signing::content_digest(b""));
+    }
+    let sum: [u8; 32] = hasher.finalize().into();
+    Some(signing::content_digest_from_hash(sum))
+}
+
+/// Computes the RFC 9530 SHA-256 `Content-Digest` for `X-Plat5-Signature v2`.
+///
+/// Emits the empty-body SHA-256 digest when the body is known to be empty or
+/// buffers to 0 bytes without truncation; buffers non-streaming bodies up to
+/// 64 KiB into Pingora's retry buffer; and returns `Ok(None)` only for streamed
+/// `> 64 KiB` bodies, chunked bodies on routes with `max_body_bytes > 64 KiB`,
+/// or truncated retry buffers.
 async fn prebuffer_body_digest(
     session: &mut Session,
     ctx: &mut GatewayContext,
@@ -348,16 +410,10 @@ async fn prebuffer_body_digest(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok());
 
-    let should_buffer = if has_te {
-        ctx.max_body_bytes <= MAX_DIGEST_BUFFER_BYTES
-    } else {
-        match content_length {
-            Some(0) | None => false,
-            Some(len) => len <= MAX_DIGEST_BUFFER_BYTES && len <= ctx.max_body_bytes,
-        }
-    };
-    if !should_buffer {
-        return Ok(None);
+    match plan_body_digest(has_te, content_length, ctx.max_body_bytes) {
+        DigestPlan::Empty => return Ok(Some(signing::content_digest(b""))),
+        DigestPlan::Stream => return Ok(None),
+        DigestPlan::Buffer => {}
     }
 
     session.as_mut().enable_retry_buffering();
@@ -381,11 +437,11 @@ async fn prebuffer_body_digest(
         hasher.update(&chunk);
     }
     ctx.body_prebuffered = true;
-    if total == 0 || session.as_ref().retry_buffer_truncated() {
-        return Ok(None);
-    }
-    let sum: [u8; 32] = hasher.finalize().into();
-    Ok(Some(signing::content_digest_from_hash(sum)))
+    Ok(finalize_prebuffered_digest(
+        total,
+        session.as_ref().retry_buffer_truncated(),
+        hasher,
+    ))
 }
 
 struct RequestHeaderExtractor<'a>(&'a pingora::http::HMap);
@@ -428,7 +484,7 @@ pub(super) fn client_ip(session: &Session, trusted: &TrustedProxies) -> String {
         .headers
         .get_all("x-forwarded-for")
         .iter()
-        .filter_map(|v| v.to_str().ok());
+        .map(http::HeaderValue::as_bytes);
     let ip: IpAddr = trusted.client_ip(sock.ip(), forwarded_for);
     ip.to_string()
 }
@@ -444,7 +500,7 @@ fn url_scheme(session: &Session, trusted: &TrustedProxies) -> &'static str {
         .headers
         .get_all("x-forwarded-proto")
         .iter()
-        .filter_map(|v| v.to_str().ok());
+        .map(http::HeaderValue::as_bytes);
     trusted.url_scheme(peer, tls, forwarded_proto)
 }
 
@@ -614,18 +670,7 @@ impl ProxyHttp for Gateway {
         let root_span = ctx.root_span();
         let _root_guard = root_span.as_ref().map(|span| span.enter());
 
-        let Some(pending) = ctx.pending_upstream.take() else {
-            warn!("upstream_request_filter called without staged upstream request");
-            return Err(Error::new(ErrorType::HTTPStatus(500)));
-        };
-        ctx.upstream_started_at = Some(Instant::now());
-        upstream::apply_upstream_request(
-            upstream_request,
-            ctx,
-            pending,
-            self.upstream_signer.as_ref(),
-        )
-        .map_err(|_| Error::new(ErrorType::HTTPStatus(500)))
+        apply_staged_upstream(upstream_request, ctx, self.upstream_signer.as_ref())
     }
 
     async fn request_body_filter(
@@ -701,13 +746,7 @@ impl ProxyHttp for Gateway {
         let root_span = ctx.root_span();
         let _root_guard = root_span.as_ref().map(|span| span.enter());
 
-        if let Some(peer) = ctx.upstream_peer.take() {
-            ctx.forwarded = true;
-            return Ok(peer);
-        }
-
-        warn!("upstream_peer called without pre-resolved route");
-        Err(Error::new(ErrorType::HTTPStatus(500)))
+        select_upstream_peer(ctx)
     }
 
     async fn response_filter(
@@ -721,6 +760,12 @@ impl ProxyHttp for Gateway {
 
         let upstream_status = upstream_response.status.as_u16();
         ctx.upstream_status = Some(upstream_status);
+        if let Some(ref span) = ctx.upstream_span {
+            span.record("http.response.status_code", upstream_status);
+            if upstream_status >= 500 {
+                span.set_status(Status::error(""));
+            }
+        }
 
         if let Some(ref request_id) = ctx.request_id {
             upstream_response.insert_header("X-Request-ID", request_id)?;
@@ -846,7 +891,8 @@ impl ProxyHttp for Gateway {
             }
         }
 
-        metrics::record_request(&route, &method, status, duration);
+        let metric_method = metrics::normalize_http_method(&method);
+        metrics::record_request(&route, metric_method, status, duration);
 
         let request_id = ctx.request_id.as_deref().unwrap_or("");
         let (trace_id, span_id) = logging::otel_trace_ids(root_span.as_ref());
@@ -867,17 +913,210 @@ impl ProxyHttp for Gateway {
 
         if let Some(mut state) = ctx.audit.take() {
             let intent = state.intent.take();
+            let cleanup_only = state.cleanup_only;
             let written = session.response_written().map(|r| r.status.as_u16());
             let outcome = audit::outcome_for(state, ctx.forwarded, written);
             if let Some(intent) = intent {
                 self.audit
                     .send_completed(intent, outcome, request_context(ctx));
+            } else if cleanup_only {
+                self.audit.send_cleanup_outcome(
+                    request_id.to_string(),
+                    outcome,
+                    request_context(ctx),
+                );
             } else {
                 self.audit
                     .send_outcome(request_id.to_string(), outcome, request_context(ctx));
             }
         }
 
+        if let Some(ref span) = ctx.upstream_span {
+            if ctx.upstream_status.is_none() && e.is_some() {
+                span.record("error.type", "network");
+                span.set_status(Status::error(""));
+            }
+        }
+        ctx.finish_upstream_span();
         ctx.finish_root_span();
+    }
+}
+
+/// Returns a cloned upstream peer from `ctx` without consuming it so Pingora
+/// keep-alive retries can invoke `upstream_peer()` more than once.
+fn select_upstream_peer(ctx: &mut GatewayContext) -> Result<Box<HttpPeer>> {
+    if let Some(peer) = ctx.upstream_peer.as_ref().cloned() {
+        ctx.forwarded = true;
+        return Ok(peer);
+    }
+
+    warn!("upstream_peer called without pre-resolved route");
+    Err(Error::new(ErrorType::HTTPStatus(500)))
+}
+
+/// Applies the staged `PendingUpstream` request headers/URI/signature without
+/// consuming `ctx.pending_upstream`, allowing Pingora keep-alive retries to
+/// succeed on attempt 2+.
+fn apply_staged_upstream(
+    upstream_request: &mut RequestHeader,
+    ctx: &mut GatewayContext,
+    signer: Option<&signing::UpstreamSigner>,
+) -> Result<()> {
+    if ctx.pending_upstream.is_none() {
+        warn!("upstream_request_filter called without staged upstream request");
+        return Err(Error::new(ErrorType::HTTPStatus(500)));
+    }
+    ctx.upstream_started_at = Some(Instant::now());
+    // End any prior attempt's upstream CLIENT span before starting a retry attempt.
+    ctx.finish_upstream_span();
+    let client_span = {
+        let pending = ctx.pending_upstream.as_ref().expect("checked above");
+        upstream::apply_upstream_request(upstream_request, ctx, pending, signer)
+            .map_err(|_| Error::new(ErrorType::HTTPStatus(500)))?
+    };
+    ctx.upstream_span = Some(client_span);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+
+    use super::*;
+    use context::PendingUpstream;
+
+    #[test]
+    fn stale_keep_alive_retry_reuses_peer_and_pending_upstream() {
+        let mut ctx = GatewayContext::new();
+        ctx.request_id = Some("req-retry-1".into());
+        let addr: SocketAddr = "127.0.0.1:3000".parse().unwrap();
+        ctx.upstream_peer = Some(Box::new(HttpPeer::new(addr, false, String::new())));
+        ctx.pending_upstream = Some(PendingUpstream {
+            service: "identity".into(),
+            authority: "identity:3000".into(),
+            path_and_query: "/nodes/01o/items?x=1".into(),
+            headers: vec![("X-Plat5-Member-Id".into(), "01m".into())],
+            content_digest: Some(signing::content_digest(b"")),
+            peer_trusted: false,
+        });
+        let signer = signing::UpstreamSigner::from_seed_b64url(
+            &URL_SAFE_NO_PAD.encode([3u8; 32]),
+            Some("k1"),
+        )
+        .unwrap();
+
+        // Attempt 1 (e.g., stale keep-alive connection resets before response).
+        let peer1 = select_upstream_peer(&mut ctx).expect("attempt 1 peer");
+        assert!(ctx.forwarded);
+        let mut req1 = RequestHeader::build("GET", b"/orgs/acme/items?x=1", None).unwrap();
+        req1.insert_header("Authorization", "Bearer secret")
+            .unwrap();
+        apply_staged_upstream(&mut req1, &mut ctx, Some(&signer)).expect("attempt 1 filter");
+        assert_eq!(
+            req1.uri.path_and_query().unwrap().as_str(),
+            "/nodes/01o/items?x=1"
+        );
+        assert!(req1.headers.get("Authorization").is_none());
+        assert_eq!(
+            req1.headers
+                .get(signing::CONTENT_DIGEST_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:")
+        );
+        assert!(req1.headers.get(signing::SIGNATURE_HEADER).is_some());
+
+        // Attempt 2 (Pingora retries on a fresh connection with the same GatewayContext).
+        let peer2 = select_upstream_peer(&mut ctx).expect("attempt 2 peer must succeed");
+        assert_eq!(peer1._address, peer2._address);
+        let mut req2 = RequestHeader::build("GET", b"/orgs/acme/items?x=1", None).unwrap();
+        req2.insert_header("Authorization", "Bearer secret")
+            .unwrap();
+        apply_staged_upstream(&mut req2, &mut ctx, Some(&signer))
+            .expect("attempt 2 filter must succeed");
+        assert_eq!(
+            req2.uri.path_and_query().unwrap().as_str(),
+            "/nodes/01o/items?x=1"
+        );
+        assert!(req2.headers.get("Authorization").is_none());
+        assert_eq!(
+            req2.headers
+                .get("X-Plat5-Member-Id")
+                .and_then(|v| v.to_str().ok()),
+            Some("01m")
+        );
+        assert_eq!(
+            req2.headers
+                .get(signing::CONTENT_DIGEST_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:")
+        );
+        assert!(req2.headers.get(signing::SIGNATURE_HEADER).is_some());
+        assert!(ctx.upstream_peer.is_some());
+        assert!(ctx.pending_upstream.is_some());
+    }
+
+    #[test]
+    fn body_digest_plan_emits_empty_digest_and_streams_only_large_or_unbounded_chunked() {
+        const EMPTY_DIGEST: &str = "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:";
+
+        // Known empty bodies (GET, DELETE, Content-Length: 0) emit the empty SHA-256 digest.
+        assert_eq!(
+            plan_body_digest(false, None, 10 * 1024 * 1024),
+            DigestPlan::Empty
+        );
+        assert_eq!(
+            plan_body_digest(false, Some(0), 10 * 1024 * 1024),
+            DigestPlan::Empty
+        );
+
+        // Non-empty bodies up to 64 KiB are buffered and digested.
+        assert_eq!(
+            plan_body_digest(false, Some(1), 10 * 1024 * 1024),
+            DigestPlan::Buffer
+        );
+        assert_eq!(
+            plan_body_digest(
+                false,
+                Some(MAX_DIGEST_BUFFER_BYTES),
+                MAX_DIGEST_BUFFER_BYTES
+            ),
+            DigestPlan::Buffer
+        );
+
+        // Streamed > 64 KiB bodies omit Content-Digest.
+        assert_eq!(
+            plan_body_digest(false, Some(MAX_DIGEST_BUFFER_BYTES + 1), 10 * 1024 * 1024),
+            DigestPlan::Stream
+        );
+
+        // Chunked bodies buffer only when route max_body_bytes <= 64 KiB.
+        assert_eq!(
+            plan_body_digest(true, None, MAX_DIGEST_BUFFER_BYTES),
+            DigestPlan::Buffer
+        );
+        assert_eq!(
+            plan_body_digest(true, None, MAX_DIGEST_BUFFER_BYTES + 1),
+            DigestPlan::Stream
+        );
+
+        // Finalizing a 0-byte chunked buffer emits empty SHA-256 unless truncated.
+        assert_eq!(
+            finalize_prebuffered_digest(0, false, Sha256::new()).as_deref(),
+            Some(EMPTY_DIGEST)
+        );
+        assert_eq!(finalize_prebuffered_digest(0, true, Sha256::new()), None);
+
+        let mut h = Sha256::new();
+        h.update(b"hello");
+        assert_eq!(
+            finalize_prebuffered_digest(5, false, h).as_deref(),
+            Some("sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:")
+        );
+        let mut h_trunc = Sha256::new();
+        h_trunc.update(b"hello");
+        assert_eq!(finalize_prebuffered_digest(5, true, h_trunc), None);
     }
 }

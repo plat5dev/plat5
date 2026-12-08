@@ -43,7 +43,10 @@ func (m *Member) Status() string {
 
 func memberSelect(where string) string {
 	return `
-		SELECT m.id, m.root_id, m.member_type, p.name, p.email, m.suspended_at IS NOT NULL, m.removed_at IS NOT NULL, m.created_at
+		SELECT m.id, m.root_id, m.member_type,
+		       CASE WHEN m.removed_at IS NOT NULL THEN m.removed_name ELSE p.name END,
+		       CASE WHEN m.removed_at IS NOT NULL THEN NULL ELSE p.email END,
+		       m.suspended_at IS NOT NULL, m.removed_at IS NOT NULL, m.created_at
 		FROM members m LEFT JOIN principals p ON p.id = m.principal_id
 		WHERE ` + where
 }
@@ -379,7 +382,7 @@ func (s *Store) RemoveMember(ctx context.Context, rootID, memberID string) (stri
 	if m.suspended {
 		prior = StatusSuspended
 	}
-	if err := s.removeMember(ctx, w, m); err != nil {
+	if err := s.removeMember(ctx, w, m, true); err != nil {
 		return "", false, op.Fail(err)
 	}
 	if err := w.commit(ctx); err != nil {

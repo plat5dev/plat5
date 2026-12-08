@@ -9,11 +9,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{warn, Instrument, Span};
 
-use crate::internal_http::{read_bounded_body, traced};
+use crate::internal_http::{finish_body_read, read_bounded_body, traced, TransportBreaker};
 use crate::metrics;
 use crate::net::PeerResolver;
 
-use super::config::AuthorizerSpec;
+use super::config::{AuthorizerSpec, DEFAULT_AUTHORIZER_AUTH_SCHEME};
 
 /// Maximum items in one AuthZEN `/access/v1/evaluations` call.
 pub const MAX_BATCH_EVALUATIONS: usize = 100;
@@ -167,21 +167,27 @@ impl Authorizer for NoAuthorizer {
     }
 }
 
-/// Real HTTP AuthZEN 1.0 client backed by the shared cached [`PeerResolver`].
+/// Real HTTP AuthZEN 1.0 client backed by the shared cached [`PeerResolver`]
+/// and a lightweight consecutive-transport-failure fail-fast circuit breaker.
 #[derive(Clone)]
 pub struct HttpAuthorizer {
     client: reqwest::Client,
+    breaker: TransportBreaker,
 }
 
 impl HttpAuthorizer {
     pub fn new(resolver: PeerResolver) -> Self {
+        Self::with_breaker(resolver, TransportBreaker::new())
+    }
+
+    fn with_breaker(resolver: PeerResolver, breaker: TransportBreaker) -> Self {
         crate::net::install_rustls_provider();
         let client = reqwest::Client::builder()
             .dns_resolver(Arc::new(resolver))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("failed to build authorizer HTTP client");
-        Self { client }
+        Self { client, breaker }
     }
 
     async fn post_json<B: Serialize + ?Sized, R: for<'de> Deserialize<'de>>(
@@ -192,6 +198,13 @@ impl HttpAuthorizer {
         body: &B,
         request_id: &str,
     ) -> Result<R, AuthorizerUnavailable> {
+        let Some(guard) = self.breaker.before_request() else {
+            metrics::record_authorizer_request(AUTHORIZER_METRIC_LABEL, op, "error", 0.0);
+            warn!(op, "authorizer circuit breaker open; failing fast");
+            return Err(AuthorizerUnavailable(
+                "authorizer circuit breaker open".to_string(),
+            ));
+        };
         let url = format!("{}{}", spec.url, path);
         let start = Instant::now();
         let span = authorizer_span(op, &url);
@@ -202,13 +215,29 @@ impl HttpAuthorizer {
             .header("X-Request-ID", request_id)
             .json(body);
         if let Some(token) = &spec.token {
-            req = req.bearer_auth(token);
+            let scheme = if spec.auth_scheme.is_empty() {
+                DEFAULT_AUTHORIZER_AUTH_SCHEME
+            } else {
+                spec.auth_scheme.as_str()
+            };
+            let mut auth_val = reqwest::header::HeaderValue::from_str(&format!("{scheme} {token}"))
+                .map_err(|e| {
+                    metrics::record_authorizer_request(
+                        AUTHORIZER_METRIC_LABEL,
+                        op,
+                        "error",
+                        start.elapsed().as_secs_f64(),
+                    );
+                    warn!(op, error = %e, "invalid authorizer authorization header");
+                    AuthorizerUnavailable("invalid authorizer authorization header".to_string())
+                })?;
+            auth_val.set_sensitive(true);
+            req = req.header(reqwest::header::AUTHORIZATION, auth_val);
         }
-        let mut response = traced(req, &span)
-            .send()
-            .instrument(span.clone())
-            .await
-            .map_err(|e| {
+        let mut response = match traced(req, &span).send().instrument(span.clone()).await {
+            Ok(resp) => resp,
+            Err(e) => {
+                guard.record_transport_failure();
                 metrics::record_authorizer_request(
                     AUTHORIZER_METRIC_LABEL,
                     op,
@@ -216,11 +245,13 @@ impl HttpAuthorizer {
                     start.elapsed().as_secs_f64(),
                 );
                 warn!(op, error = %e, "authorizer request failed");
-                AuthorizerUnavailable(e.to_string())
-            })?;
+                return Err(AuthorizerUnavailable(e.to_string()));
+            }
+        };
         let status = response.status();
         span.record("http.response.status_code", status.as_u16());
         if !status.is_success() {
+            guard.record_success();
             metrics::record_authorizer_request(
                 AUTHORIZER_METRIC_LABEL,
                 op,
@@ -230,18 +261,20 @@ impl HttpAuthorizer {
             warn!(op, status = status.as_u16(), "authorizer returned non-2xx");
             return Err(AuthorizerUnavailable(format!("status {}", status.as_u16())));
         }
-        let body = read_bounded_body(&mut response, MAX_PDP_RESPONSE_BYTES)
-            .await
-            .map_err(|e| {
-                metrics::record_authorizer_request(
-                    AUTHORIZER_METRIC_LABEL,
-                    op,
-                    "error",
-                    start.elapsed().as_secs_f64(),
-                );
-                warn!(op, error = %e, "authorizer response read failed");
-                AuthorizerUnavailable(e)
-            })?;
+        let body = finish_body_read(
+            guard,
+            read_bounded_body(&mut response, MAX_PDP_RESPONSE_BYTES).await,
+        )
+        .map_err(|e| {
+            metrics::record_authorizer_request(
+                AUTHORIZER_METRIC_LABEL,
+                op,
+                "error",
+                start.elapsed().as_secs_f64(),
+            );
+            warn!(op, error = %e, "authorizer response read failed");
+            AuthorizerUnavailable(e.to_string())
+        })?;
         serde_json::from_slice::<R>(&body).map_err(|e| {
             metrics::record_authorizer_request(
                 AUTHORIZER_METRIC_LABEL,
@@ -430,9 +463,17 @@ mod tests {
             cache_ttl: Duration::ZERO,
             negative_cache_ttl: Duration::ZERO,
             token: Some("pdp-tok".into()),
+            auth_scheme: DEFAULT_AUTHORIZER_AUTH_SCHEME.into(),
             roles_property: None,
             require_roles: false,
         }
+    }
+
+    fn header_value<'a>(raw_http: &'a str, name: &str) -> Option<&'a str> {
+        raw_http.lines().skip(1).find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+        })
     }
 
     #[tokio::test]
@@ -446,15 +487,53 @@ mod tests {
         assert!(ok);
         let raw = captured.lock().unwrap().clone();
         assert!(raw.contains("POST /access/v1/evaluation HTTP/1.1"), "{raw}");
-        assert!(
-            raw.to_ascii_lowercase()
-                .contains("authorization: bearer pdp-tok"),
-            "{raw}"
+        assert_eq!(header_value(&raw, "authorization"), Some("Bearer pdp-tok"));
+        assert_eq!(header_value(&raw, "x-request-id"), Some("req-42"));
+    }
+
+    #[tokio::test]
+    async fn evaluate_formats_configurable_auth_scheme_and_omits_when_no_token() {
+        let (addr, captured) = spawn_pdp("200 OK", r#"{"decision":true}"#).await;
+        let client = HttpAuthorizer::new(PeerResolver::new());
+
+        // Topaz `basic` auth scheme.
+        let mut basic_spec = spec(addr);
+        basic_spec.auth_scheme = "basic".into();
+        basic_spec.token = Some("topaz-api-key".into());
+        assert!(client
+            .evaluate(&basic_spec, &req("project_read"), "req-basic")
+            .await
+            .unwrap());
+        let raw_basic = captured.lock().unwrap().clone();
+        assert_eq!(
+            header_value(&raw_basic, "authorization"),
+            Some("basic topaz-api-key")
         );
-        assert!(
-            raw.to_ascii_lowercase().contains("x-request-id: req-42"),
-            "{raw}"
+
+        // Empty auth_scheme falls back to default `Bearer`.
+        let mut fallback_spec = spec(addr);
+        fallback_spec.auth_scheme = String::new();
+        fallback_spec.token = Some("fallback-tok".into());
+        assert!(client
+            .evaluate(&fallback_spec, &req("project:read"), "req-fallback")
+            .await
+            .unwrap());
+        let raw_fallback = captured.lock().unwrap().clone();
+        assert_eq!(
+            header_value(&raw_fallback, "authorization"),
+            Some("Bearer fallback-tok")
         );
+
+        // No token omits Authorization header altogether.
+        let mut no_tok = spec(addr);
+        no_tok.auth_scheme = "basic".into();
+        no_tok.token = None;
+        assert!(client
+            .evaluate(&no_tok, &req("project:read"), "req-notok")
+            .await
+            .unwrap());
+        let raw_notok = captured.lock().unwrap().clone();
+        assert_eq!(header_value(&raw_notok, "authorization"), None);
     }
 
     #[tokio::test]
@@ -498,5 +577,78 @@ mod tests {
             .evaluate(&spec(addr_500), &req("a:read"), "r3")
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn blackholed_authorizer_trips_fail_fast_breaker_and_recovers_after_cooldown() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let blackhole = Arc::new(AtomicBool::new(true));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let bh_srv = Arc::clone(&blackhole);
+        let hits_srv = Arc::clone(&hits);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let bh = Arc::clone(&bh_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    if bh.load(Ordering::SeqCst) {
+                        std::future::pending::<()>().await;
+                    }
+                    let body = r#"{"decision":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = HttpAuthorizer::with_breaker(
+            PeerResolver::new(),
+            TransportBreaker::with_config(5, Duration::from_millis(150)),
+        );
+        let mut pdp_spec = spec(addr);
+        pdp_spec.timeout = Duration::from_millis(40);
+
+        for i in 0..5 {
+            assert!(client
+                .evaluate(&pdp_spec, &req("project:read"), &format!("r-{i}"))
+                .await
+                .is_err());
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 5);
+
+        // Open breaker fails fast without waiting on timeout or dialing the blackholed PDP.
+        let started = Instant::now();
+        let err = client
+            .evaluate(&pdp_spec, &req("project:read"), "r-open")
+            .await
+            .unwrap_err();
+        assert!(err.0.contains("circuit breaker open"), "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(20),
+            "expected fail-fast, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 5);
+
+        // Once the PDP recovers and cooldown elapses, the half-open probe succeeds.
+        blackhole.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(client
+            .evaluate(&pdp_spec, &req("project:read"), "r-recover")
+            .await
+            .expect("half-open probe recovers"));
     }
 }

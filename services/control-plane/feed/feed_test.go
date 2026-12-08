@@ -2,6 +2,8 @@ package feed_test
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,4 +43,49 @@ func TestFeedObserveCloseAndOnChange(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("WaitPast did not unblock on Close")
 	}
+}
+
+type fakeHeadReader struct {
+	rev atomic.Int64
+}
+
+func (r *fakeHeadReader) Head(context.Context) (int64, error) {
+	return r.rev.Load(), nil
+}
+
+func TestFeedNotifyWakesFollowImmediately(t *testing.T) {
+	reader := &fakeHeadReader{}
+	f := feed.New(0)
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		f.Follow(ctx, reader, nil)
+	}()
+
+	waitDone := make(chan bool, 1)
+	go func() {
+		waitDone <- f.WaitPast(ctx, 0, 2*time.Second)
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	start := time.Now()
+	reader.rev.Store(4)
+	f.Notify()
+
+	select {
+	case woke := <-waitDone:
+		if !woke || f.Head() != 4 {
+			t.Fatalf("woke=%v head=%d, want true / 4", woke, f.Head())
+		}
+		if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
+			t.Fatalf("Notify wakeup took too long (expected <PollInterval): %v", elapsed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("WaitPast did not wake after Notify")
+	}
+
+	cancel()
+	wg.Wait()
 }

@@ -436,14 +436,89 @@ func TestAdmitMemberAndUserKeys(t *testing.T) {
 		t.Fatalf("unrestricted personal user key on org route: %v", r.body)
 	}
 
-	// 2. Permission-narrowed personal user_key: key_type="user_key", refused on user route.
+	// 2. Permission-narrowed personal user_key:
+	//    - Without allow_scoped_user (older gateways): refused on user route (user_id: null).
+	//    - With allow_scoped_user: true: admitted with user_id + credential_permissions so gateway checks route permissions.
 	r = e.admit(keyBody(bobNarrowedUserKey.Secret))
 	if r.body["valid"] != true || r.body["key_type"] != "user_key" || r.body["jwt_authenticated"] != false || r.body["user_id"] != nil {
-		t.Fatalf("narrowed personal user key on user route: %v", r.body)
+		t.Fatalf("narrowed personal user key on user route without allow_scoped_user: %v", r.body)
+	}
+	r = e.admit(fmt.Sprintf(`{"credential": %q, "chain": [], "allow_deleted": false, "allow_scoped_user": true}`, bobNarrowedUserKey.Secret))
+	if r.body["valid"] != true || r.body["key_type"] != "user_key" || r.body["jwt_authenticated"] != false || r.body["user_id"] != bobUserID {
+		t.Fatalf("narrowed personal user key on user route with allow_scoped_user: %v", r.body)
+	}
+	if cp, ok := r.body["credential_permissions"].([]any); !ok || len(cp) != 1 || cp[0] != "project:read" {
+		t.Fatalf("narrowed personal user key credential_permissions: %v", r.body["credential_permissions"])
 	}
 	r = e.admit(keyBody(bobNarrowedUserKey.Secret, webChain...))
 	if r.body["valid"] != true || r.body["key_type"] != "user_key" || r.body["jwt_authenticated"] != false || r.body["member_id"] != bobGruowM {
 		t.Fatalf("narrowed personal user key on org route: %v", r.body)
+	}
+
+	// 2b. Personal user_key with allowed_roots + default allow_user_scope=true IS admitted
+	//     on user routes when allow_scoped_user=true (returning allowed_roots for identity
+	//     discovery filtering), while allow_user_scope=false is ALWAYS refused on user routes,
+	//     and allow_tree_scope=false is refused on tree routes and returns allowed_roots:[] on user routes.
+	bobRootPinnedKey, err := e.members.CreateUserKey(e.ctx, bobUserID, members.UserKeyCreate{
+		Name:               "personal-plus-one-root",
+		AllowedPermissions: []string{"project:read"},
+		AllowedRoots:       []string{gruow.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r = e.admit(fmt.Sprintf(`{"credential": %q, "chain": [], "allow_deleted": false, "allow_scoped_user": true}`, bobRootPinnedKey.Secret))
+	if r.body["valid"] != true || r.body["key_type"] != "user_key" || r.body["user_id"] != bobUserID {
+		t.Fatalf("root-restricted key with allow_user_scope=true should admit on user route: %v", r.body)
+	}
+	if ar, ok := r.body["allowed_roots"].([]any); !ok || len(ar) != 1 || ar[0] != gruow.ID {
+		t.Fatalf("expected allowed_roots=[%s], got %v", gruow.ID, r.body["allowed_roots"])
+	}
+
+	falseScope := false
+	bobRootsOnlyKey, err := e.members.CreateUserKey(e.ctx, bobUserID, members.UserKeyCreate{
+		Name:           "roots-only",
+		AllowedRoots:   []string{gruow.ID},
+		AllowUserScope: &falseScope,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r = e.admit(fmt.Sprintf(`{"credential": %q, "chain": [], "allow_deleted": false, "allow_scoped_user": true}`, bobRootsOnlyKey.Secret))
+	if r.body["valid"] != true || r.body["key_type"] != "user_key" || r.body["user_id"] != nil {
+		t.Fatalf("allow_user_scope=false key must be refused on user route even with allow_scoped_user: %v", r.body)
+	}
+
+	bobPersonalOnlyKey, err := e.members.CreateUserKey(e.ctx, bobUserID, members.UserKeyCreate{
+		Name:           "personal-only",
+		AllowTreeScope: &falseScope,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r = e.admit(fmt.Sprintf(`{"credential": %q, "chain": [], "allow_deleted": false, "allow_scoped_user": true}`, bobPersonalOnlyKey.Secret))
+	if r.body["valid"] != true || r.body["user_id"] != bobUserID {
+		t.Fatalf("personal-only key must be admitted on user route with allow_scoped_user: %v", r.body)
+	}
+	if ar, ok := r.body["allowed_roots"].([]any); !ok || len(ar) != 0 {
+		t.Fatalf("personal-only key must return allowed_roots=[], got %#v", r.body["allowed_roots"])
+	}
+	r = e.admit(keyBody(bobPersonalOnlyKey.Secret, webChain...))
+	if r.body["valid"] != true || r.body["member_id"] != nil {
+		t.Fatalf("personal-only key must be refused on tree routes: %v", r.body)
+	}
+
+	// 2c. Scoped JWT: refused without allow_scoped_user, admitted with user_id + credential_permissions when allow_scoped_user: true.
+	r = e.admit(`{"idp": {"issuer": "https://idp.test", "subject": "bob", "scopes": ["personal:read"]}, "chain": [], "allow_deleted": false}`)
+	if r.body["valid"] != true || r.body["user_id"] != nil {
+		t.Fatalf("scoped JWT without allow_scoped_user must return user_id=null: %v", r.body)
+	}
+	r = e.admit(`{"idp": {"issuer": "https://idp.test", "subject": "bob", "scopes": ["personal:read"]}, "chain": [], "allow_deleted": false, "allow_scoped_user": true}`)
+	if r.body["valid"] != true || r.body["jwt_authenticated"] != true || r.body["user_id"] != bobUserID {
+		t.Fatalf("scoped JWT with allow_scoped_user must return user_id: %v", r.body)
+	}
+	if cp, ok := r.body["credential_permissions"].([]any); !ok || len(cp) != 1 || cp[0] != "personal:read" {
+		t.Fatalf("scoped JWT credential_permissions: %v", r.body["credential_permissions"])
 	}
 
 	// 3. Org-scoped user member_key: key_type="member_key", admitted in own org,
@@ -456,6 +531,14 @@ func TestAdmitMemberAndUserKeys(t *testing.T) {
 	r = e.admit(keyBody(bobMemberKey))
 	if gatewayStatus(r, nil) != 403 || r.body["key_type"] != "member_key" || r.body["jwt_authenticated"] != false || r.body["user_id"] != nil {
 		t.Fatalf("user member key on user route: %v", r.body)
+	}
+	r = e.admit(fmt.Sprintf(`{"credential": %q, "chain": [], "allow_deleted": false, "allow_scoped_user": true}`, bobMemberKey))
+	if r.body["valid"] != true || r.body["user_id"] != nil {
+		t.Fatalf("member key must be refused on user route even with allow_scoped_user: %v", r.body)
+	}
+	r = e.admit(fmt.Sprintf(`{"credential": %q, "chain": [], "allow_deleted": false, "allow_scoped_user": true}`, saKey))
+	if r.body["valid"] != true || r.body["user_id"] != nil {
+		t.Fatalf("service account key must be refused on user route even with allow_scoped_user: %v", r.body)
 	}
 	r = e.admit(keyBody(bobMemberKey, otherChain...))
 	if gatewayStatus(r, "any_member") != 403 || r.body["valid"] != true || r.body["key_type"] != "member_key" || r.body["member_id"] != nil {
@@ -514,5 +597,56 @@ func TestAdmitMemberAndUserKeys(t *testing.T) {
 	r = e.admit(keyBody(bobMemberKey, webChain...))
 	if gatewayStatus(r, "any_member") != 401 || r.body["valid"] != false {
 		t.Fatalf("globally suspended user's member key must be 401: %v", r.body)
+	}
+}
+
+func TestAdmitMultiIdPEmailClearGuard(t *testing.T) {
+	e := setup(t)
+
+	// First sign-in via primary IdP seeds email.
+	r := e.admit(`{"idp": {"issuer": "https://idp-primary.test", "subject": "sub-1", "name": "Alice", "email": "alice@example.com", "email_synced": true}, "chain": []}`)
+	if r.status != 200 || r.body["valid"] != true {
+		t.Fatalf("first sign-in failed: %d %v", r.status, r.body)
+	}
+	userID := r.str("user_id")
+
+	// Link a second IdP to the same principal.
+	var principalID string
+	if err := e.pool.QueryRow(e.ctx, `SELECT id FROM principals WHERE user_id = $1`, userID).Scan(&principalID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.pool.Exec(e.ctx, `
+		INSERT INTO idp_links (id, principal_id, issuer, subject)
+		VALUES ('01zzzzzzzzzzzzzzzzzzzzz001', $1, 'https://idp-secondary.test', 'sub-2')
+	`, principalID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sign-in via secondary IdP with email_synced=true and NO email must NOT wipe primary email.
+	r = e.admit(`{"idp": {"issuer": "https://idp-secondary.test", "subject": "sub-2", "email_synced": true}, "chain": []}`)
+	if r.status != 200 || r.body["valid"] != true || r.str("user_id") != userID {
+		t.Fatalf("secondary sign-in failed: %d %v", r.status, r.body)
+	}
+	var gotEmail *string
+	if err := e.pool.QueryRow(e.ctx, `SELECT email FROM principals WHERE id = $1`, principalID).Scan(&gotEmail); err != nil {
+		t.Fatal(err)
+	}
+	if gotEmail == nil || *gotEmail != "alice@example.com" {
+		t.Fatalf("multi-IdP sign-in without email must preserve existing email, got %v", gotEmail)
+	}
+
+	// Removing the secondary link restores single-IdP behavior: email_synced=true with empty email clears it.
+	if _, err := e.pool.Exec(e.ctx, `DELETE FROM idp_links WHERE id = '01zzzzzzzzzzzzzzzzzzzzz001'`); err != nil {
+		t.Fatal(err)
+	}
+	r = e.admit(`{"idp": {"issuer": "https://idp-primary.test", "subject": "sub-1", "email_synced": true}, "chain": []}`)
+	if r.status != 200 || r.body["valid"] != true {
+		t.Fatalf("single-IdP re-sign-in failed: %d %v", r.status, r.body)
+	}
+	if err := e.pool.QueryRow(e.ctx, `SELECT email FROM principals WHERE id = $1`, principalID).Scan(&gotEmail); err != nil {
+		t.Fatal(err)
+	}
+	if gotEmail != nil {
+		t.Fatalf("single-IdP sign-in with email_synced=true and empty email should clear email, got %q", *gotEmail)
 	}
 }

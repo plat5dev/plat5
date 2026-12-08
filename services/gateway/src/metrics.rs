@@ -445,7 +445,24 @@ fn otel_enabled() -> bool {
     OTEL_ENABLED.load(Ordering::Relaxed)
 }
 
+/// Normalizes an HTTP method string to a fixed low-cardinality allowlist for
+/// Prometheus and OTel metric labels so arbitrary unauthenticated methods
+/// cannot cause unbounded metric cardinality / OOM.
+pub fn normalize_http_method(method: &str) -> &'static str {
+    match method {
+        "GET" => "GET",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "PATCH" => "PATCH",
+        "DELETE" => "DELETE",
+        "HEAD" => "HEAD",
+        "OPTIONS" => "OPTIONS",
+        _ => "OTHER",
+    }
+}
+
 pub fn record_request(route: &str, method: &str, status: u16, duration_secs: f64) {
+    let method = normalize_http_method(method);
     let status_s = status.to_string();
     HTTP_REQUESTS_TOTAL
         .with_label_values(&[route, method, &status_s])
@@ -698,5 +715,56 @@ pub fn record_authorizer_cache(authorizer: &str, result: &str) {
                 KeyValue::new("result", result.to_string()),
             ],
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_http_method_maps_unknown_methods_to_other() {
+        for standard in ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] {
+            assert_eq!(normalize_http_method(standard), standard);
+        }
+        for custom in [
+            "PROPFIND",
+            "CUSTOM_999",
+            "TRACE",
+            "CONNECT",
+            "get",
+            "",
+            "UNKNOWN",
+        ] {
+            assert_eq!(normalize_http_method(custom), "OTHER", "{custom:?}");
+        }
+    }
+
+    #[test]
+    fn record_request_caps_arbitrary_method_cardinality_to_other() {
+        let route = "/__test_method_normalization__";
+        let before = HTTP_REQUESTS_TOTAL
+            .with_label_values(&[route, "OTHER", "404"])
+            .get();
+        record_request(route, "PROPFIND", 404, 0.01);
+        record_request(route, "CUSTOM_999", 404, 0.02);
+        let after = HTTP_REQUESTS_TOTAL
+            .with_label_values(&[route, "OTHER", "404"])
+            .get();
+        assert_eq!(after, before + 2);
+
+        let families = prometheus::gather();
+        for mf in families {
+            if mf.name() == "http_requests_total" || mf.name() == "http_request_duration_seconds" {
+                for m in mf.get_metric() {
+                    for lp in m.get_label() {
+                        if lp.name() == "method" {
+                            assert_ne!(lp.value(), "PROPFIND");
+                            assert_ne!(lp.value(), "CUSTOM_999");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

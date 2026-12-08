@@ -42,11 +42,8 @@ func (f faultStore) List(context.Context, Filter) ([]*Event, bool, error) {
 func (f faultStore) ExportHead(context.Context) (feedhead.Cursor, error) {
 	return feedhead.Cursor{}, f.err
 }
-func (f faultStore) ExportStatus(context.Context) (ExportStatus, error) {
-	return ExportStatus{}, f.err
-}
-func (f faultStore) Export(context.Context, feedhead.Cursor, int) ([]*Event, bool, error) {
-	return nil, false, f.err
+func (f faultStore) ExportPage(context.Context, feedhead.Cursor, int) (ExportPageResult, error) {
+	return ExportPageResult{}, f.err
 }
 
 func newTestApp(s store, wait time.Duration) (*fiber.App, *Handler) {
@@ -106,7 +103,7 @@ func TestIntentThenOutcome(t *testing.T) {
 	}
 
 	// Verify first outcome persisted in real Postgres.
-	list, _, err := s.List(context.Background(), Filter{Log: "01j9zx4k7m2p5q8r1s3t6v9w0y", NodeRead: true, Limit: 10})
+	list, _, err := s.List(context.Background(), Filter{Log: NodeLogKey("01j9zx4k7m2p5q8r1s3t6v9w0y"), NodeRead: true, Limit: 10})
 	if err != nil || len(list) != 1 || list[0].Outcome.Outcome != OutcomeResponded || *list[0].Status != 200 {
 		t.Fatalf("the first outcome wins: %v %+v", err, list)
 	}
@@ -124,7 +121,7 @@ func TestRejectedIsWrittenFinal(t *testing.T) {
 	if code, body := do(t, app, http.MethodPut, "/internal/events/req-r", rejected); code != http.StatusCreated {
 		t.Fatalf("rejected: %d %s", code, body)
 	}
-	list, _, err := s.List(context.Background(), Filter{Log: "01j9zx4k7m2p5q8r1s3t6v9w0y", NodeRead: true, Limit: 10})
+	list, _, err := s.List(context.Background(), Filter{Log: NodeLogKey("01j9zx4k7m2p5q8r1s3t6v9w0y"), NodeRead: true, Limit: 10})
 	if err != nil || len(list) != 1 || list[0].Outcome.Outcome != OutcomeRejected || *list[0].Status != 403 {
 		t.Fatalf("written final: %v %+v", err, list)
 	}
@@ -176,12 +173,13 @@ func TestListShapeAndFilters(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Millisecond)
 
 	// Write one tree event (with null optional fields) and one user event.
+	const testOrgID = "01j9zx4k7m2p5q8r1s3t6v9w0y"
 	tree := &Intent{
 		Source:     SourceGateway,
 		RequestID:  strPtr("req-shape-1"),
 		OccurredAt: now,
-		RootID:     strPtr("01o"),
-		Nodes:      []Node{{Kind: "organization", ID: "01o"}},
+		RootID:     strPtr(testOrgID),
+		Nodes:      []Node{{Kind: "organization", ID: testOrgID}},
 		Actor:      Actor{Type: ActorMember, MemberID: strPtr("01m"), AuthType: strPtr(AuthMemberKey), KeyID: strPtr("01k")},
 		Service:    "identity",
 		Method:     strPtr("DELETE"),
@@ -193,7 +191,7 @@ func TestListShapeAndFilters(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	code, body := do(t, app, http.MethodGet, "/nodes/01o/audit-events", "")
+	code, body := do(t, app, http.MethodGet, "/nodes/"+testOrgID+"/audit-events", "")
 	if code != http.StatusOK {
 		t.Fatalf("list: %d %s", code, body)
 	}
@@ -227,7 +225,7 @@ func TestListShapeAndFilters(t *testing.T) {
 
 	// User route log keeps user_id and named fields.
 	if _, err := s.CreateIntent(context.Background(), userEvent("req-shape-2", now), &Outcome{
-		Outcome: OutcomeResponded, Status: intPtr(201), NamedNodeIDs: []string{"01o"}, NamedMemberID: strPtr("01m"),
+		Outcome: OutcomeResponded, Status: intPtr(201), NamedNodeIDs: []string{testOrgID}, NamedMemberID: strPtr("01m"),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +237,7 @@ func TestListShapeAndFilters(t *testing.T) {
 		t.Fatal(err)
 	}
 	e = resp["audit_events"].([]any)[0].(map[string]any)
-	if e["root_id"] != nil || len(e["nodes"].([]any)) != 0 || e["named_node_ids"].([]any)[0] != "01o" || e["named_member_id"] != "01m" ||
+	if e["root_id"] != nil || len(e["nodes"].([]any)) != 0 || e["named_node_ids"].([]any)[0] != testOrgID || e["named_member_id"] != "01m" ||
 		e["actor"].(map[string]any)["user_id"] != "01u" || e["actor"].(map[string]any)["key_id"] != nil {
 		t.Fatalf("user route event: %s", body)
 	}
@@ -249,7 +247,7 @@ func TestListShapeAndFilters(t *testing.T) {
 		"&route=%2Forgs%2F%7Borganization%7D&outcome=rejected&status=403&request_id=req-shape-1" +
 		"&occurred_after=" + url.QueryEscape(now.Add(-time.Hour).Format(time.RFC3339)) +
 		"&occurred_before=" + url.QueryEscape(now.Add(time.Hour).Format(time.RFC3339))
-	if code, body := do(t, app, http.MethodGet, "/nodes/01o/audit-events"+q, ""); code != http.StatusOK || !strings.Contains(string(body), "req-shape-1") {
+	if code, body := do(t, app, http.MethodGet, "/nodes/"+testOrgID+"/audit-events"+q, ""); code != http.StatusOK || !strings.Contains(string(body), "req-shape-1") {
 		t.Fatalf("filtered list: %d %s", code, body)
 	}
 
@@ -257,9 +255,14 @@ func TestListShapeAndFilters(t *testing.T) {
 	for name, badQ := range map[string]string{
 		"unknown param":            "?actor=01m",
 		"bad source":               "?source=operator",
+		"bad outcome":              "?outcome=timed_out",
+		"empty outcome":            "?outcome=",
 		"empty action":             "?action=",
 		"repeated param":           "?service=a&service=b",
 		"bad status":               "?status=4xx",
+		"status 0":                 "?status=0",
+		"status 99":                "?status=99",
+		"status 600":               "?status=600",
 		"status overflow":          "?status=9999999999",
 		"status negative overflow": "?status=-9999999999",
 		"bad cursor":               "?starting_after=nope",
@@ -277,7 +280,7 @@ func TestListShapeAndFilters(t *testing.T) {
 		"key prefix, no key":       "?key_prefix=plat5-uk-1",
 	} {
 		t.Run(name, func(t *testing.T) {
-			code, body := do(t, app, http.MethodGet, "/nodes/01o/audit-events"+badQ, "")
+			code, body := do(t, app, http.MethodGet, "/nodes/"+testOrgID+"/audit-events"+badQ, "")
 			if code != http.StatusUnprocessableEntity {
 				t.Fatalf("want 422, got %d %s", code, body)
 			}
@@ -285,6 +288,96 @@ func TestListShapeAndFilters(t *testing.T) {
 				t.Fatalf("generic placeholder error message leaked: %s", body)
 			}
 		})
+	}
+}
+
+func TestListNodeAndUserRejectNamespaceCollision(t *testing.T) {
+	app, _ := newTestApp(faultStore{err: stderrors.New("should not hit store")}, 0)
+
+	for name, path := range map[string]string{
+		"user prefix in node_id": "/nodes/user:01j9zx4k7m2p5q8r1s3t6v9w0y/audit-events",
+		"node prefix in node_id": "/nodes/node:01j9zx4k7m2p5q8r1s3t6v9w0y/audit-events",
+		"colon in node_id":       "/nodes/a:b/audit-events",
+		"uppercase ulid node_id": "/nodes/01J9ZX4K7M2P5Q8R1S3T6V9W0Y/audit-events",
+		"short non-ulid node_id": "/nodes/01o/audit-events",
+		"colon in user_id":       "/users/node:01j9zx4k7m2p5q8r1s3t6v9w0y/audit-events",
+	} {
+		t.Run(name, func(t *testing.T) {
+			code, body := do(t, app, http.MethodGet, path, "")
+			if code != http.StatusUnprocessableEntity {
+				t.Fatalf("%s: want 422, got %d %s", path, code, body)
+			}
+		})
+	}
+}
+
+func TestBuildEventLogKeysAndCreatedIDIsolation(t *testing.T) {
+	const orgID = "01j9zx4k7m2p5q8r1s3t6v9w0y"
+	const projID = "01j9zx5a7m2p5q8r1s3t6v9w0z"
+	const bindID = "01j9zx6b7m2p5q8r1s3t6v9w10"
+	const victimUserID = "01j9zx7c7m2p5q8r1s3t6v9w11"
+
+	// 1. Identity node-creating POST route with canonical ULID created_id indexes NodeLogKey(created_id).
+	nodeCreate := &Intent{
+		Service: "identity",
+		Method:  strPtr("POST"),
+		Route:   strPtr("/orgs/{organization}/projects"),
+		Nodes:   []Node{{Kind: "organization", ID: orgID}},
+	}
+	keys := buildEventLogKeys(nodeCreate, nil, strPtr(projID))
+	want := []string{"node:" + orgID, "node:" + projID}
+	if fmt.Sprint(keys) != fmt.Sprint(want) {
+		t.Fatalf("identity node create keys = %v, want %v", keys, want)
+	}
+
+	// 2. Identity NON-node POST routes (bindings, roles, keys, invites, etc.) MUST NOT index created_id.
+	for _, route := range []string{
+		"/orgs/{organization}/bindings",
+		"/orgs/{organization}/roles",
+		"/orgs/{organization}/groups",
+		"/orgs/{organization}/groups/{group_id}/members",
+		"/orgs/{organization}/invites",
+		"/orgs/{organization}/service-accounts",
+		"/orgs/{organization}/service-accounts/{service_account_id}/keys",
+		"/orgs/{organization}/membership/keys",
+		"/user/keys",
+		"/user/invites/redeem",
+	} {
+		in := &Intent{Service: "identity", Method: strPtr("POST"), Route: strPtr(route), Nodes: []Node{{Kind: "organization", ID: orgID}}}
+		got := buildEventLogKeys(in, nil, strPtr(bindID))
+		if len(got) != 1 || got[0] != "node:"+orgID {
+			t.Fatalf("route %s must not index created_id: got %v", route, got)
+		}
+	}
+
+	// 3. Non-identity services MUST NEVER index created_id (prevents cross-tenant WORM poisoning).
+	for _, svc := range []string{"tasks", "billing", "e10s"} {
+		in := &Intent{Service: svc, Method: strPtr("POST"), Route: strPtr("/orgs/{organization}/tasks"), Nodes: []Node{{Kind: "organization", ID: orgID}}}
+		got := buildEventLogKeys(in, nil, strPtr(projID))
+		if len(got) != 1 || got[0] != "node:"+orgID {
+			t.Fatalf("service %s must not index created_id: got %v", svc, got)
+		}
+	}
+
+	// 4. Namespace-prefixed or non-ULID created_id (e.g. "user:<victim>") MUST NEVER index.
+	for _, badCreated := range []string{"user:" + victimUserID, "node:" + projID, "01short", strings.ToUpper(projID)} {
+		got := buildEventLogKeys(nodeCreate, nil, strPtr(badCreated))
+		if len(got) != 1 || got[0] != "node:"+orgID {
+			t.Fatalf("created_id %q must not index: got %v", badCreated, got)
+		}
+	}
+
+	// 5. User log keys use "user:" prefix cleanly separated from "node:".
+	uIn := &Intent{
+		Service: "identity",
+		Method:  strPtr("POST"),
+		Route:   strPtr("/orgs"),
+		Actor:   Actor{Type: ActorUser, UserID: strPtr(victimUserID)},
+	}
+	uKeys := buildEventLogKeys(uIn, []string{orgID}, strPtr(orgID))
+	wantU := []string{"user:" + victimUserID, "node:" + orgID, "node:" + orgID}
+	if fmt.Sprint(uKeys) != fmt.Sprint(wantU) {
+		t.Fatalf("user root create keys = %v, want %v", uKeys, wantU)
 	}
 }
 
@@ -300,7 +393,7 @@ func TestStoreErrorStatusMapping(t *testing.T) {
 		{"put intent", http.MethodPut, "/internal/events/req-1", testIntentJSON(time.Now().UTC())},
 		{"patch outcome", http.MethodPatch, "/internal/events/req-1", `{"outcome":"responded","status":200}`},
 		{"export", http.MethodGet, "/internal/events", ""},
-		{"list node", http.MethodGet, "/nodes/01o/audit-events", ""},
+		{"list node", http.MethodGet, "/nodes/01j9zx4k7m2p5q8r1s3t6v9w0y/audit-events", ""},
 		{"list user", http.MethodGet, "/users/01u/audit-events", ""},
 	}
 	errs := []struct {
@@ -454,5 +547,149 @@ func TestExportLongPollWakesOnCommit(t *testing.T) {
 	}
 	if time.Since(start) > time.Second {
 		t.Fatalf("long-poll took too long to wake via Notify(): %v", time.Since(start))
+	}
+}
+
+type fakeExportStore struct {
+	faultStore
+	calls int
+	page  ExportPageResult
+}
+
+func (f *fakeExportStore) ExportPage(context.Context, feedhead.Cursor, int) (ExportPageResult, error) {
+	f.calls++
+	return f.page, nil
+}
+
+func TestExportHandlerAtomicExportPageCursorChecks(t *testing.T) {
+	prunedAt := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	st := ExportStatus{
+		Head:          feedhead.Cursor{Timeline: "tl1", Xid: 20, Seq: 20},
+		PrunedCursor:  feedhead.Cursor{Timeline: "tl1", Xid: 10, Seq: 10},
+		PrunedThrough: &prunedAt,
+	}
+
+	// Pruned cursor fails closed with 409 CURSOR_AHEAD (reason=pruned) in a single ExportPage call.
+	fs := &fakeExportStore{page: ExportPageResult{Status: st}}
+	app, _ := newTestApp(fs, 10*time.Millisecond)
+	curPruned := feedhead.Cursor{Timeline: "tl1", Xid: 5, Seq: 5}
+	code, body := do(t, app, http.MethodGet, "/internal/events?after="+url.QueryEscape(curPruned.String()), "")
+	if code != http.StatusConflict || !strings.Contains(string(body), `"pruned"`) || !strings.Contains(string(body), `2026-01-01T00:00:00Z`) {
+		t.Fatalf("pruned cursor: %d %s", code, body)
+	}
+	if fs.calls != 1 {
+		t.Fatalf("expected 1 atomic ExportPage call, got %d", fs.calls)
+	}
+
+	// Timeline mismatch -> 409 CURSOR_AHEAD (reason=timeline_mismatch).
+	curWrongTL := feedhead.Cursor{Timeline: "tl-old", Xid: 15, Seq: 15}
+	code, body = do(t, app, http.MethodGet, "/internal/events?after="+url.QueryEscape(curWrongTL.String()), "")
+	if code != http.StatusConflict || !strings.Contains(string(body), `"timeline_mismatch"`) {
+		t.Fatalf("timeline mismatch: %d %s", code, body)
+	}
+
+	// Cursor ahead -> 409 CURSOR_AHEAD (reason=ahead).
+	curAhead := feedhead.Cursor{Timeline: "tl1", Xid: 99, Seq: 99}
+	code, body = do(t, app, http.MethodGet, "/internal/events?after="+url.QueryEscape(curAhead.String()), "")
+	if code != http.StatusConflict || !strings.Contains(string(body), `"ahead"`) {
+		t.Fatalf("cursor ahead: %d %s", code, body)
+	}
+
+	// Valid cursor with events returns 200 with opaque seq cursor.
+	evCur := feedhead.Cursor{Timeline: "tl1", Xid: 15, Seq: 15}
+	fs.page.Events = []*Event{{
+		ID:           "01j9zx4k7m2p5q8r1s3t6v9w0y",
+		ExportCursor: evCur,
+		Intent:       Intent{Source: SourceGateway, RequestID: strPtr("req-atomic"), OccurredAt: prunedAt, Service: "identity"},
+		Outcome:      Outcome{Outcome: OutcomeResponded, Status: intPtr(200)},
+	}}
+	curValid := feedhead.Cursor{Timeline: "tl1", Xid: 10, Seq: 10}
+	code, body = do(t, app, http.MethodGet, "/internal/events?after="+url.QueryEscape(curValid.String()), "")
+	if code != http.StatusOK || !strings.Contains(string(body), `"req-atomic"`) || !strings.Contains(string(body), evCur.String()) {
+		t.Fatalf("valid export page: %d %s", code, body)
+	}
+}
+
+type captureFilterStore struct {
+	faultStore
+	last Filter
+}
+
+func (c *captureFilterStore) List(_ context.Context, f Filter) ([]*Event, bool, error) {
+	c.last = f
+	return []*Event{}, false, nil
+}
+
+func TestReadFilterOutcomeEnumAndHTTPStatusRange(t *testing.T) {
+	const testOrgID = "01j9zx4k7m2p5q8r1s3t6v9w0y"
+	cs := &captureFilterStore{}
+	app, _ := newTestApp(cs, 0)
+
+	// All 5 valid outcome enum values and boundary HTTP status codes 100..599 pass validation.
+	for _, outcome := range []string{OutcomePending, OutcomeRejected, OutcomeResponded, OutcomeNoResponse, OutcomeRecorded} {
+		code, body := do(t, app, http.MethodGet, "/nodes/"+testOrgID+"/audit-events?outcome="+outcome, "")
+		if code != http.StatusOK || cs.last.Outcome != outcome {
+			t.Fatalf("valid outcome %q: code=%d got=%q body=%s", outcome, code, cs.last.Outcome, body)
+		}
+	}
+	for _, st := range []int{100, 200, 404, 599} {
+		code, body := do(t, app, http.MethodGet, fmt.Sprintf("/nodes/%s/audit-events?status=%d", testOrgID, st), "")
+		if code != http.StatusOK || cs.last.Status == nil || *cs.last.Status != st {
+			t.Fatalf("valid status %d: code=%d got=%v body=%s", st, code, cs.last.Status, body)
+		}
+	}
+
+	// Out-of-enum outcomes and out-of-range HTTP statuses return 422 VALIDATION_ERROR.
+	for name, q := range map[string]string{
+		"unknown outcome": "?outcome=timed_out",
+		"empty outcome":   "?outcome=",
+		"uppercase":       "?outcome=REJECTED",
+		"status 0":        "?status=0",
+		"status -1":       "?status=-1",
+		"status 99":       "?status=99",
+		"status 600":      "?status=600",
+		"status huge":     "?status=9999999999",
+	} {
+		t.Run(name, func(t *testing.T) {
+			code, body := do(t, app, http.MethodGet, "/nodes/"+testOrgID+"/audit-events"+q, "")
+			if code != http.StatusUnprocessableEntity || !strings.Contains(string(body), `"VALIDATION_ERROR"`) {
+				t.Fatalf("%s: want 422 VALIDATION_ERROR, got %d %s", q, code, body)
+			}
+		})
+	}
+}
+
+func TestExportLongPollWakesPeerReplicaViaPGListen(t *testing.T) {
+	s, pool := newTestStore(t)
+	// Peer replica has its own Store + Handler with NO shared in-process notifier.
+	peerStore := NewStore(pool)
+	peerApp, peerHandler := newTestApp(peerStore, 3*time.Second)
+
+	followCtx, cancelFollow := context.WithCancel(context.Background())
+	doneFollow := make(chan struct{})
+	go func() {
+		defer close(doneFollow)
+		// 10s poll interval proves PG LISTEN/NOTIFY wakes peerHandler in milliseconds.
+		peerHandler.Follow(followCtx, 10*time.Second, nil)
+	}()
+	defer func() {
+		cancelFollow()
+		<-doneFollow
+	}()
+
+	time.Sleep(100 * time.Millisecond) // allow LISTEN to subscribe
+	start := time.Now()
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		// Write via `s` (NOT `peerStore`!), so only PG NOTIFY can wake `peerHandler`.
+		_, _ = s.CreateIntent(context.Background(), testIntent("req-peer-wake", time.Now().UTC()), &Outcome{Outcome: OutcomeResponded, Status: intPtr(201)})
+	}()
+
+	code, body := do(t, peerApp, http.MethodGet, "/internal/events", "")
+	if code != http.StatusOK || !strings.Contains(string(body), `"req-peer-wake"`) {
+		t.Fatalf("peer long-poll wake: %d %s", code, body)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("peer long-poll took too long to wake via PG LISTEN/NOTIFY: %v", time.Since(start))
 	}
 }

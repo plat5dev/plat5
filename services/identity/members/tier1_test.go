@@ -123,4 +123,25 @@ func TestTier1MemberSuspensionBindingsKeysAndTiers(t *testing.T) {
 	if r.body["rate_limit_tier"] != nil {
 		t.Fatalf("expected cleared tier, got %v", r.body["rate_limit_tier"])
 	}
+
+	// 5. User rate_limit_tier sub-resource (returned on user-route admit).
+	r = e.call("GET", "/users/"+alice+"/rate-limit-tier", "", "")
+	e.expect(r, 200, "get default user tier")
+	if r.body["rate_limit_tier"] != nil {
+		t.Fatalf("default user tier = %v", r.body)
+	}
+	r = e.call("PATCH", "/users/"+alice+"/rate-limit-tier", "", `{"rate_limit_tier":"pro"}`)
+	e.expect(r, 200, "set user tier")
+	if r.str("rate_limit_tier") != "pro" {
+		t.Fatalf("user rate_limit_tier = %v, want pro", r.body["rate_limit_tier"])
+	}
+	a = e.admit(admitBody(`"idp":{"issuer":"https://idp.test","subject":"alice"}`, false))
+	if a.body["rate_limit_tier"] != "pro" {
+		t.Fatalf("user admit rate_limit_tier = %v, want pro", a.body["rate_limit_tier"])
+	}
+	r = e.call("PATCH", "/users/"+alice+"/rate-limit-tier", "", `{"rate_limit_tier":null}`)
+	e.expect(r, 200, "clear user tier")
+	if r.body["rate_limit_tier"] != nil {
+		t.Fatalf("expected cleared user tier, got %v", r.body["rate_limit_tier"])
+	}
 }

@@ -61,5 +61,10 @@ func (c *HTTPCounts) PlanCounts(ctx context.Context, req plan.CountsRequest, req
 			return plan.CountsResponse{}, fmt.Errorf("identity: no count for kind %s", k)
 		}
 	}
+	for _, claim := range req.PolicyClaims {
+		if _, ok := out.PolicyClaims[claim]; !ok {
+			return plan.CountsResponse{}, fmt.Errorf("identity: no count for policy_claim %s", claim)
+		}
+	}
 	return out, nil
 }

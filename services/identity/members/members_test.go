@@ -395,7 +395,7 @@ func TestServiceAccountsAndKeys(t *testing.T) {
 		t.Fatal("principal or keys left behind")
 	}
 	r = e.call("GET", "/nodes/"+org.ID+"/members/"+sa, "", "")
-	if r.str("status") != "removed" || r.body["name"] != nil || r.str("type") != MemberTypeServiceAccount {
+	if r.str("status") != "removed" || r.str("name") != "deploy" || r.body["email"] != nil || r.str("type") != MemberTypeServiceAccount {
 		t.Fatalf("lookup %v", r.body)
 	}
 	e.expect(e.call("GET", "/nodes/"+p.ID+"/service-accounts/"+sa, "", ""), 404, "deleted")
@@ -592,4 +592,135 @@ func TestMemberKeysLifecycle(t *testing.T) {
 	}
 	e.expect(e.call("GET", "/nodes/"+org.ID+"/members/"+bobM+"/keys", "", ""), 404, "removed member keys")
 	_ = aliceM
+}
+
+func TestRemovedMemberNameSnapshotAndEmailCleared(t *testing.T) {
+	e := setup(t)
+	alice := e.person("alice")
+	org, _ := e.org(alice, "Gruow")
+	bob := e.person("bob")
+	e.expect(e.call("PATCH", "/users/"+bob, "", `{"name": "Bob Original"}`), 200, "set bob name")
+	if _, err := e.pool.Exec(e.ctx, `UPDATE principals SET email = 'bob@old.example' WHERE user_id = $1`, bob); err != nil {
+		t.Fatal(err)
+	}
+	bobM := e.join(org, "bob", "developer")
+
+	// Before removal, live name and email are visible.
+	r := e.call("GET", "/nodes/"+org.ID+"/members/"+bobM, "", "")
+	if r.status != 200 || r.str("name") != "Bob Original" || r.str("email") != "bob@old.example" {
+		t.Fatalf("before remove: %v", r.body)
+	}
+
+	// Remove member: freezes display_name and clears email for ex-org lookups.
+	e.expect(e.call("DELETE", "/nodes/"+org.ID+"/members/"+bobM, "", ""), 204, "remove bob")
+	r = e.call("GET", "/nodes/"+org.ID+"/members/"+bobM, "", "")
+	if r.status != 200 || r.str("status") != StatusRemoved || r.str("name") != "Bob Original" || r.body["email"] != nil {
+		t.Fatalf("after remove get: %v", r.body)
+	}
+	lk := e.call("POST", "/nodes/"+org.ID+"/members/lookup", "", `{"member_ids":["`+bobM+`"]}`)
+	e.expect(lk, 200, "lookup removed")
+	items := lk.list("members")
+	if len(items) != 1 || items[0]["name"] != "Bob Original" || items[0]["email"] != nil {
+		t.Fatalf("after remove lookup: %v", items)
+	}
+
+	// Subsequent live name/email updates must NOT leak to the ex-org.
+	e.expect(e.call("PATCH", "/users/"+bob, "", `{"name": "Bob New Identity"}`), 200, "rename bob")
+	if _, err := e.pool.Exec(e.ctx, `UPDATE principals SET email = 'bob@new.example' WHERE user_id = $1`, bob); err != nil {
+		t.Fatal(err)
+	}
+	r = e.call("GET", "/nodes/"+org.ID+"/members/"+bobM, "", "")
+	if r.str("name") != "Bob Original" || r.body["email"] != nil {
+		t.Fatalf("post-rename ex-org leaked live principal fields: %v", r.body)
+	}
+
+	// GDPR DeleteAccount clears even previously-snapshotted removed_name.
+	e.expect(e.call("DELETE", "/users/"+bob, "", ""), 204, "delete bob account")
+	r = e.call("GET", "/nodes/"+org.ID+"/members/"+bobM, "", "")
+	if r.status != 200 || r.str("status") != StatusRemoved || r.body["name"] != nil || r.body["email"] != nil {
+		t.Fatalf("post-DeleteAccount removed member must have nil name/email: %v", r.body)
+	}
+}
+
+func TestListUserMemberships(t *testing.T) {
+	e := setup(t)
+	alice := e.person("alice")
+	owner := e.person("owner")
+	org1, m1 := e.org(alice, "Alpha")
+	org2, _ := e.org(owner, "Beta")
+	org3, _ := e.org(owner, "Gamma")
+	org4, _ := e.org(owner, "Delta")
+
+	// org2: alice is suspended, with NO role bindings (Layer A membership only).
+	m2 := e.join(org2, "alice", "")
+	e.expect(e.call("PATCH", "/nodes/"+org2.ID+"/members/"+m2+"/status", "", `{"status": "suspended"}`), 200, "suspend m2")
+	// org3: alice is removed (must be excluded).
+	m3 := e.join(org3, "alice", "member")
+	e.expect(e.call("DELETE", "/nodes/"+org3.ID+"/members/"+m3, "", ""), 204, "remove m3")
+	// org4: active membership on a soft-deleted root (must still appear with root.status=deleted).
+	m4 := e.join(org4, "alice", "")
+	if _, err := e.nodes.Delete(e.ctx, e.snap(), org4.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default list: returns m1 (active), m2 (suspended), excludes m3 (removed) and m4 (deleted root).
+	r := e.call("GET", "/users/"+alice+"/memberships", "", "")
+	e.expect(r, 200, "list memberships")
+	if r.body["has_more"] != false {
+		t.Fatalf("has_more = %v, want false", r.body["has_more"])
+	}
+	got := r.list("memberships")
+	if len(got) != 2 {
+		t.Fatalf("got %d active-root memberships (%v), want 2", len(got), got)
+	}
+	byID := map[string]map[string]any{}
+	for _, it := range got {
+		byID[it["member_id"].(string)] = it
+	}
+	if byID[m1]["status"] != StatusActive || byID[m1]["root"].(map[string]any)["id"] != org1.ID || byID[m1]["root"].(map[string]any)["status"] != "active" {
+		t.Fatalf("m1 entry mismatch: %v", byID[m1])
+	}
+	if byID[m2]["status"] != StatusSuspended || byID[m2]["root"].(map[string]any)["id"] != org2.ID {
+		t.Fatalf("m2 entry mismatch: %v", byID[m2])
+	}
+
+	// ?root_status=deleted returns deleted-root memberships (m4).
+	delR := e.call("GET", "/users/"+alice+"/memberships?root_status=deleted", "", "")
+	e.expect(delR, 200, "list deleted-root memberships")
+	delGot := delR.list("memberships")
+	if len(delGot) != 1 || delGot[0]["member_id"] != m4 || delGot[0]["root"].(map[string]any)["status"] != "deleted" {
+		t.Fatalf("deleted-root memberships mismatch: %v", delGot)
+	}
+
+	// ?status=active and ?status=suspended filter membership status; ?kind= validates root kind.
+	actR := e.call("GET", "/users/"+alice+"/memberships?status=active&kind=organization", "", "")
+	e.expect(actR, 200, "filter active org memberships")
+	if actGot := actR.list("memberships"); len(actGot) != 1 || actGot[0]["member_id"] != m1 {
+		t.Fatalf("active memberships mismatch: %v", actGot)
+	}
+	suspR := e.call("GET", "/users/"+alice+"/memberships?status=suspended", "", "")
+	e.expect(suspR, 200, "filter suspended memberships")
+	if suspGot := suspR.list("memberships"); len(suspGot) != 1 || suspGot[0]["member_id"] != m2 {
+		t.Fatalf("suspended memberships mismatch: %v", suspGot)
+	}
+	e.expect(e.call("GET", "/users/"+alice+"/memberships?kind=project", "", ""), 422, "non-root kind rejected")
+	e.expect(e.call("GET", "/users/"+alice+"/memberships?status=bogus", "", ""), 422, "invalid status rejected")
+	e.expect(e.call("GET", "/users/"+alice+"/memberships?root_status=purged", "", ""), 422, "invalid root_status rejected")
+
+	// Pagination by member_id (limit + starting_after).
+	p1 := e.call("GET", "/users/"+alice+"/memberships?limit=1", "", "")
+	e.expect(p1, 200, "page 1")
+	p1List := p1.list("memberships")
+	if len(p1List) != 1 || p1.body["has_more"] != true {
+		t.Fatalf("page 1: len=%d has_more=%v", len(p1List), p1.body["has_more"])
+	}
+	after := p1List[0]["member_id"].(string)
+	p2 := e.call("GET", "/users/"+alice+"/memberships?limit=1&starting_after="+after, "", "")
+	e.expect(p2, 200, "page 2")
+	p2List := p2.list("memberships")
+	if len(p2List) != 1 || p2.body["has_more"] != false {
+		t.Fatalf("page 2: len=%d has_more=%v", len(p2List), p2.body["has_more"])
+	}
+	// Unknown user is 404.
+	e.expect(e.call("GET", "/users/"+id.New()+"/memberships", "", ""), 404, "unknown user")
 }

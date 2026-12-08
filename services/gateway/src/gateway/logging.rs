@@ -76,6 +76,7 @@ pub(super) fn log_permission_denied(ctx: &GatewayContext, route: &Route, caller:
         root_id = cred.root_id.as_deref(),
         node_id = cred.node_id.as_deref(),
         member_id = cred.member_id.as_deref(),
+        user_id = cred.user_id.as_deref(),
         required_permissions = %required,
         permissions = %permission_list(caller.permissions()),
         roles = roles.as_deref(),
@@ -284,6 +285,7 @@ mod tests {
             kid: None,
             jwt_authenticated: false,
             credential_permissions: None,
+            allowed_roots: None,
             identity: CallerIdentity::Member {
                 member_id: "01m".into(),
                 member_type: Some("user".into()),

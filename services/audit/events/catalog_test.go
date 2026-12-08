@@ -97,7 +97,10 @@ func TestFeedEveryAuditUpstreamIsServed(t *testing.T) {
 		at, ids["user"]))
 	patch("create-org", fmt.Sprintf(`{"outcome": "responded", "status": 201, "details": null, "created_id": %q,
 		"named_node_ids": [%q], "named_member_id": %q}`, org.ID, org.ID, member))
-	put("create-project", treeIntent([]Node{org}, ""))
+	put("create-project", fmt.Sprintf(`{"occurred_at": %q, "nodes": [{"kind":"organization","id":%q}],
+		"actor": {"type": "member", "member_id": %q, "user_id": null, "auth_type": "jwt", "key_id": null},
+		"service": "identity", "method": "POST", "route": "/orgs/{organization}/projects", "params": {}, "ip": "203.0.113.7", "user_agent": null}`,
+		at, org.ID, member))
 	patch("create-project", fmt.Sprintf(`{"outcome": "responded", "status": 201, "details": null, "created_id": %q}`, project.ID))
 	put("on-org", treeIntent([]Node{org}, ""))
 	put("on-project", treeIntent([]Node{org, project}, ""))

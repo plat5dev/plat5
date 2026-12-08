@@ -136,45 +136,50 @@ func TestCreateIntentCompletedSingleWrite(t *testing.T) {
 	s, _ := newTestStore(t)
 	ctx := context.Background()
 	now := time.Now()
+	const orgID = "01j9zx4k7m2p5q8r1s3t6v9w0y"
+	const proj2ID = "01j9zx5a7m2p5q8r1s3t6v9w0z"
 
 	uOut := &Outcome{
 		Outcome:       "responded",
 		Status:        intPtr(201),
 		Details:       json.RawMessage(`{"name":"acme"}`),
-		CreatedID:     strPtr("01org"),
-		NamedNodeIDs:  []string{"01org"},
+		CreatedID:     strPtr(orgID),
+		NamedNodeIDs:  []string{orgID},
 		NamedMemberID: strPtr("01mem"),
 	}
 	created, err := s.CreateIntent(ctx, userEvent("req-async-user", now), uOut)
 	if err != nil || !created {
 		t.Fatalf("completed user event: %v %v", created, err)
 	}
-	nodeList, _, err := s.List(ctx, Filter{Log: "01org", NodeRead: true, Limit: 10})
+	nodeList, _, err := s.List(ctx, Filter{Log: NodeLogKey(orgID), NodeRead: true, Limit: 10})
 	if err != nil || len(nodeList) != 1 {
 		t.Fatalf("expected event in named/created node log: %v %+v", err, nodeList)
 	}
 	if e := nodeList[0]; e.Outcome.Outcome != "responded" || *e.Status != 201 || string(e.Details) != `{"name": "acme"}` ||
-		*e.CreatedID != "01org" || *e.NamedMemberID != "01mem" {
+		*e.CreatedID != orgID || *e.NamedMemberID != "01mem" {
 		t.Fatalf("unexpected stored event: %+v", e)
 	}
 
+	projCreateIn := testIntent("req-async-tree", now)
+	projCreateIn.Method = strPtr("POST")
+	projCreateIn.Route = strPtr("/orgs/{organization}/projects")
 	tOut := &Outcome{
 		Outcome:       "responded",
 		Status:        intPtr(201),
 		Details:       json.RawMessage(`{"role":"admin"}`),
-		CreatedID:     strPtr("01proj2"),
+		CreatedID:     strPtr(proj2ID),
 		NamedNodeIDs:  []string{"01ignored"},
 		NamedMemberID: strPtr("01ignoredm"),
 	}
-	created, err = s.CreateIntent(ctx, testIntent("req-async-tree", now), tOut)
+	created, err = s.CreateIntent(ctx, projCreateIn, tOut)
 	if err != nil || !created {
 		t.Fatalf("completed tree event: %v %v", created, err)
 	}
-	createdList, _, err := s.List(ctx, Filter{Log: "01proj2", NodeRead: true, Limit: 10})
+	createdList, _, err := s.List(ctx, Filter{Log: NodeLogKey(proj2ID), NodeRead: true, Limit: 10})
 	if err != nil || len(createdList) != 1 || len(createdList[0].NamedNodeIDs) != 0 || createdList[0].NamedMemberID != nil {
 		t.Fatalf("tree route created log / ignored named fields: %v %+v", err, createdList)
 	}
-	ignoredList, _, err := s.List(ctx, Filter{Log: "01ignored", NodeRead: true, Limit: 10})
+	ignoredList, _, err := s.List(ctx, Filter{Log: NodeLogKey("01ignored"), NodeRead: true, Limit: 10})
 	if err != nil || len(ignoredList) != 0 {
 		t.Fatalf("named_node_ids on tree route must not index: %v %+v", err, ignoredList)
 	}
@@ -198,7 +203,7 @@ func TestIntentIsIdempotentOnRequestID(t *testing.T) {
 		t.Fatalf("request_id alone is the dedupe: %v %v", created, err)
 	}
 
-	list, _, err := s.List(ctx, Filter{Log: "01o", NodeRead: true, Limit: 10})
+	list, _, err := s.List(ctx, Filter{Log: NodeLogKey("01o"), NodeRead: true, Limit: 10})
 	if err != nil || len(list) != 1 || list[0].Outcome.Outcome != OutcomePending || list[0].Status != nil {
 		t.Fatalf("one pending event: %v %+v", err, list)
 	}
@@ -232,7 +237,7 @@ func TestOutcomeAppliesOnce(t *testing.T) {
 		t.Fatalf("no intent without occurred_at: %v", err)
 	}
 
-	list, _, err := s.List(ctx, Filter{Log: "01o", NodeRead: true, Limit: 10})
+	list, _, err := s.List(ctx, Filter{Log: NodeLogKey("01o"), NodeRead: true, Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +262,7 @@ func TestRejectedIntentIsFinal(t *testing.T) {
 		t.Fatalf("an outcome on a refusal: %v %v", r, err)
 	}
 	for _, log := range []string{"01o", "01p"} {
-		list, _, err := s.List(ctx, Filter{Log: log, NodeRead: true, Status: intPtr(403), Limit: 10})
+		list, _, err := s.List(ctx, Filter{Log: NodeLogKey(log), NodeRead: true, Status: intPtr(403), Limit: 10})
 		if err != nil || len(list) != 1 || list[0].Outcome.Outcome != OutcomeRejected || *list[0].Status != 403 {
 			t.Fatalf("%s's log: %v %+v", log, err, list)
 		}
@@ -327,11 +332,11 @@ func TestListNewestFirstWithFilters(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	page, hasMore, err := s.List(ctx, Filter{Log: "01o", NodeRead: true, Limit: 2})
+	page, hasMore, err := s.List(ctx, Filter{Log: NodeLogKey("01o"), NodeRead: true, Limit: 2})
 	if err != nil || !hasMore || len(page) != 2 || *page[0].RequestID != "req-4" || *page[1].RequestID != "req-3" {
 		t.Fatalf("first page: %v %v %+v", err, hasMore, page)
 	}
-	page, hasMore, err = s.List(ctx, Filter{Log: "01o", NodeRead: true, Limit: 10, StartingAfter: page[1].ID})
+	page, hasMore, err = s.List(ctx, Filter{Log: NodeLogKey("01o"), NodeRead: true, Limit: 10, StartingAfter: page[1].ID})
 	if err != nil || hasMore || len(page) != 3 || *page[0].RequestID != "req-2" || *page[2].RequestID != "req-0" {
 		t.Fatalf("next page walks to older events: %v %v %+v", err, hasMore, page)
 	}
@@ -353,7 +358,7 @@ func TestListNewestFirstWithFilters(t *testing.T) {
 		}, []string{"req-2", "req-1"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			tc.f.Log, tc.f.NodeRead, tc.f.Limit = "01o", true, 10
+			tc.f.Log, tc.f.NodeRead, tc.f.Limit = NodeLogKey("01o"), true, 10
 			list, _, err := s.List(ctx, tc.f)
 			if got := requestIDs(list); err != nil || !slices.Equal(got, tc.want) {
 				t.Fatalf("want %v, got %v (%v)", tc.want, got, err)
@@ -389,11 +394,11 @@ func TestListNodeActorFilterParityWhenNamedMemberNil(t *testing.T) {
 		t.Fatalf("create intent: %v %v", created, err)
 	}
 
-	unfiltered, _, err := s.List(ctx, Filter{Log: "01n-parity", NodeRead: true, Limit: 10})
+	unfiltered, _, err := s.List(ctx, Filter{Log: NodeLogKey("01n-parity"), NodeRead: true, Limit: 10})
 	if err != nil || len(unfiltered) != 1 || unfiltered[0].Actor.MemberID == nil || *unfiltered[0].Actor.MemberID != "01m-fallback" {
 		t.Fatalf("unfiltered projection: %v %+v", err, unfiltered)
 	}
-	filtered, _, err := s.List(ctx, Filter{Log: "01n-parity", NodeRead: true, ActorMemberID: "01m-fallback", Limit: 10})
+	filtered, _, err := s.List(ctx, Filter{Log: NodeLogKey("01n-parity"), NodeRead: true, ActorMemberID: "01m-fallback", Limit: 10})
 	if err != nil || len(filtered) != 1 || *filtered[0].RequestID != "req-rootless-member" {
 		t.Fatalf("filtered query must match projected actor_member_id: %v %+v", err, filtered)
 	}
@@ -411,7 +416,7 @@ func TestIntentCreatesMissingPartition(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE request_id = 'req-far'`).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("stored: %d %v", n, err)
 	}
-	if list, _, err := s.List(ctx, Filter{Log: "01p", NodeRead: true, Limit: 10}); err != nil || len(list) != 1 {
+	if list, _, err := s.List(ctx, Filter{Log: NodeLogKey("01p"), NodeRead: true, Limit: 10}); err != nil || len(list) != 1 {
 		t.Fatalf("in its logs: %v %+v", err, list)
 	}
 }
@@ -467,30 +472,40 @@ func TestReadsByNode(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	org, web, api := Node{"organization", "01o"}, Node{"project", "01web"}, Node{"project", "01api"}
-	env := Node{"environment", "01env"}
+	org := Node{"organization", "01jbw0rg000000000000000000"}
+	web := Node{"project", "01jbx0pr000000000000000001"}
+	api := Node{"project", "01jbx0pr000000000000000002"}
+	env := Node{"environment", "01jbx1en000000000000000003"}
+	org2 := Node{"organization", "01jbw0rg000000000000000004"}
 	write("on-org", org)
-	write("create-web", org)
-	if _, err := s.ApplyOutcome(ctx, "create-web", &Outcome{Outcome: OutcomeResponded, Status: intPtr(201), CreatedID: strPtr("01web")}); err != nil {
+	createWeb := testIntent("create-web", base)
+	base = base.Add(time.Second)
+	createWeb.RootID, createWeb.Nodes = &org.ID, []Node{org}
+	createWeb.Method = strPtr("POST")
+	createWeb.Route = strPtr("/orgs/{organization}/projects")
+	if _, err := s.CreateIntent(ctx, createWeb, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ApplyOutcome(ctx, "create-web", &Outcome{Outcome: OutcomeResponded, Status: intPtr(201), CreatedID: strPtr(web.ID)}); err != nil {
 		t.Fatal(err)
 	}
 	write("on-web", org, web)
 	write("on-api", org, api)
 	write("on-env", org, api, env)
-	write("other-org", Node{"organization", "01o2"})
+	write("other-org", org2)
 	if _, err := s.CreateIntent(ctx, userEvent("user-route", base), nil); err != nil {
 		t.Fatal(err)
 	}
 
 	for log, want := range map[string][]string{
-		"01o":   {"on-env", "on-api", "on-web", "create-web", "on-org"},
-		"01web": {"on-web", "create-web"},
-		"01api": {"on-env", "on-api"},
-		"01env": {"on-env"},
-		"01o2":  {"other-org"},
+		org.ID:  {"on-env", "on-api", "on-web", "create-web", "on-org"},
+		web.ID:  {"on-web", "create-web"},
+		api.ID:  {"on-env", "on-api"},
+		env.ID:  {"on-env"},
+		org2.ID: {"other-org"},
 		"01x":   nil,
 	} {
-		list, _, err := s.List(ctx, Filter{Log: log, NodeRead: true, Limit: 10})
+		list, _, err := s.List(ctx, Filter{Log: NodeLogKey(log), NodeRead: true, Limit: 10})
 		if got := requestIDs(list); err != nil || !slices.Equal(got, want) {
 			t.Fatalf("%s: %v, want %v (%v)", log, got, want, err)
 		}
@@ -500,8 +515,8 @@ func TestReadsByNode(t *testing.T) {
 		*mine[0].Actor.UserID != "01u" || mine[0].Actor.MemberID != nil {
 		t.Fatalf("person's log: %v %+v", err, mine)
 	}
-	list, _, err := s.List(ctx, Filter{Log: "01env", NodeRead: true, Limit: 10})
-	if err != nil || !slices.Equal(list[0].Nodes, []Node{org, api, env}) || *list[0].RootID != "01o" {
+	list, _, err := s.List(ctx, Filter{Log: NodeLogKey(env.ID), NodeRead: true, Limit: 10})
+	if err != nil || !slices.Equal(list[0].Nodes, []Node{org, api, env}) || *list[0].RootID != org.ID {
 		t.Fatalf("chain kept root first: %v %+v", err, list)
 	}
 }
@@ -531,18 +546,18 @@ func TestUserRouteEventIsInTheNamedNodeIDsLogs(t *testing.T) {
 		t.Fatalf("person's log: %v %+v", err, mine)
 	}
 	for _, log := range []string{"01n", "01np"} {
-		theirs, _, err := s.List(ctx, Filter{Log: log, NodeRead: true, Limit: 10})
+		theirs, _, err := s.List(ctx, Filter{Log: NodeLogKey(log), NodeRead: true, Limit: 10})
 		if err != nil || len(theirs) != 1 || *theirs[0].RequestID != "redeem" || theirs[0].Actor.Type != ActorMember || *theirs[0].Actor.MemberID != "01nm" || theirs[0].Actor.UserID != nil {
 			t.Fatalf("%s's log: %v %+v", log, err, theirs)
 		}
 		for actor, want := range map[string]int{"01nm": 1, "01u": 0} {
-			list, _, err := s.List(ctx, Filter{Log: log, NodeRead: true, ActorMemberID: actor, Limit: 10})
+			list, _, err := s.List(ctx, Filter{Log: NodeLogKey(log), NodeRead: true, ActorMemberID: actor, Limit: 10})
 			if err != nil || len(list) != want {
 				t.Fatalf("actor %s in %s's log: %v %+v", actor, log, err, list)
 			}
 		}
 	}
-	tree, _, err := s.List(ctx, Filter{Log: "01o", NodeRead: true, Limit: 10})
+	tree, _, err := s.List(ctx, Filter{Log: NodeLogKey("01o"), NodeRead: true, Limit: 10})
 	if err != nil || len(tree) != 1 || len(tree[0].NamedNodeIDs) != 0 || tree[0].NamedMemberID != nil || *tree[0].Actor.MemberID != "01m" {
 		t.Fatalf("tree event unchanged: %v %+v", err, tree)
 	}
@@ -568,17 +583,23 @@ func TestStoresWhatItsSent(t *testing.T) {
 	if _, err := s.CreateIntent(ctx, in, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ApplyOutcome(ctx, "odd", &Outcome{Outcome: "timed_out", Details: json.RawMessage(`{"a":1}`), CreatedID: strPtr("01c")}); err != nil {
+	// Non-identity service created_id (including a user: collision attempt) is stored
+	// on the event row but MUST NOT poison audit_log_keys for another user or node.
+	if _, err := s.ApplyOutcome(ctx, "odd", &Outcome{Outcome: OutcomeNoResponse, Details: json.RawMessage(`{"a":1}`), CreatedID: strPtr("user:victim")}); err != nil {
 		t.Fatal(err)
 	}
-	list, _, err := s.List(ctx, Filter{Log: "01c", NodeRead: true, Limit: 10})
+	list, _, err := s.List(ctx, Filter{Log: NodeLogKey("01o"), NodeRead: true, CreatedID: "user:victim", Limit: 10})
 	if err != nil || len(list) != 1 {
-		t.Fatalf("created_id's log: %v %+v", err, list)
+		t.Fatalf("org log with created_id filter: %v %+v", err, list)
 	}
 	e := list[0]
 	if *e.Actor.AuthType != "mtls" || *e.Actor.KeyID != "01k" || e.Method != nil || e.Route != nil || e.IP != nil ||
-		e.Outcome.Outcome != "timed_out" || e.Status != nil {
+		e.Outcome.Outcome != OutcomeNoResponse || e.Status != nil {
 		t.Fatalf("stored as sent: %+v", e)
+	}
+	victimList, _, err := s.List(ctx, Filter{Log: UserLogKey("victim"), Limit: 10})
+	if err != nil || len(victimList) != 0 {
+		t.Fatalf("created_id poisoned victim user log: %v %+v", err, victimList)
 	}
 }
 
@@ -665,7 +686,7 @@ func TestSweepStalePending(t *testing.T) {
 	if err != nil || len(exported) != 1 || *exported[0].RequestID != "req-stale" || exported[0].Outcome.Outcome != OutcomeNoResponse || exported[0].Status != nil {
 		t.Fatalf("exported after sweep: err=%v list=%+v", err, exported)
 	}
-	fresh, _, err := s.List(ctx, Filter{Log: "01o", NodeRead: true, RequestID: "req-fresh", Limit: 10})
+	fresh, _, err := s.List(ctx, Filter{Log: NodeLogKey("01o"), NodeRead: true, RequestID: "req-fresh", Limit: 10})
 	if err != nil || len(fresh) != 1 || fresh[0].Outcome.Outcome != OutcomePending {
 		t.Fatalf("fresh intent must remain pending: err=%v list=%+v", err, fresh)
 	}
@@ -735,9 +756,13 @@ func TestRecordServiceEventOutboxAndConcurrentDedupe(t *testing.T) {
 		t.Fatalf("want exactly 1 created=true, got %d", createdCount)
 	}
 
-	svcList, _, err := s.List(ctx, Filter{Log: "01inv1", NodeRead: true, Source: SourceService, Action: "invoice.finalized", Limit: 10})
+	svcList, _, err := s.List(ctx, Filter{Log: NodeLogKey("01o"), NodeRead: true, Source: SourceService, Action: "invoice.finalized", CreatedID: "01inv1", Limit: 10})
 	if err != nil || len(svcList) != 1 {
 		t.Fatalf("service event list: %v %+v", err, svcList)
+	}
+	// Non-identity invoice created_id must not pollute audit_log_keys as a node log.
+	if invLog, _, err := s.List(ctx, Filter{Log: NodeLogKey("01inv1"), NodeRead: true, Limit: 10}); err != nil || len(invLog) != 0 {
+		t.Fatalf("non-identity created_id must not create node log key: %v %+v", err, invLog)
 	}
 	if e := svcList[0]; e.Source != SourceService || *e.Action != "invoice.finalized" || e.Actor.Type != ActorSystem || *e.Actor.Ref != "billing-worker" || e.Outcome.Outcome != OutcomeRecorded {
 		t.Fatalf("service event shape: %+v", e)

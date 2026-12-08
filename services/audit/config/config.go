@@ -21,14 +21,15 @@ const (
 // Config is process-level audit service configuration.
 // OTEL_* and LOG_LEVEL stay in the shared telemetry package.
 type Config struct {
-	Port                     string
-	InternalPort             string
-	DatabaseURL              string
-	WriterRole               string
-	PendingTimeout           time.Duration
-	GatewaySigningKeys       map[string]ed25519.PublicKey
-	OperatorSigningKeys      map[string]ed25519.PublicKey
-	RequireUpstreamSignature bool
+	Port                       string
+	InternalPort               string
+	DatabaseURL                string
+	WriterRole                 string
+	PendingTimeout             time.Duration
+	GatewaySigningKeys         map[string]ed25519.PublicKey
+	OperatorSigningKeys        map[string]ed25519.PublicKey
+	UpstreamSigningAuthorities []string
+	RequireUpstreamSignature   bool
 }
 
 // Load reads what cmd needs: serve needs its ports and optional signing keys,
@@ -98,6 +99,14 @@ func LoadFrom(cmd string, getenv func(string) string) (Config, error) {
 				errs = append(errs, fmt.Errorf("OPERATOR_SIGNING_PUBLIC_KEYS: %w", err))
 			} else {
 				cfg.OperatorSigningKeys = keys
+			}
+		}
+		if raw := strings.TrimSpace(getenv("UPSTREAM_SIGNING_AUTHORITIES")); raw != "" {
+			auths, err := signing.ParseAuthorities(raw)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("UPSTREAM_SIGNING_AUTHORITIES: %w", err))
+			} else {
+				cfg.UpstreamSigningAuthorities = auths
 			}
 		}
 		if raw := strings.ToLower(strings.TrimSpace(getenv("REQUIRE_UPSTREAM_SIGNATURE"))); raw != "" {

@@ -18,7 +18,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::auth::admit::NodeRef;
 use crate::error::ErrorKind;
-use crate::internal_http::InternalHttpClient;
+use crate::internal_http::{InternalHttpClient, InternalHttpError};
 use crate::metrics;
 pub use crate::time::rfc3339_millis;
 
@@ -61,6 +61,10 @@ const BACKGROUND_BACKOFF: &[Duration] = &[
     Duration::from_secs(60),
     Duration::from_secs(60),
 ];
+/// Bounded backoff for ambiguous-intent cleanup PATCHes: 1 initial attempt + 2
+/// retries = 3 attempts total (2.2s cumulative wait, clearing the 2s transport
+/// breaker cooldown while preventing a 5-minute retry storm during outages).
+const CLEANUP_BACKOFF: &[Duration] = &[Duration::from_millis(200), Duration::from_secs(2)];
 
 /// Whose credential was admitted, and which credential: `"member"` on a kind
 /// route, `"user"` on a user route. A JWT has no key id.
@@ -174,6 +178,9 @@ pub struct AuditState {
     pub occurred_at: Option<String>,
     /// In `async` mode, the unsent intent held until the logging phase sends one completed event.
     pub intent: Option<Intent>,
+    /// True when a `sync` intent PUT failed ambiguously (timeout / mid-stream IO)
+    /// and logging() should enqueue a bounded cleanup PATCH (max 3 attempts).
+    pub cleanup_only: bool,
     /// Set when the upstream response arrives.
     pub upstream_status: Option<u16>,
     pub details: Option<Box<RawValue>>,
@@ -253,13 +260,21 @@ pub fn user_agent(value: &[u8]) -> String {
 }
 
 /// The gateway did not see the intent written. The reason is already logged.
-#[derive(Debug)]
-pub struct IntentNotWritten;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntentNotWritten {
+    /// The PUT definitively did not commit (connection refused, circuit breaker
+    /// open, HTTP 4xx, or HTTP 5xx before landing): no cleanup PATCH needed.
+    Definitive,
+    /// The PUT failed ambiguously (timeout or mid-stream IO error) and may have
+    /// committed unseen: enqueue a bounded cleanup PATCH (max 3 attempts).
+    Ambiguous,
+}
 
 /// A write the client doesn't wait on, queued and retried.
 #[derive(Debug)]
 enum Background {
     Outcome(Outcome),
+    CleanupOutcome(Outcome),
     Rejected(Box<Rejected>),
     Completed(Box<Completed>),
 }
@@ -268,7 +283,7 @@ impl Background {
     /// The `write` label on `audit_writes_total`.
     fn write(&self) -> &'static str {
         match self {
-            Background::Outcome(_) => "outcome",
+            Background::Outcome(_) | Background::CleanupOutcome(_) => "outcome",
             Background::Rejected(_) => "rejected",
             Background::Completed(_) => "event",
         }
@@ -366,6 +381,7 @@ impl Audit {
         let start = Instant::now();
         let deadline = start + INTENT_BUDGET;
         let mut last_error = String::new();
+        let mut any_ambiguous = false;
 
         for _ in 0..INTENT_ATTEMPTS {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -389,7 +405,17 @@ impl Audit {
                     break;
                 }
                 Ok(status) => last_error = format!("audit returned status {status}"),
-                Err(err) => last_error = format!("{err:?}"),
+                Err(err) => {
+                    let not_sent = err.is_definitive_not_sent();
+                    let circuit_open = matches!(err, InternalHttpError::CircuitOpen);
+                    last_error = format!("{err:?}");
+                    if !not_sent {
+                        any_ambiguous = true;
+                    }
+                    if circuit_open {
+                        break;
+                    }
+                }
             }
         }
 
@@ -401,7 +427,11 @@ impl Audit {
         );
         metrics::record_audit_write("intent", "failed");
         metrics::record_audit_intent_duration("failed", start.elapsed().as_secs_f64());
-        Err(IntentNotWritten)
+        Err(if any_ambiguous {
+            IntentNotWritten::Ambiguous
+        } else {
+            IntentNotWritten::Definitive
+        })
     }
 
     /// Queue the outcome. Never waits. A full queue drops it and the event stays pending.
@@ -413,6 +443,17 @@ impl Audit {
         parent: opentelemetry::Context,
     ) {
         self.queue(request_id, Background::Outcome(outcome), parent);
+    }
+
+    /// Queue a bounded cleanup outcome PATCH (capped to 3 attempts) after an
+    /// ambiguous `sync` intent write failure (timeout / mid-stream IO error).
+    pub fn send_cleanup_outcome(
+        &self,
+        request_id: String,
+        outcome: Outcome,
+        parent: opentelemetry::Context,
+    ) {
+        self.queue(request_id, Background::CleanupOutcome(outcome), parent);
     }
 
     /// Queue a refusal after admit, as one event written final. Never waits.
@@ -505,15 +546,11 @@ async fn run_background(
         let _ = span.set_parent(parent);
         tokio::spawn(
             async move {
-                write_background(
-                    &http,
-                    &http_permits,
-                    &url,
-                    &request_id,
-                    &write,
-                    BACKGROUND_BACKOFF,
-                )
-                .await;
+                let backoff = match &write {
+                    Background::CleanupOutcome(_) => CLEANUP_BACKOFF,
+                    _ => BACKGROUND_BACKOFF,
+                };
+                write_background(&http, &http_permits, &url, &request_id, &write, backoff).await;
                 drop(task_permit);
             }
             .instrument(span),
@@ -543,7 +580,7 @@ async fn write_background(
                 return;
             };
             match write {
-                Background::Outcome(outcome) => {
+                Background::Outcome(outcome) | Background::CleanupOutcome(outcome) => {
                     http.send_json(
                         Method::PATCH,
                         url,
@@ -581,7 +618,12 @@ async fn write_background(
                 return;
             }
             // An outcome whose intent never landed (the 503 path): nothing to finish.
-            Ok(404) if matches!(write, Background::Outcome(_)) => {
+            Ok(404)
+                if matches!(
+                    write,
+                    Background::Outcome(_) | Background::CleanupOutcome(_)
+                ) =>
+            {
                 metrics::record_audit_write(label, "not_found");
                 return;
             }
@@ -679,6 +721,7 @@ mod tests {
             AuditState {
                 occurred_at: Some("2026-10-08T18:30:00.123Z".into()),
                 intent: None,
+                cleanup_only: false,
                 upstream_status: Some(201),
                 details: parse_details(br#"{"a":1}"#),
                 created_id: Some("01o".into()),
@@ -703,6 +746,7 @@ mod tests {
             AuditState {
                 occurred_at: Some("2026-10-08T18:30:00.123Z".into()),
                 intent: None,
+                cleanup_only: false,
                 upstream_status: None,
                 details: None,
                 created_id: Some("x".into()),
@@ -1075,6 +1119,7 @@ mod tests {
             AuditState {
                 occurred_at: Some("2026-10-08T18:30:00.123Z".into()),
                 intent: None,
+                cleanup_only: false,
                 upstream_status: Some(201),
                 details: parse_details(br#"{"a":1}"#),
                 created_id: Some("01c".into()),
@@ -1086,5 +1131,101 @@ mod tests {
         audit.send_completed(intent(), outcome, opentelemetry::Context::new());
         audit.drain(Duration::from_secs(2)).await;
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn async_outcome_state_has_cleanup_only_false_by_default() {
+        let state = AuditState::default();
+        assert!(!state.cleanup_only);
+    }
+
+    #[test]
+    fn cleanup_backoff_spans_past_transport_breaker_cooldown() {
+        assert_eq!(CLEANUP_BACKOFF.len(), 2);
+        assert_eq!(CLEANUP_BACKOFF[0], Duration::from_millis(200));
+        assert_eq!(CLEANUP_BACKOFF[1], Duration::from_secs(2));
+        let total: Duration = CLEANUP_BACKOFF.iter().copied().sum();
+        assert!(
+            total > Duration::from_secs(2),
+            "cleanup backoff must extend past the 2s transport breaker cooldown, got {total:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_intent_differentiates_definitive_refusal_from_ambiguous_failure() {
+        // 1. Connection refused -> Definitive (never transmitted).
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        assert_eq!(
+            audit_at(format!("http://{closed_addr}"))
+                .write_intent(&intent())
+                .await,
+            Err(IntentNotWritten::Definitive)
+        );
+
+        // 2. HTTP 4xx, 500, 503 -> Definitive (audit refused before committing).
+        for status in [422, 500, 503] {
+            let (url, _) = fake_audit(vec![status]).await;
+            assert_eq!(
+                audit_at(url).write_intent(&intent()).await,
+                Err(IntentNotWritten::Definitive),
+                "status {status} must be Definitive"
+            );
+        }
+
+        // 3. Timeout (hang) -> Ambiguous (may have committed unseen).
+        let (hang_url, _) = fake_audit(vec![0]).await;
+        assert_eq!(
+            audit_at(hang_url).write_intent(&intent()).await,
+            Err(IntentNotWritten::Ambiguous)
+        );
+
+        // 4. Mid-stream EOF (reads request then closes socket without HTTP response) -> Ambiguous.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eof_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16 * 1024];
+                    let _ = sock.read(&mut buf).await;
+                    drop(sock);
+                });
+            }
+        });
+        assert_eq!(
+            audit_at(format!("http://{eof_addr}"))
+                .write_intent(&intent())
+                .await,
+            Err(IntentNotWritten::Ambiguous)
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_outcome_caps_retries_to_three_attempts() {
+        let (url, hits) = fake_audit(vec![503]).await;
+        let audit = audit_at(url);
+        let outcome = outcome_for(AuditState::default(), false, Some(503));
+        audit.send_cleanup_outcome("req-clean".into(), outcome, opentelemetry::Context::new());
+        audit.drain(Duration::from_secs(5)).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            3,
+            "cleanup PATCH must be capped to 3 total attempts"
+        );
+
+        let (url404, hits404) = fake_audit(vec![404]).await;
+        let audit404 = audit_at(url404);
+        let outcome404 = outcome_for(AuditState::default(), false, Some(503));
+        audit404.send_cleanup_outcome("req-404".into(), outcome404, opentelemetry::Context::new());
+        audit404.drain(Duration::from_secs(5)).await;
+        assert_eq!(
+            hits404.load(Ordering::SeqCst),
+            1,
+            "cleanup PATCH must stop immediately on 404"
+        );
     }
 }

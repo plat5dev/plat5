@@ -349,21 +349,23 @@ func (s *Server) handleHealthLive(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "healthy"})
 }
 
-// handleHealthReady gates readiness on Postgres + !draining so internal feed
-// distribution remains available even if an external admin OIDC IdP is unreachable
-// at boot; jwks_ready is reported inside checks for operator visibility.
+// handleHealthReady gates readiness on Postgres + !draining, and additionally
+// on jwks_ready whenever OIDC is configured without a static ADMIN_TOKEN
+// fallback so an OIDC-only control plane without fresh JWKS does not report 200.
 func (s *Server) handleHealthReady(w http.ResponseWriter, r *http.Request) {
 	draining := s.isDraining()
 	pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
-	pgOK := !draining && s.Store.Ping(pingCtx) == nil
+	pgOK := !draining && s.Store != nil && s.Store.Ping(pingCtx) == nil
 	jwksOK := s.Auth == nil || s.Auth.IsReady()
+	jwksRequired := s.Auth != nil && s.Auth.RequiresJWKSForReadiness()
+	ready := pgOK && (!jwksRequired || jwksOK)
 	checks := map[string]any{
 		"postgres_ready": pgOK,
 		"jwks_ready":     jwksOK,
 		"draining":       draining,
 	}
-	if pgOK {
+	if ready {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status": "healthy",
 			"checks": checks,
@@ -414,6 +416,25 @@ func parseOptionalHeader(r *http.Request, name string, maxLen int) (string, stri
 	return trimmed, ""
 }
 
+func hasYAMLAnchorsOrAliases(root *yaml.Node) bool {
+	if root == nil {
+		return false
+	}
+	stack := []*yaml.Node{root}
+	for len(stack) > 0 {
+		n := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if n == nil {
+			continue
+		}
+		if n.Kind == yaml.AliasNode || n.Anchor != "" {
+			return true
+		}
+		stack = append(stack, n.Content...)
+	}
+	return false
+}
+
 func (s *Server) parseRequestBody(r *http.Request, reqID string) (map[string]any, *apierr.APIError) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
 	if err != nil {
@@ -429,18 +450,26 @@ func (s *Server) parseRequestBody(r *http.Request, reqID string) (map[string]any
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	var parsed any
 	if strings.Contains(ct, "yaml") || strings.Contains(ct, "yml") {
+		var doc yaml.Node
 		dec := yaml.NewDecoder(bytes.NewReader(body))
-		if err := dec.Decode(&parsed); err != nil {
+		if err := dec.Decode(&doc); err != nil {
 			s.logger().DebugContext(r.Context(), "invalid yaml request body", "error", err, "request_id", reqID)
 			return nil, apierr.InvalidRequest("Request body is not valid YAML.")
 		}
-		var extra any
+		if hasYAMLAnchorsOrAliases(&doc) {
+			return nil, apierr.InvalidRequest("YAML anchors and aliases are not supported.")
+		}
+		var extra yaml.Node
 		if err := dec.Decode(&extra); err != nil {
 			if !errors.Is(err, io.EOF) {
 				return nil, apierr.InvalidRequest("Request body is not valid YAML.")
 			}
 		} else {
 			return nil, apierr.InvalidRequest("Multi-document YAML is not supported.")
+		}
+		if err := doc.Decode(&parsed); err != nil {
+			s.logger().DebugContext(r.Context(), "invalid yaml request body", "error", err, "request_id", reqID)
+			return nil, apierr.InvalidRequest("Request body is not valid YAML.")
 		}
 	} else {
 		dec := json.NewDecoder(bytes.NewReader(body))

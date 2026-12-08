@@ -91,6 +91,7 @@ impl Gateway {
             .check_routes_with_authorizer(
                 &snapshot.routes,
                 &snapshot.default_policies,
+                snapshot.authz_mode,
                 snapshot.authorizer.as_ref(),
                 &credential,
                 &checks,
@@ -148,6 +149,10 @@ async fn write_check_rejection(
             )
             .await?;
             Ok(true)
+        }
+        Rejection::BatchLimitExceeded(msg) => {
+            let fields = vec![("checks".to_string(), msg.to_string())];
+            response::write_json_error(cors, session, ctx, 422, ApiError::validation(&fields)).await
         }
         other => {
             response::write_json_error(

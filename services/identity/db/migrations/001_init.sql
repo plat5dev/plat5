@@ -14,11 +14,15 @@ CREATE TABLE nodes (
     deletion_id     TEXT,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CONSTRAINT nodes_rate_limit_tier_root_chk CHECK (parent_id IS NULL OR rate_limit_tier IS NULL)
+    CONSTRAINT nodes_rate_limit_tier_root_chk CHECK (parent_id IS NULL OR rate_limit_tier IS NULL),
+    CONSTRAINT nodes_root_parent_chk CHECK ((parent_id IS NULL) = (id = root_id)),
+    CONSTRAINT nodes_deleted_metadata_chk CHECK (status <> 'deleted' OR (deleted_at IS NOT NULL AND purge_after IS NOT NULL AND deletion_id IS NOT NULL))
 );
 -- A purged root keeps its slug as a tombstone; a purged node below a root frees it.
 CREATE UNIQUE INDEX nodes_slug_uidx ON nodes (COALESCE(parent_id, ''), kind, slug) WHERE slug IS NOT NULL;
-CREATE INDEX nodes_parent_idx ON nodes (parent_id, kind);
+CREATE INDEX nodes_slug_pattern_idx ON nodes (COALESCE(parent_id, ''), kind, slug text_pattern_ops) WHERE slug IS NOT NULL;
+CREATE INDEX nodes_parent_idx ON nodes (parent_id, kind, status, id);
+CREATE INDEX nodes_kind_status_id_idx ON nodes (kind, status, id);
 CREATE INDEX nodes_root_id_idx ON nodes (root_id, id);
 CREATE INDEX nodes_purge_idx ON nodes (purge_after) WHERE status = 'deleted';
 CREATE INDEX nodes_deletion_idx ON nodes (deletion_id) WHERE deletion_id IS NOT NULL;
@@ -29,20 +33,22 @@ CREATE TABLE node_ancestors (
     depth        INT  NOT NULL,
     PRIMARY KEY (node_id, ancestor_id)
 );
-CREATE INDEX node_ancestors_ancestor_idx ON node_ancestors (ancestor_id, depth);
+CREATE INDEX node_ancestors_ancestor_idx ON node_ancestors (ancestor_id, node_id);
 
 CREATE TABLE principals (
-    id            TEXT PRIMARY KEY,
-    kind          TEXT NOT NULL CHECK (kind IN ('user', 'service_account')),
-    user_id       TEXT UNIQUE,
-    status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
-    name          TEXT,
-    email         TEXT,
-    node_id       TEXT REFERENCES nodes (id),
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    id              TEXT PRIMARY KEY,
+    kind            TEXT NOT NULL CHECK (kind IN ('user', 'service_account')),
+    user_id         TEXT UNIQUE,
+    status          TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+    name            TEXT,
+    email           TEXT,
+    rate_limit_tier TEXT,
+    node_id         TEXT REFERENCES nodes (id),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     CHECK ((kind = 'service_account') = (node_id IS NOT NULL)),
-    CHECK ((kind = 'user') = (user_id IS NOT NULL))
+    CHECK ((kind = 'user') = (user_id IS NOT NULL)),
+    CONSTRAINT principals_rate_limit_tier_user_chk CHECK (kind = 'user' OR rate_limit_tier IS NULL)
 );
 CREATE INDEX principals_node_idx ON principals (node_id) WHERE node_id IS NOT NULL;
 
@@ -65,12 +71,14 @@ CREATE TABLE members (
     root_id       TEXT NOT NULL REFERENCES nodes (id),
     suspended_at  TIMESTAMPTZ,
     removed_at    TIMESTAMPTZ,
+    -- Frozen display_name captured at removal / SA deletion / purge (NULL on GDPR DeleteAccount).
+    removed_name  TEXT,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     -- Only a removed member loses its principal: an active one always has one.
     CHECK (removed_at IS NOT NULL OR principal_id IS NOT NULL)
 );
 CREATE UNIQUE INDEX members_active_uidx ON members (principal_id, root_id) WHERE removed_at IS NULL;
-CREATE INDEX members_root_idx ON members (root_id) WHERE removed_at IS NULL;
+CREATE INDEX members_root_idx ON members (root_id, id) WHERE removed_at IS NULL;
 CREATE INDEX members_principal_idx ON members (principal_id) WHERE principal_id IS NOT NULL;
 
 CREATE TABLE groups (
@@ -80,7 +88,7 @@ CREATE TABLE groups (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX groups_root_idx ON groups (root_id);
+CREATE INDEX groups_root_idx ON groups (root_id, id);
 
 CREATE TABLE group_members (
     group_id   TEXT NOT NULL REFERENCES groups (id) ON DELETE CASCADE,
@@ -99,9 +107,10 @@ CREATE TABLE custom_roles (
     permissions  TEXT[] NOT NULL DEFAULT '{}',
     bindable_at  TEXT[] NOT NULL DEFAULT '{}',
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT custom_roles_no_wildcard_perm_chk CHECK (NOT ('*' = ANY(permissions)))
 );
-CREATE INDEX custom_roles_root_idx ON custom_roles (root_id);
+CREATE INDEX custom_roles_root_idx ON custom_roles (root_id, id);
 CREATE UNIQUE INDEX custom_roles_root_name_uidx ON custom_roles (root_id, lower(display_name));
 
 CREATE TABLE bindings (
@@ -128,9 +137,13 @@ CREATE TABLE user_api_keys (
     allowed_cidrs       TEXT[] NOT NULL DEFAULT '{}',
     allowed_permissions TEXT[] NOT NULL DEFAULT '{}',
     allowed_roots       TEXT[] NOT NULL DEFAULT '{}',
+    allow_user_scope    BOOLEAN NOT NULL DEFAULT true,
+    allow_tree_scope    BOOLEAN NOT NULL DEFAULT true,
     expires_at          TIMESTAMPTZ,
     revoked_at          TIMESTAMPTZ,
-    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT user_api_keys_scope_chk CHECK (allow_user_scope OR allow_tree_scope),
+    CONSTRAINT user_api_keys_tree_roots_chk CHECK (allow_tree_scope OR cardinality(allowed_roots) = 0)
 );
 CREATE INDEX user_api_keys_user_idx ON user_api_keys (user_id);
 
@@ -186,7 +199,7 @@ CREATE TABLE invites (
     expires_at   TIMESTAMPTZ NOT NULL,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX invites_root_idx ON invites (root_id);
+CREATE INDEX invites_root_idx ON invites (root_id, id);
 CREATE INDEX invites_expiry_idx ON invites (expires_at) WHERE status = 'active';
 
 -- Singleton log metadata: DB-generated timeline_id (for deterministic PITR fork
@@ -209,20 +222,23 @@ CREATE TABLE events (
                     'member.created', 'member.suspended', 'member.reactivated', 'member.removed',
                     'user.created', 'user.suspended', 'user.reactivated', 'user.deleted'
                 )),
-    kind        TEXT,
-    node_id     TEXT,
-    parent_id   TEXT,
-    member_id   TEXT,
-    member_type TEXT,
-    root_id     TEXT,
-    user_id     TEXT,
-    occurred_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    kind              TEXT,
+    node_id           TEXT,
+    parent_id         TEXT,
+    creator_member_id TEXT,
+    member_id         TEXT,
+    member_type       TEXT,
+    root_id           TEXT,
+    user_id           TEXT,
+    request_id        TEXT,
+    occurred_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     -- Each type carries its own fields and no others.
     CHECK ((type LIKE 'node.%') = (kind IS NOT NULL AND node_id IS NOT NULL)),
     CHECK ((type LIKE 'member.%') = (member_id IS NOT NULL AND member_type IS NOT NULL)),
     CHECK ((type LIKE 'user.%') = (user_id IS NOT NULL)),
     CHECK ((type LIKE 'user.%') = (root_id IS NULL)),
     CHECK (type LIKE 'node.%' OR (kind IS NULL AND node_id IS NULL AND parent_id IS NULL)),
+    CHECK (type = 'node.created' OR creator_member_id IS NULL),
     CHECK (type LIKE 'member.%' OR (member_id IS NULL AND member_type IS NULL)),
     CHECK (member_type IS NULL OR member_type IN ('user', 'service_account'))
 );

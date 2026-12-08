@@ -1,0 +1,151 @@
+{
+  "description": "Cross-gateway golden vectors for path canonicalization, traversal rejection, semicolon hygiene, and upstream segment re-encoding across Rust gateway (route_map) and Go operator (routes).",
+  "rejected_by_both": [
+    { "name": "relative_path", "path": "orgs/acme" },
+    { "name": "dot_segment", "path": "/a/./b" },
+    { "name": "dot_dot_segment", "path": "/a/../b" },
+    { "name": "trailing_dot_dot", "path": "/a/.." },
+    { "name": "encoded_dot_lower", "path": "/a/%2e/b" },
+    { "name": "encoded_dot_dot_lower", "path": "/a/%2e%2e/b" },
+    { "name": "encoded_dot_dot_upper", "path": "/a/%2E%2E/b" },
+    { "name": "encoded_dot_dot_mixed", "path": "/a/.%2e/b" },
+    { "name": "encoded_slash_lower", "path": "/a/x%2fy" },
+    { "name": "encoded_slash_upper", "path": "/a/x%2Fy" },
+    { "name": "encoded_backslash_lower", "path": "/a/x%5cy" },
+    { "name": "encoded_backslash_upper", "path": "/a/x%5Cy" },
+    { "name": "raw_backslash", "path": "/a/x\\y" },
+    { "name": "encoded_query", "path": "/a/x%3fy" },
+    { "name": "raw_query_in_path", "path": "/a/x?y" },
+    { "name": "encoded_fragment", "path": "/a/x%23y" },
+    { "name": "raw_fragment_in_path", "path": "/a/x#y" },
+    { "name": "double_encoded_percent", "path": "/a/%252e%252e/b" },
+    { "name": "encoded_nul", "path": "/a/x%00y" },
+    { "name": "encoded_lf", "path": "/a/x%0ay" },
+    { "name": "encoded_us_ctrl", "path": "/a/x%1fy" },
+    { "name": "encoded_del", "path": "/a/x%7fy" },
+    { "name": "raw_nul", "path": "/a/x\u0000y" },
+    { "name": "raw_ctrl_soh", "path": "/a/x\u0001y" },
+    { "name": "malformed_hex", "path": "/a/%zz" },
+    { "name": "truncated_escape", "path": "/a/%2" },
+    { "name": "trailing_percent", "path": "/a/foo%" }
+  ],
+  "invalid_utf8_cases": [
+    {
+      "name": "invalid_utf8_byte",
+      "path": "/a/%ff",
+      "customer_gateway_rejected": true,
+      "operator_gateway_upstream_path": "/a/%FF",
+      "rationale": "Customer gateway requires valid UTF-8 decoded segments (rejects 400); operator preserves non-UTF-8 bytes re-encoded as uppercase hex (%FF) while sanitizing audit fields."
+    },
+    {
+      "name": "overlong_utf8_slash",
+      "path": "/a/%c0%af",
+      "customer_gateway_rejected": true,
+      "operator_gateway_upstream_path": "/a/%C0%AF",
+      "rationale": "Customer gateway rejects non-UTF-8 overlong encodings (400); operator never decodes overlong bytes into ASCII '/' and re-encodes them as %C0%AF."
+    }
+  ],
+  "canonical_valid": [
+    {
+      "name": "unreserved_percent_decoded_lowercase",
+      "path": "/orgs/acme/%61dmin",
+      "decoded_segments": ["orgs", "acme", "admin"],
+      "upstream_path": "/orgs/acme/admin"
+    },
+    {
+      "name": "literal_smuggling_canonicalized",
+      "path": "/orgs/acme/%73ettings",
+      "decoded_segments": ["orgs", "acme", "settings"],
+      "upstream_path": "/orgs/acme/settings"
+    },
+    {
+      "name": "encoded_space_preserved_on_reencode",
+      "path": "/orgs/acme/docs/my%20doc",
+      "decoded_segments": ["orgs", "acme", "docs", "my doc"],
+      "upstream_path": "/orgs/acme/docs/my%20doc"
+    },
+    {
+      "name": "utf8_segment_decoded_and_reencoded_upper_hex",
+      "path": "/orgs/acme/docs/caf%c3%a9",
+      "decoded_segments": ["orgs", "acme", "docs", "café"],
+      "upstream_path": "/orgs/acme/docs/caf%C3%A9"
+    },
+    {
+      "name": "three_dots_allowed",
+      "path": "/orgs/acme/items/...",
+      "decoded_segments": ["orgs", "acme", "items", "..."],
+      "upstream_path": "/orgs/acme/items/..."
+    },
+    {
+      "name": "dot_inside_segment_allowed",
+      "path": "/orgs/acme/files/v1.2.json",
+      "decoded_segments": ["orgs", "acme", "files", "v1.2.json"],
+      "upstream_path": "/orgs/acme/files/v1.2.json"
+    }
+  ],
+  "semicolon_cases": [
+    {
+      "name": "matrix_traversal_raw",
+      "segment": "..;foo",
+      "path": "/w/..;foo",
+      "customer_gateway_decoded": "..;foo",
+      "customer_gateway_upstream_path": "/w/..%3Bfoo",
+      "operator_gateway_rejected": true,
+      "rationale": "Customer gateway neutralizes ';' by percent-encoding to %3B on upstream fill; operator rejects raw/encoded ';' outright with ErrBadPath (400). Neither gateway forwards a raw ';' upstream."
+    },
+    {
+      "name": "matrix_traversal_encoded_lower",
+      "segment": "..%3bfoo",
+      "path": "/w/..%3bfoo",
+      "customer_gateway_decoded": "..;foo",
+      "customer_gateway_upstream_path": "/w/..%3Bfoo",
+      "operator_gateway_rejected": true,
+      "rationale": "Encoded %3b is decoded and re-encoded to %3B in customer gateway, and rejected outright in operator."
+    },
+    {
+      "name": "matrix_traversal_encoded_upper",
+      "segment": "..%3Bfoo",
+      "path": "/w/..%3Bfoo",
+      "customer_gateway_decoded": "..;foo",
+      "customer_gateway_upstream_path": "/w/..%3Bfoo",
+      "operator_gateway_rejected": true,
+      "rationale": "Encoded %3B stays neutralized as %3B in customer gateway and is rejected outright in operator."
+    },
+    {
+      "name": "jsessionid_matrix_param",
+      "segment": "items;jsessionid=1",
+      "path": "/w/items;jsessionid=1",
+      "customer_gateway_decoded": "items;jsessionid=1",
+      "customer_gateway_upstream_path": "/w/items%3Bjsessionid=1",
+      "operator_gateway_rejected": true,
+      "rationale": "Servlet/Spring matrix parameter injection is neutralized to %3B in customer gateway and rejected outright in operator."
+    },
+    {
+      "name": "leading_semicolon_matrix_param",
+      "segment": ";jsessionid=1",
+      "path": "/w/;jsessionid=1",
+      "customer_gateway_decoded": ";jsessionid=1",
+      "customer_gateway_upstream_path": "/w/%3Bjsessionid=1",
+      "operator_gateway_rejected": true,
+      "rationale": "Leading semicolon matrix parameter is neutralized to %3B in customer gateway and rejected outright in operator."
+    }
+  ],
+  "empty_segment_cases": [
+    {
+      "name": "double_slash",
+      "path": "/a//b",
+      "customer_gateway_canonical_segments": ["", "a", "", "b"],
+      "customer_gateway_route_matches_normal_route": false,
+      "operator_gateway_rejected": true,
+      "rationale": "Operator rejects empty segments with 400 ErrBadPath; customer gateway preserves the empty segment so non-root routes fail to match (404) without collapsing '//'."
+    },
+    {
+      "name": "trailing_slash",
+      "path": "/a/",
+      "customer_gateway_canonical_segments": ["", "a", ""],
+      "customer_gateway_route_matches_normal_route": false,
+      "operator_gateway_rejected": true,
+      "rationale": "Operator rejects trailing slash with 400 ErrBadPath; customer gateway preserves the trailing empty segment so /a does not match."
+    }
+  ]
+}

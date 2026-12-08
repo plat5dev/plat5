@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
-	"math"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/oklog/ulid/v2"
 
@@ -45,6 +45,7 @@ type serviceEventRequest struct {
 	RequestID      *string           `json:"request_id"`
 	Service        *string           `json:"service"`
 	Action         *string           `json:"action"`
+	Outcome        *string           `json:"outcome"`
 	Nodes          []Node            `json:"nodes"`
 	Actor          Actor             `json:"actor"`
 	Method         *string           `json:"method"`
@@ -88,6 +89,116 @@ func validActorType(t string) bool {
 	}
 }
 
+func validOutcome(v string) bool {
+	switch v {
+	case OutcomePending, OutcomeRejected, OutcomeResponded, OutcomeNoResponse, OutcomeRecorded:
+		return true
+	default:
+		return false
+	}
+}
+
+func validFinalOutcome(v string) bool {
+	switch v {
+	case OutcomeRejected, OutcomeResponded, OutcomeNoResponse, OutcomeRecorded:
+		return true
+	default:
+		return false
+	}
+}
+
+func hasNUL(s string) bool {
+	return strings.IndexByte(s, 0) >= 0
+}
+
+func checkNoNULPtr(path string, v *string) error {
+	if v != nil && hasNUL(*v) {
+		return apierr.FieldError(path, path+" must not contain NUL bytes")
+	}
+	return nil
+}
+
+func checkActorText(a Actor) error {
+	for _, f := range []struct {
+		path string
+		val  *string
+	}{
+		{"actor.member_id", a.MemberID},
+		{"actor.user_id", a.UserID},
+		{"actor.auth_type", a.AuthType},
+		{"actor.key_id", a.KeyID},
+		{"actor.ref", a.Ref},
+	} {
+		if err := checkNoNULPtr(f.path, f.val); err != nil {
+			return err
+		}
+	}
+	if a.UserID != nil && strings.ContainsRune(*a.UserID, ':') {
+		return apierr.FieldError("actor.user_id", "actor.user_id must not contain ':'")
+	}
+	return nil
+}
+
+func checkParamsText(params map[string]string) error {
+	for k, v := range params {
+		if hasNUL(k) || hasNUL(v) {
+			return apierr.FieldError("params", "params keys and values must not contain NUL bytes")
+		}
+	}
+	return nil
+}
+
+func checkIntentTextFields(reqID *string, service string, action, method, route, ip, userAgent *string, actor Actor, params map[string]string) error {
+	if err := checkNoNULPtr("request_id", reqID); err != nil {
+		return err
+	}
+	if hasNUL(service) {
+		return apierr.FieldError("service", "service must not contain NUL bytes")
+	}
+	for _, f := range []struct {
+		path string
+		val  *string
+	}{
+		{"action", action},
+		{"method", method},
+		{"route", route},
+		{"ip", ip},
+		{"user_agent", userAgent},
+	} {
+		if err := checkNoNULPtr(f.path, f.val); err != nil {
+			return err
+		}
+	}
+	if err := checkActorText(actor); err != nil {
+		return err
+	}
+	return checkParamsText(params)
+}
+
+func jsonContainsNUL(root any) bool {
+	stack := []any{root}
+	for len(stack) > 0 {
+		v := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		switch t := v.(type) {
+		case string:
+			if hasNUL(t) {
+				return true
+			}
+		case map[string]any:
+			for k, val := range t {
+				if hasNUL(k) {
+					return true
+				}
+				stack = append(stack, val)
+			}
+		case []any:
+			stack = append(stack, t...)
+		}
+	}
+	return false
+}
+
 func normalizeGatewayActorType(a *Actor) error {
 	if a.Type == "" {
 		switch {
@@ -111,8 +222,8 @@ func validateNodes(nodes []Node) error {
 		if strings.TrimSpace(n.Kind) == "" || len(n.Kind) > maxNodeFieldLen || strings.ContainsRune(n.Kind, 0) {
 			return apierr.FieldError(fmt.Sprintf("nodes[%d].kind", i), "node kind must be a non-empty string")
 		}
-		if strings.TrimSpace(n.ID) == "" || len(n.ID) > maxNodeFieldLen || strings.ContainsRune(n.ID, 0) {
-			return apierr.FieldError(fmt.Sprintf("nodes[%d].id", i), "node id must be a non-empty string")
+		if strings.TrimSpace(n.ID) == "" || len(n.ID) > maxNodeFieldLen || strings.ContainsRune(n.ID, 0) || strings.ContainsRune(n.ID, ':') {
+			return apierr.FieldError(fmt.Sprintf("nodes[%d].id", i), "node id must be a non-empty string without ':'")
 		}
 	}
 	return nil
@@ -120,8 +231,8 @@ func validateNodes(nodes []Node) error {
 
 // ParseIntent reads a gateway intent body for requestID.
 func ParseIntent(requestID string, body []byte) (*Intent, *Outcome, error) {
-	if requestID == "" {
-		return nil, nil, apierr.FieldError("request_id", "request_id is required")
+	if requestID == "" || hasNUL(requestID) {
+		return nil, nil, apierr.FieldError("request_id", "request_id is required and must not contain NUL bytes")
 	}
 	var req intentRequest
 	if err := decode(body, &req); err != nil {
@@ -138,10 +249,10 @@ func ParseIntent(requestID string, body []byte) (*Intent, *Outcome, error) {
 		return nil, nil, apierr.FieldError("service", "service is required")
 	}
 	if !validStatus(req.Status) {
-		return nil, nil, apierr.FieldError("status", "status must be a 32-bit integer")
+		return nil, nil, apierr.FieldError("status", "status must be an HTTP status code between 100 and 599")
 	}
-	if req.Outcome != nil && *req.Outcome == "" {
-		return nil, nil, apierr.FieldError("outcome", "outcome must not be empty")
+	if req.Outcome != nil && !validOutcome(*req.Outcome) {
+		return nil, nil, apierr.FieldError("outcome", "outcome must be one of pending, rejected, responded, no_response, or recorded")
 	}
 	if err := normalizeGatewayActorType(&req.Actor); err != nil {
 		return nil, nil, err
@@ -149,8 +260,11 @@ func ParseIntent(requestID string, body []byte) (*Intent, *Outcome, error) {
 	if err := validateNodes(req.Nodes); err != nil {
 		return nil, nil, err
 	}
-
 	reqID := requestID
+	if err := checkIntentTextFields(&reqID, *req.Service, req.Action, req.Method, req.Route, req.IP, req.UserAgent, req.Actor, req.Params); err != nil {
+		return nil, nil, err
+	}
+
 	in := &Intent{
 		Source:     SourceGateway,
 		RequestID:  &reqID,
@@ -209,6 +323,9 @@ func ParseServiceEvent(body []byte) (*Intent, *Outcome, error) {
 	if req.Action == nil || *req.Action == "" || len(*req.Action) > 128 || !visibleASCII(*req.Action) {
 		return nil, nil, apierr.FieldError("action", "action is required (1-128 visible ASCII chars)")
 	}
+	if req.Outcome != nil && *req.Outcome != OutcomeRecorded {
+		return nil, nil, apierr.FieldError("outcome", "service event outcome must be recorded")
+	}
 	if !validActorType(req.Actor.Type) {
 		return nil, nil, apierr.FieldError("actor.type", "actor.type must be one of member, user, system, or support")
 	}
@@ -216,6 +333,9 @@ func ParseServiceEvent(body []byte) (*Intent, *Outcome, error) {
 		return nil, nil, apierr.FieldError("request_id", "request_id must not be empty when provided")
 	}
 	if err := validateNodes(req.Nodes); err != nil {
+		return nil, nil, err
+	}
+	if err := checkIntentTextFields(req.RequestID, *req.Service, req.Action, req.Method, req.Route, req.IP, req.UserAgent, req.Actor, req.Params); err != nil {
 		return nil, nil, err
 	}
 
@@ -254,18 +374,18 @@ func ParseServiceEvent(body []byte) (*Intent, *Outcome, error) {
 
 // ParseOutcome reads an outcome body. Pending is not an outcome.
 func ParseOutcome(requestID string, body []byte) (*Outcome, error) {
-	if requestID == "" {
-		return nil, apierr.FieldError("request_id", "request_id is required")
+	if requestID == "" || hasNUL(requestID) {
+		return nil, apierr.FieldError("request_id", "request_id is required and must not contain NUL bytes")
 	}
 	var req outcomeRequest
 	if err := decode(body, &req); err != nil {
 		return nil, err
 	}
-	if req.Outcome == nil || *req.Outcome == "" || *req.Outcome == OutcomePending {
-		return nil, apierr.FieldError("outcome", "outcome is required and cannot be pending")
+	if req.Outcome == nil || !validFinalOutcome(*req.Outcome) {
+		return nil, apierr.FieldError("outcome", "outcome must be one of rejected, responded, no_response, or recorded")
 	}
 	if !validStatus(req.Status) {
-		return nil, apierr.FieldError("status", "status must be a 32-bit integer")
+		return nil, apierr.FieldError("status", "status must be an HTTP status code between 100 and 599")
 	}
 	var occurredAt *time.Time
 	if req.OccurredAt != nil {
@@ -295,6 +415,12 @@ func parseOccurredAt(raw string) (time.Time, error) {
 }
 
 func parseOutcomeFields(outcome string, status *int, detailsRaw json.RawMessage, createdID *string, namedNodeIDs []string, namedMemberID *string, occurredAt *time.Time) (*Outcome, error) {
+	if err := checkNoNULPtr("created_id", createdID); err != nil {
+		return nil, err
+	}
+	if err := checkNoNULPtr("named_member_id", namedMemberID); err != nil {
+		return nil, err
+	}
 	out := &Outcome{
 		EventOccurredAt: occurredAt,
 		Outcome:         outcome,
@@ -306,10 +432,25 @@ func parseOutcomeFields(outcome string, status *int, detailsRaw json.RawMessage,
 	if out.NamedNodeIDs == nil {
 		out.NamedNodeIDs = []string{}
 	}
+	for i, nid := range out.NamedNodeIDs {
+		if strings.TrimSpace(nid) == "" || len(nid) > maxNodeFieldLen || strings.ContainsRune(nid, 0) || strings.ContainsRune(nid, ':') {
+			return nil, apierr.FieldError(fmt.Sprintf("named_node_ids[%d]", i), "named node id must be a non-empty string without ':'")
+		}
+	}
 	details := bytes.TrimSpace(detailsRaw)
 	if len(details) > 0 && !bytes.Equal(details, []byte("null")) {
 		if details[0] != '{' {
 			return nil, apierr.FieldError("details", "details must be a JSON object or null")
+		}
+		if bytes.IndexByte(details, 0) >= 0 || !utf8.Valid(details) {
+			return nil, apierr.FieldError("details", "details must be valid UTF-8 without NUL bytes")
+		}
+		var parsed any
+		if err := json.Unmarshal(details, &parsed); err != nil {
+			return nil, apierr.FieldError("details", "details must be a valid JSON object")
+		}
+		if jsonContainsNUL(parsed) {
+			return nil, apierr.FieldError("details", "details must not contain NUL bytes")
 		}
 		out.Details = json.RawMessage(details)
 	}
@@ -317,5 +458,5 @@ func parseOutcomeFields(outcome string, status *int, detailsRaw json.RawMessage,
 }
 
 func validStatus(s *int) bool {
-	return s == nil || (*s >= math.MinInt32 && *s <= math.MaxInt32)
+	return s == nil || (*s >= 100 && *s <= 599)
 }

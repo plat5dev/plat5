@@ -43,7 +43,7 @@ CREATE TABLE audit_events (
     params            JSONB       NOT NULL DEFAULT '{}'::jsonb,
     ip                TEXT,
     user_agent        TEXT,
-    outcome           TEXT        NOT NULL DEFAULT 'pending',
+    outcome           TEXT        NOT NULL DEFAULT 'pending' CHECK (outcome IN ('pending', 'rejected', 'responded', 'no_response', 'recorded')),
     status            INTEGER,
     details           JSONB,
     created_id        TEXT,
@@ -77,15 +77,6 @@ CREATE INDEX audit_events_pending_occurred_at
     ON audit_events (occurred_at)
     WHERE outcome = 'pending';
 
--- Hot node-list filter indexes.
-CREATE INDEX audit_events_root_service_occurred_at
-    ON audit_events (root_id, service, occurred_at DESC)
-    WHERE root_id IS NOT NULL;
-
-CREATE INDEX audit_events_root_actor_occurred_at
-    ON audit_events (root_id, actor_member_id, occurred_at DESC)
-    WHERE root_id IS NOT NULL;
-
 -- Slim unpartitioned export index populated strictly by SECURITY DEFINER
 -- trigger on finalization, avoiding scanning N monthly partitions on export.
 CREATE TABLE audit_export_index (
@@ -96,30 +87,21 @@ CREATE TABLE audit_export_index (
     PRIMARY KEY (finalized_xid, finalized_seq)
 );
 
-CREATE INDEX audit_export_index_occurred_at ON audit_export_index (occurred_at);
+-- Covers retention pruning watermark lookup (WHERE occurred_at < $1 ORDER BY
+-- finalized_xid DESC, finalized_seq DESC LIMIT 1) and index cleanup DELETEs.
+CREATE INDEX audit_export_index_occurred_at
+    ON audit_export_index (occurred_at, finalized_xid DESC, finalized_seq DESC);
 
--- One row per log an event is in. log is a node id (each node in nodes, each
--- in named_node_ids, and created_id) or 'user:' and a user id. Every read is one
--- range on (log, event_id DESC). Partitioned with the events.
+-- One row per log an event is in. log is namespaced: 'node:' || node_id (each
+-- node in nodes, each in named_node_ids, and the node created by an identity
+-- node-create route) or 'user:' || user_id. Every read is one range on
+-- (log, event_id DESC). Partitioned with the events.
 CREATE TABLE audit_log_keys (
     log          TEXT        NOT NULL,
     event_id     TEXT        NOT NULL,
     occurred_at  TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (log, event_id, occurred_at)
 ) PARTITION BY RANGE (occurred_at);
-
--- Keys are only added: by the intent/service write, and by the outcome for the
--- nodes it names.
-CREATE FUNCTION audit_log_keys_guard() RETURNS trigger
-LANGUAGE plpgsql AS $$
-BEGIN
-    RAISE EXCEPTION 'audit log keys are only added';
-END;
-$$;
-
-CREATE TRIGGER audit_log_keys_guard
-    BEFORE UPDATE OR DELETE ON audit_log_keys
-    FOR EACH ROW EXECUTE FUNCTION audit_log_keys_guard();
 
 -- Schema-scoped SECURITY DEFINER functions and triggers so both production
 -- 'audit' and isolated test schemas work identically without exposing
@@ -128,6 +110,22 @@ DO $$
 DECLARE
     s text := current_schema();
 BEGIN
+    -- Keys are only added: by the intent/service write, and by the outcome for
+    -- the nodes it names.
+    EXECUTE format($fmt$
+        CREATE OR REPLACE FUNCTION %I.audit_log_keys_guard() RETURNS trigger
+        LANGUAGE plpgsql SECURITY DEFINER
+        SET search_path = %I, pg_temp
+        AS $fn$
+        BEGIN
+            RAISE EXCEPTION 'audit log keys are only added';
+        END;
+        $fn$;
+    $fmt$, s, s);
+
+    EXECUTE format(
+        'CREATE TRIGGER audit_log_keys_guard BEFORE UPDATE OR DELETE ON %I.audit_log_keys FOR EACH ROW EXECUTE FUNCTION %I.audit_log_keys_guard()',
+        s, s);
     EXECUTE format($fmt$
         CREATE OR REPLACE FUNCTION %I.audit_events_guard() RETURNS trigger
         LANGUAGE plpgsql SECURITY DEFINER
@@ -208,6 +206,7 @@ BEGIN
         DECLARE
             month_start timestamptz := date_trunc('month', p_at);
             now_month   timestamptz := date_trunc('month', now());
+            pruned_at   timestamptz;
             suffix text := '_y' || to_char(month_start, 'YYYY') || 'm' || to_char(month_start, 'MM');
             events_part text := 'audit_events' || suffix;
             keys_part text := 'audit_log_keys' || suffix;
@@ -219,6 +218,11 @@ BEGIN
                     USING ERRCODE = '22008';
             END IF;
             PERFORM pg_advisory_xact_lock(1886151024, hashtext(current_schema() || '.partitions'));
+            SELECT pruned_through INTO pruned_at FROM audit_export_state WHERE id = true;
+            IF pruned_at IS NOT NULL AND month_start < date_trunc('month', pruned_at) THEN
+                RAISE EXCEPTION 'cannot create partition for already-pruned month'
+                    USING ERRCODE = '22008';
+            END IF;
             EXECUTE format(
                 'CREATE TABLE IF NOT EXISTS %I.%%I PARTITION OF %I.audit_events FOR VALUES FROM (%%L) TO (%%L)',
                 events_part, month_start, month_start + interval '1 month');
@@ -232,5 +236,6 @@ BEGIN
     EXECUTE format('REVOKE ALL ON FUNCTION %I.ensure_partitions(timestamptz) FROM PUBLIC', s);
     EXECUTE format('REVOKE ALL ON FUNCTION %I.audit_events_guard() FROM PUBLIC', s);
     EXECUTE format('REVOKE ALL ON FUNCTION %I.audit_events_index_sync() FROM PUBLIC', s);
+    EXECUTE format('REVOKE ALL ON FUNCTION %I.audit_log_keys_guard() FROM PUBLIC', s);
 END;
 $$;

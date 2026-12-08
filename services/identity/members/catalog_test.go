@@ -322,16 +322,7 @@ func (e *edgeEnv) walkNode(admin, path, other, invited, role, deletedList string
 }
 
 func TestCatalogEveryUpstreamIsServed(t *testing.T) {
-	e := setupCatalog(t, func(f map[string]any) {
-		f["custom_roles"] = map[string]any{
-			"permissions": map[string]any{
-				"project:read": map[string]any{
-					"description": "Read projects",
-					"bindable_at": []any{"organization", "project"},
-				},
-			},
-		}
-	})
+	e := setupCatalog(t, nil)
 	org := e.want(201, "alice", "POST", "/orgs", `{"display_name": "Gruow", "slug": "gruow"}`).str("id")
 	project := e.want(201, "alice", "POST", "/orgs/gruow/projects", `{"display_name": "Gatheroom", "slug": "gatheroom"}`).str("id")
 	env := e.want(201, "alice", "POST", "/orgs/gruow/projects/gatheroom/envs", `{"display_name": "Prod", "slug": "prod"}`).str("id")
@@ -353,10 +344,6 @@ func TestCatalogEveryUpstreamIsServed(t *testing.T) {
 			t.Fatalf("members %v: no %s", members, m)
 		}
 	}
-	e.want(200, "alice", "GET", "/orgs/gruow/permissions", "")
-	cr := e.want(201, "alice", "POST", "/orgs/gruow/roles", `{"display_name": "Reporter", "permissions": ["project:read"], "bindable_at": ["project"]}`).str("id")
-	e.want(200, "alice", "PATCH", "/orgs/gruow/roles/"+cr, `{"display_name": "Project Reporter"}`)
-	e.want(204, "alice", "DELETE", "/orgs/gruow/roles/"+cr, "")
 
 	e.want(200, "alice", "GET", "/orgs/gruow/members/"+bob, "")
 	e.want(200, "alice", "POST", "/orgs/gruow/members/lookup", fmt.Sprintf(`{"member_ids":[%q]}`, bob))
@@ -384,6 +371,9 @@ func TestCatalogEveryUpstreamIsServed(t *testing.T) {
 	}
 	if got := e.listed("alice", "/user/nodes", "nodes"); !slices.Contains(got, org) {
 		t.Fatalf("/user/nodes: %v", got)
+	}
+	if got := e.want(200, "alice", "GET", "/user/memberships", "").list("memberships"); len(got) != 1 {
+		t.Fatalf("/user/memberships: %v", got)
 	}
 	k := e.want(201, "alice", "POST", "/user/keys", `{"name": "laptop"}`).str("id")
 	e.want(200, "alice", "GET", "/user/keys", "")

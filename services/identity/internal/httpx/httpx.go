@@ -24,9 +24,10 @@ import (
 )
 
 const (
-	DefaultListLimit = 50
-	MaxListLimit     = 100
-	MaxBodyBytes     = errors.DefaultMaxBodyBytes
+	DefaultListLimit   = 50
+	MaxListLimit       = 100
+	PublicMaxBodyBytes = errors.PublicMaxBodyBytes
+	MaxBodyBytes       = errors.DefaultMaxBodyBytes
 )
 
 type (

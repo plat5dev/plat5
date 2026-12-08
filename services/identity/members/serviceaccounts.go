@@ -248,7 +248,7 @@ func (s *Store) DeleteServiceAccount(ctx context.Context, nodeID, memberID strin
 	if m.suspended {
 		prior = StatusSuspended
 	}
-	if err := s.removeMember(ctx, w, m); err != nil {
+	if err := s.removeMember(ctx, w, m, true); err != nil {
 		return "", false, op.Fail(err)
 	}
 	if err := w.commit(ctx); err != nil {

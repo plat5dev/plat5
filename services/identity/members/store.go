@@ -41,6 +41,9 @@ var (
 	// naming no active member of the tree, or no active user: a malformed
 	// request.
 	ErrBadCaller = stderrors.New("the caller header names no active member or user")
+	// ErrForbidden is returned when credential root restrictions
+	// (X-Plat5-Allowed-Roots / allow_tree_scope=false) forbid the operation.
+	ErrForbidden = stderrors.New("forbidden")
 	// errPrincipalGone is a member insert whose principal was deleted while
 	// the insert waited on it: an account deletion committed first.
 	errPrincipalGone = stderrors.New("the principal was deleted")
@@ -56,6 +59,7 @@ type Store struct {
 	pdp          access.PDP
 	tracer       trace.Tracer
 	now          func() time.Time
+	customClock  bool
 	onInvalidate func()
 	onEvent      func()
 }
@@ -96,13 +100,15 @@ func (s *Store) WithEventNotifier(fn func()) {
 func (s *Store) WithClock(now func() time.Time) *Store {
 	c := *s
 	c.now = now
+	c.customClock = true
 	c.nodes = s.nodes.WithClock(now)
 	return &c
 }
 
 // write is one transaction whose lifecycle events and admit invalidations are
-// recorded before commit and announced to local long-pollers after commit.
+// recorded before commit and announced to local and peer long-pollers after commit.
 type write struct {
+	pool          *pgxpool.Pool
 	tx            pgx.Tx
 	events        []lifecycle.Event
 	invalidations []lifecycle.Invalidation
@@ -115,7 +121,7 @@ func (s *Store) begin(ctx context.Context) (*write, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &write{tx: tx, onInvalidate: s.onInvalidate, onEvent: s.onEvent}, nil
+	return &write{pool: s.pool, tx: tx, onInvalidate: s.onInvalidate, onEvent: s.onEvent}, nil
 }
 
 func (w *write) event(e lifecycle.Event) {
@@ -140,6 +146,7 @@ func (w *write) commit(ctx context.Context) error {
 	if w.onInvalidate != nil && res.WroteInvalidations {
 		w.onInvalidate()
 	}
+	lifecycle.NotifyCommit(ctx, w.pool, res)
 	return nil
 }
 
@@ -211,7 +218,7 @@ func (s *Store) insertMember(ctx context.Context, w *write, principalID, memberT
 // memberships, and API keys go, removed_at is set, and member.removed
 // is written. For a service account member, its principal is also deleted.
 // Final.
-func (s *Store) removeMember(ctx context.Context, w *write, m *memberRow) error {
+func (s *Store) removeMember(ctx context.Context, w *write, m *memberRow, snapshotName bool) error {
 	if _, err := w.tx.Exec(ctx, `DELETE FROM bindings WHERE member_id = $1`, m.id); err != nil {
 		return err
 	}
@@ -236,8 +243,22 @@ func (s *Store) removeMember(ctx context.Context, w *write, m *memberRow) error 
 	if _, err := w.tx.Exec(ctx, `DELETE FROM `+keyTable+` WHERE member_id = $1`, m.id); err != nil {
 		return err
 	}
-	if _, err := w.tx.Exec(ctx, `UPDATE members SET removed_at = $2, suspended_at = NULL WHERE id = $1`, m.id, s.now().UTC()); err != nil {
-		return err
+	if snapshotName {
+		if _, err := w.tx.Exec(ctx, `
+			UPDATE members
+			SET removed_at = $2,
+			    suspended_at = NULL,
+			    removed_name = (SELECT p.name FROM principals p WHERE p.id = members.principal_id)
+			WHERE id = $1
+		`, m.id, s.now().UTC()); err != nil {
+			return err
+		}
+	} else {
+		if _, err := w.tx.Exec(ctx, `
+			UPDATE members SET removed_at = $2, suspended_at = NULL, removed_name = NULL WHERE id = $1
+		`, m.id, s.now().UTC()); err != nil {
+			return err
+		}
 	}
 	if m.memberType == MemberTypeServiceAccount && m.principalID != nil {
 		if _, err := w.tx.Exec(ctx, `DELETE FROM principals WHERE id = $1`, *m.principalID); err != nil {

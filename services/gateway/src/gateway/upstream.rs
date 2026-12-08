@@ -14,6 +14,7 @@ use crate::error::ErrorKind;
 pub use crate::net::PeerResolver;
 use crate::pipeline::{Caller, Forward};
 use crate::route_map::Route;
+use crate::telemetry::redact_query;
 
 use super::context::{GatewayContext, PendingUpstream};
 use super::signing::{UpstreamSigner, CONTENT_DIGEST_HEADER, SIGNATURE_HEADER};
@@ -40,6 +41,16 @@ pub fn strip_untrusted_forwarded_headers(req: &mut RequestHeader) {
     ] {
         req.remove_header(name);
     }
+}
+
+/// W3C trace context / baggage headers owned by the gateway; unconditionally
+/// stripped from incoming requests before injecting the gateway's own trace
+/// context so untrusted client trace headers never leak upstream even when OTLP
+/// is disabled.
+pub fn strip_trace_headers(req: &mut RequestHeader) {
+    req.remove_header("traceparent");
+    req.remove_header("tracestate");
+    req.remove_header("baggage");
 }
 
 /// Every `X-Plat5-*` a client sent: a client can't name a node, member,
@@ -171,14 +182,17 @@ pub async fn prepare_upstream_peer(
 }
 
 /// Applies stripped/rewritten headers, target URI, `Host`, `Content-Digest`,
-/// W3C trace propagation, and `X-Plat5-Signature v2` inside Pingora's
-/// `upstream_request_filter` hook.
+/// W3C trace propagation from a child OTel `CLIENT` span, and
+/// `X-Plat5-Signature v2` inside Pingora's `upstream_request_filter` hook.
+///
+/// Borrows `pending` so Pingora keep-alive retries can invoke this hook more
+/// than once on the same [`GatewayContext`] without failing with HTTP 500.
 pub fn apply_upstream_request(
     req: &mut RequestHeader,
     ctx: &GatewayContext,
-    pending: PendingUpstream,
+    pending: &PendingUpstream,
     signer: Option<&UpstreamSigner>,
-) -> std::result::Result<(), UpstreamError> {
+) -> std::result::Result<tracing::Span, UpstreamError> {
     let request_id = ctx.request_id.as_deref().unwrap_or("");
     let method = req.method.as_str().to_string();
 
@@ -273,13 +287,51 @@ pub fn apply_upstream_request(
     req.set_uri(new_uri);
     debug!(service = %pending.service, upstream = %pending.path_and_query, "upstream request rewritten");
 
+    // Unconditionally strip inbound W3C trace/baggage headers before injecting
+    // our own child CLIENT span context so untrusted client trace headers never
+    // leak upstream even when OTLP tracing is disabled.
+    strip_trace_headers(req);
+
+    let (upstream_path, upstream_query) = match pending.path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (pending.path_and_query.as_str(), None),
+    };
+    let span_name = format!("{method} {}", pending.service);
+    let client_span = match ctx.root_span() {
+        Some(ref parent) => tracing::info_span!(
+            parent: parent,
+            "http.client",
+            otel.kind = "client",
+            otel.name = %span_name,
+            http.request.method = %method,
+            server.address = %pending.authority,
+            url.path = %upstream_path,
+            url.query = tracing::field::Empty,
+            plat5.upstream_service = %pending.service,
+            http.response.status_code = tracing::field::Empty,
+            error.type = tracing::field::Empty,
+        ),
+        None => tracing::info_span!(
+            "http.client",
+            otel.kind = "client",
+            otel.name = %span_name,
+            http.request.method = %method,
+            server.address = %pending.authority,
+            url.path = %upstream_path,
+            url.query = tracing::field::Empty,
+            plat5.upstream_service = %pending.service,
+            http.response.status_code = tracing::field::Empty,
+            error.type = tracing::field::Empty,
+        ),
+    };
+    if let Some(q) = upstream_query.filter(|q| !q.is_empty()) {
+        client_span.record("url.query", redact_query(q).as_str());
+    }
+
     let mut injector = RequestHeaderInjector { headers: req };
-    let cx = ctx
-        .root_span()
-        .map(|span| span.context())
-        .unwrap_or_else(|| tracing::Span::current().context());
+    let cx = client_span.context();
     global::get_text_map_propagator(|propagator| propagator.inject_context(&cx, &mut injector));
-    Ok(())
+    Ok(client_span)
 }
 
 fn path_and_query(path: &str, query: Option<&str>) -> String {
@@ -388,6 +440,9 @@ struct RequestHeaderInjector<'a> {
 
 impl Injector for RequestHeaderInjector<'_> {
     fn set(&mut self, key: &str, value: String) {
+        if value.is_empty() {
+            return;
+        }
         let header_name = match HeaderName::from_bytes(key.as_bytes()) {
             Ok(name) => name,
             Err(err) => {
@@ -535,7 +590,7 @@ mod tests {
             UpstreamSigner::from_seed_b64url(&URL_SAFE_NO_PAD.encode([7u8; 32]), Some("k1"))
                 .unwrap();
 
-        apply_upstream_request(&mut req, &ctx, pending, Some(&signer)).unwrap();
+        apply_upstream_request(&mut req, &ctx, &pending, Some(&signer)).unwrap();
 
         assert!(req.headers.get("Authorization").is_none());
         assert!(req.headers.get("Cookie").is_none());
@@ -572,11 +627,154 @@ mod tests {
     }
 
     #[test]
+    fn apply_upstream_request_binds_empty_body_digest_and_strips_forged_digest_on_stream() {
+        let signer =
+            UpstreamSigner::from_seed_b64url(&URL_SAFE_NO_PAD.encode([9u8; 32]), Some("k1"))
+                .unwrap();
+        let mut ctx = GatewayContext::new();
+        ctx.request_id = Some("req-empty".into());
+
+        // 1. Empty-body GET emits SHA-256("") Content-Digest, replacing any client header.
+        let mut empty_req = RequestHeader::build("GET", b"/health", None).unwrap();
+        empty_req
+            .insert_header("Content-Digest", "sha-256=:forged:")
+            .unwrap();
+        let empty_digest = content_digest(b"");
+        let empty_pending = PendingUpstream {
+            service: "api".into(),
+            authority: "api:3000".into(),
+            path_and_query: "/health".into(),
+            headers: vec![],
+            content_digest: Some(empty_digest.clone()),
+            peer_trusted: false,
+        };
+        apply_upstream_request(&mut empty_req, &ctx, &empty_pending, Some(&signer)).unwrap();
+        assert_eq!(
+            empty_req
+                .headers
+                .get(CONTENT_DIGEST_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:")
+        );
+        assert!(empty_req.headers.get(SIGNATURE_HEADER).is_some());
+
+        // 2. Streamed >64 KiB body (content_digest: None) strips forged Content-Digest and omits it.
+        let mut stream_req = RequestHeader::build("PUT", b"/blobs/large", None).unwrap();
+        stream_req
+            .insert_header("Content-Digest", "sha-256=:forged:")
+            .unwrap();
+        let stream_pending = PendingUpstream {
+            service: "upload".into(),
+            authority: "upload:3000".into(),
+            path_and_query: "/blobs/large".into(),
+            headers: vec![],
+            content_digest: None,
+            peer_trusted: false,
+        };
+        apply_upstream_request(&mut stream_req, &ctx, &stream_pending, Some(&signer)).unwrap();
+        assert!(stream_req.headers.get(CONTENT_DIGEST_HEADER).is_none());
+        assert!(stream_req.headers.get(SIGNATURE_HEADER).is_some());
+    }
+
+    #[test]
     fn preserves_query() {
         assert_eq!(
             path_and_query("/users/01u/nodes", Some("kind=project")),
             "/users/01u/nodes?kind=project"
         );
         assert_eq!(path_and_query("/users/01u", None), "/users/01u");
+    }
+
+    #[test]
+    fn strips_trace_headers_when_otel_disabled_and_injects_child_client_span_when_enabled() {
+        use opentelemetry::trace::{TraceContextExt, TracerProvider};
+        use opentelemetry_sdk::propagation::TraceContextPropagator;
+        use opentelemetry_sdk::trace as sdktrace;
+        use tracing_opentelemetry::OpenTelemetryLayer;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        global::set_text_map_propagator(TraceContextPropagator::new());
+
+        let pending = PendingUpstream {
+            service: "identity".into(),
+            authority: "identity:3000".into(),
+            path_and_query: "/nodes/01o/items".into(),
+            headers: vec![],
+            content_digest: None,
+            peer_trusted: true,
+        };
+
+        // 1. OTel disabled (no OpenTelemetryLayer): inbound trace headers MUST be stripped.
+        let mut req_no_otel = RequestHeader::build("GET", b"/orgs/acme/items", None).unwrap();
+        req_no_otel
+            .insert_header(
+                "traceparent",
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            )
+            .unwrap();
+        req_no_otel
+            .insert_header("tracestate", "rojo=00f067aa0ba902b7")
+            .unwrap();
+        req_no_otel
+            .insert_header("baggage", "userId=alice")
+            .unwrap();
+
+        let no_otel_sub = tracing_subscriber::registry();
+        tracing::subscriber::with_default(no_otel_sub, || {
+            let mut ctx = GatewayContext::new();
+            ctx.ensure_root_span("GET", "https", "/orgs/acme/items", None, None);
+            let _client_span =
+                apply_upstream_request(&mut req_no_otel, &ctx, &pending, None).unwrap();
+        });
+        assert!(req_no_otel.headers.get("traceparent").is_none());
+        assert!(req_no_otel.headers.get("tracestate").is_none());
+        assert!(req_no_otel.headers.get("baggage").is_none());
+
+        // 2. OTel enabled: inbound untrusted headers are stripped and replaced by
+        //    a fresh child CLIENT span parented to ctx.root_span.
+        let provider = sdktrace::SdkTracerProvider::builder()
+            .with_sampler(sdktrace::Sampler::AlwaysOn)
+            .build();
+        let subscriber =
+            tracing_subscriber::registry().with(OpenTelemetryLayer::new(provider.tracer("test")));
+
+        let mut req_otel = RequestHeader::build("GET", b"/orgs/acme/items", None).unwrap();
+        req_otel
+            .insert_header(
+                "traceparent",
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            )
+            .unwrap();
+        req_otel.insert_header("tracestate", "untrusted=1").unwrap();
+        req_otel.insert_header("baggage", "evil=1").unwrap();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let mut ctx = GatewayContext::new();
+            let root = ctx.ensure_root_span("GET", "https", "/orgs/acme/items", None, None);
+            let root_sc = root.context().span().span_context().clone();
+            assert!(root_sc.is_valid());
+
+            let client_span = apply_upstream_request(&mut req_otel, &ctx, &pending, None).unwrap();
+            let client_sc = client_span.context().span().span_context().clone();
+            assert!(client_sc.is_valid());
+            assert_eq!(client_sc.trace_id(), root_sc.trace_id());
+            assert_ne!(
+                client_sc.span_id(),
+                root_sc.span_id(),
+                "upstream hop must use a distinct child CLIENT span"
+            );
+
+            let tp = req_otel
+                .headers
+                .get("traceparent")
+                .and_then(|v| v.to_str().ok())
+                .expect("traceparent injected");
+            assert_eq!(
+                tp,
+                format!("00-{}-{}-01", client_sc.trace_id(), client_sc.span_id())
+            );
+            assert!(req_otel.headers.get("tracestate").is_none());
+            assert!(req_otel.headers.get("baggage").is_none());
+        });
     }
 }

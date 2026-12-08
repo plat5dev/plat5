@@ -20,3 +20,6 @@ pub mod telemetry;
 pub mod time;
 
 pub use crate::gateway::Gateway;
+
+#[cfg(test)]
+mod conformance_tests;

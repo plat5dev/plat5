@@ -1,0 +1,333 @@
+{
+  "description": "Cross-language golden vectors for OpenID AuthZEN 1.0 evaluation request wire JSON shape and outbound Authorization scheme formatting across Rust gateway, Go plat5/services/identity, and Go operator.",
+  "auth_schemes": [
+    {
+      "name": "default_empty_scheme_uses_bearer",
+      "auth_scheme": "",
+      "token": "pdp-secret-1",
+      "expected_authorization": "Bearer pdp-secret-1"
+    },
+    {
+      "name": "explicit_bearer",
+      "auth_scheme": "Bearer",
+      "token": "pdp-secret-1",
+      "expected_authorization": "Bearer pdp-secret-1"
+    },
+    {
+      "name": "basic_titlecase",
+      "auth_scheme": "Basic",
+      "token": "dXNlcjpwYXNz",
+      "expected_authorization": "Basic dXNlcjpwYXNz"
+    },
+    {
+      "name": "basic_lowercase_topaz",
+      "auth_scheme": "basic",
+      "token": "topaz-api-key",
+      "expected_authorization": "basic topaz-api-key"
+    },
+    {
+      "name": "custom_apikey_scheme",
+      "auth_scheme": "ApiKey",
+      "token": "k_live_123",
+      "expected_authorization": "ApiKey k_live_123"
+    },
+    {
+      "name": "no_token_omits_authorization_header",
+      "auth_scheme": "Basic",
+      "token": "",
+      "expected_authorization": null
+    }
+  ],
+  "wire_evaluations": [
+    {
+      "name": "minimal_omits_empty_properties_and_context",
+      "subject": {
+        "type": "member",
+        "id": "01m_1"
+      },
+      "action": {
+        "name": "project:read"
+      },
+      "resource": {
+        "type": "project",
+        "id": "01p_1"
+      },
+      "expected_json": {
+        "subject": {
+          "type": "member",
+          "id": "01m_1"
+        },
+        "action": {
+          "name": "project:read"
+        },
+        "resource": {
+          "type": "project",
+          "id": "01p_1"
+        }
+      }
+    },
+    {
+      "name": "member_node_with_default_roles_property",
+      "subject": {
+        "type": "member",
+        "id": "01m_1",
+        "properties": {
+          "root_id": "01org_1",
+          "member_type": "user",
+          "roles": ["admin", "viewer"]
+        }
+      },
+      "action": {
+        "name": "project:read"
+      },
+      "resource": {
+        "type": "project",
+        "id": "01p_1",
+        "properties": {
+          "root_id": "01org_1",
+          "organization_id": "01org_1",
+          "project_id": "01p_1",
+          "nodes": [
+            { "kind": "organization", "id": "01org_1" },
+            { "kind": "project", "id": "01p_1" }
+          ]
+        }
+      },
+      "expected_json": {
+        "subject": {
+          "type": "member",
+          "id": "01m_1",
+          "properties": {
+            "root_id": "01org_1",
+            "member_type": "user",
+            "roles": ["admin", "viewer"]
+          }
+        },
+        "action": {
+          "name": "project:read"
+        },
+        "resource": {
+          "type": "project",
+          "id": "01p_1",
+          "properties": {
+            "root_id": "01org_1",
+            "organization_id": "01org_1",
+            "project_id": "01p_1",
+            "nodes": [
+              { "kind": "organization", "id": "01org_1" },
+              { "kind": "project", "id": "01p_1" }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "member_node_with_custom_cerbos_roles_property_and_context",
+      "subject": {
+        "type": "member",
+        "id": "01m_2",
+        "properties": {
+          "root_id": "01org_1",
+          "member_type": "service_account",
+          "cerbos.roles": ["editor"]
+        }
+      },
+      "action": {
+        "name": "document:write",
+        "properties": {
+          "method": "PUT",
+          "route": "/orgs/{organization}/projects/{project}/docs/{doc_id}"
+        }
+      },
+      "resource": {
+        "type": "document",
+        "id": "doc-42",
+        "properties": {
+          "root_id": "01org_1",
+          "organization_id": "01org_1",
+          "project_id": "01p_1",
+          "nodes": [
+            { "kind": "organization", "id": "01org_1" },
+            { "kind": "project", "id": "01p_1" }
+          ]
+        }
+      },
+      "context": {
+        "client_ip": "203.0.113.5",
+        "request_id": "req-authzen-42",
+        "params": {
+          "doc_id": "doc-42"
+        }
+      },
+      "expected_json": {
+        "subject": {
+          "type": "member",
+          "id": "01m_2",
+          "properties": {
+            "root_id": "01org_1",
+            "member_type": "service_account",
+            "cerbos.roles": ["editor"]
+          }
+        },
+        "action": {
+          "name": "document:write",
+          "properties": {
+            "method": "PUT",
+            "route": "/orgs/{organization}/projects/{project}/docs/{doc_id}"
+          }
+        },
+        "resource": {
+          "type": "document",
+          "id": "doc-42",
+          "properties": {
+            "root_id": "01org_1",
+            "organization_id": "01org_1",
+            "project_id": "01p_1",
+            "nodes": [
+              { "kind": "organization", "id": "01org_1" },
+              { "kind": "project", "id": "01p_1" }
+            ]
+          }
+        },
+        "context": {
+          "client_ip": "203.0.113.5",
+          "request_id": "req-authzen-42",
+          "params": {
+            "doc_id": "doc-42"
+          }
+        }
+      }
+    }
+  ],
+  "node_builder_parity": {
+    "member_id": "01m_1",
+    "member_type": "user",
+    "root_id": "01org_1",
+    "roles_property": "cerbos.roles",
+    "roles": ["admin", "viewer"],
+    "action": "project:read",
+    "resource_kind": "project",
+    "resource_id": "01p_1",
+    "chain": [
+      { "kind": "organization", "id": "01org_1" },
+      { "kind": "project", "id": "01p_1" }
+    ],
+    "gateway_route": {
+      "method": "GET",
+      "path": "/orgs/{organization}/projects/{project}",
+      "client_ip": "203.0.113.5",
+      "request_id": "req-node-1"
+    },
+    "expected_subject": {
+      "type": "member",
+      "id": "01m_1",
+      "properties": {
+        "root_id": "01org_1",
+        "member_type": "user",
+        "cerbos.roles": ["admin", "viewer"]
+      }
+    },
+    "expected_resource": {
+      "type": "project",
+      "id": "01p_1",
+      "properties": {
+        "root_id": "01org_1",
+        "organization_id": "01org_1",
+        "project_id": "01p_1",
+        "nodes": [
+          { "kind": "organization", "id": "01org_1" },
+          { "kind": "project", "id": "01p_1" }
+        ]
+      }
+    },
+    "expected_gateway_action": {
+      "name": "project:read",
+      "properties": {
+        "method": "GET",
+        "route": "/orgs/{organization}/projects/{project}"
+      }
+    },
+    "expected_gateway_context": {
+      "client_ip": "203.0.113.5",
+      "request_id": "req-node-1"
+    },
+    "expected_identity_action": {
+      "name": "project:read"
+    }
+  },
+  "operator_builder": {
+    "operator": {
+      "id": "op-sub-1",
+      "issuer": "https://idp.example.com",
+      "email": "ops@example.com",
+      "client_id": "op-cli",
+      "claims": {
+        "groups": ["sre"]
+      }
+    },
+    "method": "POST",
+    "service": "billing",
+    "upstream_path": "/projects/01p_1/refunds",
+    "route": "/projects/{project_id}/refunds",
+    "params": {
+      "project_id": "01p_1"
+    },
+    "permissions": ["billing:write"],
+    "chain": [
+      { "kind": "organization", "id": "01org_1" },
+      { "kind": "project", "id": "01p_1" }
+    ],
+    "acting_as": "01m_1",
+    "acting_as_type": "user",
+    "reason": "ticket-123",
+    "client_ip": "203.0.113.5",
+    "request_id": "req-op-1",
+    "expected_json": {
+      "subject": {
+        "type": "operator",
+        "id": "op-sub-1",
+        "properties": {
+          "issuer": "https://idp.example.com",
+          "email": "ops@example.com",
+          "client_id": "op-cli",
+          "claims": {
+            "groups": ["sre"]
+          }
+        }
+      },
+      "action": {
+        "name": "post",
+        "properties": {
+          "service": "billing",
+          "method": "POST",
+          "path": "/projects/01p_1/refunds",
+          "route": "/projects/{project_id}/refunds",
+          "acting_as": "01m_1",
+          "acting_as_type": "user",
+          "reason": "ticket-123"
+        }
+      },
+      "resource": {
+        "type": "project",
+        "id": "01p_1",
+        "properties": {
+          "root_id": "01org_1",
+          "organization_id": "01org_1",
+          "project_id": "01p_1",
+          "nodes": [
+            { "kind": "organization", "id": "01org_1" },
+            { "kind": "project", "id": "01p_1" }
+          ],
+          "plat5_permissions": ["billing:write"]
+        }
+      },
+      "context": {
+        "client_ip": "203.0.113.5",
+        "request_id": "req-op-1",
+        "params": {
+          "project_id": "01p_1"
+        }
+      }
+    }
+  }
+}

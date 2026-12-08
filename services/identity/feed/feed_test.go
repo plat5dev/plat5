@@ -476,3 +476,122 @@ func TestParseAuthorizerWithRoles(t *testing.T) {
 		}
 	}
 }
+
+func TestParseWave2AuthzModeRolesPropertyAndPerRootCreatorRole(t *testing.T) {
+	env := &Authorizer{URL: "http://cerbos:3592", Timeout: 2 * time.Second}
+
+	// 1. Flat-key roles_property allows dot-prefixed keys like root_id.roles and member_type.roles.
+	for _, prop := range []string{"root_id.roles", "member_type.roles"} {
+		s, err := ParseWithAuthorizer([]byte(`{
+			"revision": 4, "authz_mode": "external_with_roles", "deletion_grace": "30d",
+			"kinds": { "organization": { "list_permission": "organization:read" } },
+			"authorizer": { "mode": "authzen", "roles_property": "`+prop+`", "require_roles": true },
+			"roles": { "admin": { "bindable_at": ["organization"] } },
+			"creator_role": "admin"
+		}`), env)
+		if err != nil {
+			t.Fatalf("roles_property=%q should be accepted: %v", prop, err)
+		}
+		if s.AuthzMode != "external_with_roles" || !s.RequireRoles() || s.Authorizer.RolesProperty != prop {
+			t.Fatalf("unexpected snapshot: mode=%q req=%v prop=%q", s.AuthzMode, s.RequireRoles(), s.Authorizer.RolesProperty)
+		}
+	}
+
+	// Exact "member_type" is rejected.
+	if _, err := ParseWithAuthorizer([]byte(`{
+		"revision": 1, "deletion_grace": "30d",
+		"kinds": { "organization": { "list_permission": "organization:read" } },
+		"authorizer": { "mode": "authzen", "roles_property": "member_type" },
+		"roles": { "admin": { "bindable_at": ["organization"] } },
+		"creator_role": "admin"
+	}`), env); err == nil {
+		t.Fatal("expected error for roles_property=member_type")
+	}
+
+	// 2. Mismatched authz_mode is rejected.
+	if _, err := Parse([]byte(`{
+		"revision": 1, "authz_mode": "external", "deletion_grace": "30d",
+		"kinds": { "organization": { "list_permission": "organization:read" } }
+	}`)); err == nil {
+		t.Fatal("expected authz_mode mismatch error")
+	}
+
+	// 3. Per-root creator_role + multi-root RootKindOf / SubtreeKinds / CreatorRoleFor.
+	sMulti, err := Parse([]byte(`{
+		"revision": 5, "authz_mode": "rbac", "deletion_grace": "30d",
+		"kinds": {
+			"organization": { "list_permission": "organization:read", "creator_role": "org_admin" },
+			"project": { "parent": "organization", "list_permission": "project:read" },
+			"workspace": { "list_permission": "workspace:read" },
+			"board": { "parent": "workspace", "list_permission": "board:read" }
+		},
+		"roles": {
+			"org_admin": { "bindable_at": ["organization", "project"], "permissions": ["*"] },
+			"ws_admin": { "bindable_at": ["workspace", "board"], "permissions": ["*"] }
+		},
+		"creator_role": "ws_admin"
+	}`))
+	if err != nil {
+		t.Fatalf("multi-root parse failed: %v", err)
+	}
+	if sMulti.AuthzMode != "rbac" || sMulti.RequireRoles() {
+		t.Fatalf("unexpected mode=%q req=%v", sMulti.AuthzMode, sMulti.RequireRoles())
+	}
+	if sMulti.RootKindOf("project") != "organization" || sMulti.RootKindOf("board") != "workspace" {
+		t.Fatalf("RootKindOf mismatch: project=%q board=%q", sMulti.RootKindOf("project"), sMulti.RootKindOf("board"))
+	}
+	orgSub := sMulti.SubtreeKinds("organization")
+	if !orgSub["organization"] || !orgSub["project"] || orgSub["workspace"] || orgSub["board"] {
+		t.Fatalf("unexpected org subtree: %+v", orgSub)
+	}
+	if sMulti.CreatorRoleFor("organization") != "org_admin" || sMulti.CreatorRoleFor("project") != "org_admin" {
+		t.Fatalf("expected org_admin for org subtree, got %q / %q", sMulti.CreatorRoleFor("organization"), sMulti.CreatorRoleFor("project"))
+	}
+	if sMulti.CreatorRoleFor("workspace") != "ws_admin" || sMulti.CreatorRoleFor("board") != "ws_admin" {
+		t.Fatalf("expected ws_admin fallback for workspace subtree, got %q / %q", sMulti.CreatorRoleFor("workspace"), sMulti.CreatorRoleFor("board"))
+	}
+
+	// Non-root creator_role is rejected.
+	if _, err := Parse([]byte(`{
+		"revision": 1, "deletion_grace": "30d",
+		"kinds": {
+			"organization": { "list_permission": "organization:read" },
+			"project": { "parent": "organization", "list_permission": "project:read", "creator_role": "admin" }
+		},
+		"roles": { "admin": { "bindable_at": ["organization", "project"], "permissions": ["*"] } },
+		"creator_role": "admin"
+	}`)); err == nil {
+		t.Fatal("expected error for non-root creator_role")
+	}
+
+	// Standalone external authorizer rejects kinds.<root>.creator_role.
+	if _, err := ParseWithAuthorizer([]byte(`{
+		"revision": 1, "authz_mode": "external", "deletion_grace": "30d",
+		"kinds": { "organization": { "list_permission": "organization:read", "creator_role": "admin" } },
+		"authorizer": { "mode": "authzen" }
+	}`), env); err == nil {
+		t.Fatal("expected error for creator_role in standalone external mode")
+	}
+}
+
+func TestParseRequiredFeaturesAcceptsSupportedAndRefusesUnknown(t *testing.T) {
+	s, err := Parse([]byte(`{
+		"revision": 2,
+		"required_features": ["authorizer_require_roles", "per_root_creator_role", "policy_claims", "user_route_permissions"],
+		"policy_claims": ["amr"],
+		"kinds": { "organization": { "list_permission": "organization:read" } }
+	}`))
+	if err != nil {
+		t.Fatalf("expected supported required_features to parse, got %v", err)
+	}
+	if !s.PolicyClaims["amr"] {
+		t.Fatalf("expected policy_claims amr parsed, got %+v", s.PolicyClaims)
+	}
+	if _, err := Parse([]byte(`{
+		"revision": 3,
+		"required_features": ["route_require_jwt"],
+		"kinds": { "organization": { "list_permission": "organization:read" } }
+	}`)); err == nil {
+		t.Fatal("identity should refuse gateway-only/unknown feature route_require_jwt")
+	}
+}

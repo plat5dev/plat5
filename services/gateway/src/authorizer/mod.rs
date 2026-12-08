@@ -18,5 +18,6 @@ pub use client::{
     MAX_BATCH_EVALUATIONS,
 };
 pub use config::{
-    resolve_authorizer, AuthorizerDoc, AuthorizerSpec, RouteResource, RouteResourceDoc,
+    resolve_authorizer, AuthorizerDoc, AuthorizerSpec, AuthzMode, RouteResource, RouteResourceDoc,
+    DEFAULT_AUTHORIZER_AUTH_SCHEME, DEFAULT_ROLES_PROPERTY,
 };

@@ -16,24 +16,29 @@ import (
 const planSample = 5
 
 // PlanRequest is POST /internal/plan: the kinds a plan removes or moves
-// under another parent (docs/reference/api/internal.md#plan-counts).
+// under another parent, and/or policy_claims a plan removes
+// (docs/reference/api/internal.md#plan-counts).
 type PlanRequest struct {
-	Kinds []string `json:"kinds"`
+	Kinds        []string `json:"kinds,omitempty"`
+	PolicyClaims []string `json:"policy_claims,omitempty"`
 }
 
-// KindCount is what's in the way of changing a kind: its live and deleted
-// nodes, and a few of their ids, live ones first. Purged nodes never count.
+// KindCount is what's in the way of changing a kind or removing a policy_claim:
+// the live and deleted nodes (or root nodes whose security policy references the
+// claim), and a few of their ids, live ones first. Purged nodes never count.
 type KindCount struct {
 	Nodes  int64    `json:"nodes"`
 	Sample []string `json:"sample"`
 }
 
 type PlanCounts struct {
-	Kinds map[string]KindCount `json:"kinds"`
+	Kinds        map[string]KindCount `json:"kinds"`
+	PolicyClaims map[string]KindCount `json:"policy_claims,omitempty"`
 }
 
-// PlanCounts counts each kind's nodes in one repeatable-read snapshot using a
-// bounded sample query (avoiding full-table array_agg materialization).
+// PlanCounts counts each kind's nodes and each removed policy_claim's referencing
+// root security policies in one repeatable-read snapshot using bounded sample
+// queries (avoiding full-table array_agg materialization).
 func (s *Store) PlanCounts(ctx context.Context, req PlanRequest) (*PlanCounts, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "plan_counts", 4*dbx.DefaultTimeout)
 	defer cancel()
@@ -41,6 +46,9 @@ func (s *Store) PlanCounts(ctx context.Context, req PlanRequest) (*PlanCounts, e
 
 	if slices.Contains(req.Kinds, "") {
 		return nil, op.Expected("invalid", errors.FieldError("kinds", "Kind names must not be empty."))
+	}
+	if slices.Contains(req.PolicyClaims, "") {
+		return nil, op.Expected("invalid", errors.FieldError("policy_claims", "Policy claim names must not be empty."))
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
@@ -68,6 +76,32 @@ func (s *Store) PlanCounts(ctx context.Context, req PlanRequest) (*PlanCounts, e
 			c.Sample = sample
 		}
 		out.Kinds[kind] = c
+	}
+	if len(req.PolicyClaims) > 0 {
+		out.PolicyClaims = map[string]KindCount{}
+		for _, claim := range req.PolicyClaims {
+			c := KindCount{Sample: []string{}}
+			var sample []string
+			if err := tx.QueryRow(ctx, `
+				SELECT
+					(SELECT count(*) FROM root_security_policies rsp
+					 JOIN nodes n ON n.id = rsp.root_id
+					 WHERE n.status <> 'purged' AND jsonb_exists(rsp.required_idp_claims, $1)),
+					ARRAY(
+						SELECT rsp.root_id FROM root_security_policies rsp
+						JOIN nodes n ON n.id = rsp.root_id
+						WHERE n.status <> 'purged' AND jsonb_exists(rsp.required_idp_claims, $1)
+						ORDER BY (n.status <> 'active'), rsp.root_id
+						LIMIT $2
+					)
+			`, claim, planSample).Scan(&c.Nodes, &sample); err != nil {
+				return nil, op.Fail(err)
+			}
+			if sample != nil {
+				c.Sample = sample
+			}
+			out.PolicyClaims[claim] = c
+		}
 	}
 	op.OK("ok")
 	return out, nil

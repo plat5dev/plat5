@@ -17,9 +17,10 @@ const (
 // Checked is the validated, pre-expanded result of Check, reused by ServedOf
 // so route expansion and permission extraction happen once.
 type Checked struct {
-	Config           *Config
-	Services         map[string]ExpandedService
-	RoutePermissions map[string]bool
+	Config               *Config
+	Services             map[string]ExpandedService
+	RoutePermissions     map[string]bool
+	RoutePermissionRoots map[string]map[string]bool
 }
 
 type scopeKind struct {
@@ -69,7 +70,18 @@ func Check(c *Config) (*Checked, []FieldError) {
 
 	routesByService := map[string][]ExpandedRoute{}
 	routePermissions := map[string]bool{}
+	routePermRoots := map[string]map[string]bool{}
 	builtins := map[string]bool{}
+
+	addRoutePerm := func(perm, scope string) {
+		routePermissions[perm] = true
+		if rootKind := c.RootKindOf(scope); rootKind != "" {
+			if routePermRoots[perm] == nil {
+				routePermRoots[perm] = map[string]bool{}
+			}
+			routePermRoots[perm][rootKind] = true
+		}
+	}
 
 	if treeOK {
 		checkKindsExtras(c, &errs)
@@ -84,7 +96,7 @@ func Check(c *Config) (*Checked, []FieldError) {
 					for _, v := range spec.verbs {
 						if v.permissions != nil && !v.permissions.value.AnyMember {
 							for _, p := range v.permissions.value.Permissions {
-								routePermissions[p] = true
+								addRoutePerm(p, spec.scope)
 							}
 						}
 					}
@@ -102,9 +114,13 @@ func Check(c *Config) (*Checked, []FieldError) {
 		if c.Identity != nil && c.Identity.Enabled {
 			if _, conflict := c.Services[IdentityService]; !conflict {
 				builtins[IdentityService] = true
-				routes, perms := expandBuiltin(c, IdentityService, c.Identity, claimedByUser, &errs)
-				for _, p := range perms {
-					routePermissions[p] = true
+				routes, _ := expandBuiltin(c, IdentityService, c.Identity, claimedByUser, &errs)
+				for _, er := range routes {
+					if _, isKind := c.Kinds[er.Scope]; isKind && er.Permissions != nil && !er.Permissions.AnyMember {
+						for _, p := range er.Permissions.Permissions {
+							addRoutePerm(p, er.Scope)
+						}
+					}
 				}
 				valid = append(valid, routes...)
 				routesByService[IdentityService] = routes
@@ -113,9 +129,13 @@ func Check(c *Config) (*Checked, []FieldError) {
 		if c.Audit != nil && c.Audit.Enabled {
 			if _, conflict := c.Services[AuditService]; !conflict {
 				builtins[AuditService] = true
-				routes, perms := expandBuiltin(c, AuditService, c.Audit, claimedByUser, &errs)
-				for _, p := range perms {
-					routePermissions[p] = true
+				routes, _ := expandBuiltin(c, AuditService, c.Audit, claimedByUser, &errs)
+				for _, er := range routes {
+					if _, isKind := c.Kinds[er.Scope]; isKind && er.Permissions != nil && !er.Permissions.AnyMember {
+						for _, p := range er.Permissions.Permissions {
+							addRoutePerm(p, er.Scope)
+						}
+					}
 				}
 				valid = append(valid, routes...)
 				routesByService[AuditService] = routes
@@ -129,9 +149,10 @@ func Check(c *Config) (*Checked, []FieldError) {
 
 	if len(errs) == 0 {
 		return &Checked{
-			Config:           c,
-			Services:         assembleServices(c, routesByService, builtins),
-			RoutePermissions: routePermissions,
+			Config:               c,
+			Services:             assembleServices(c, routesByService, builtins),
+			RoutePermissions:     routePermissions,
+			RoutePermissionRoots: routePermRoots,
 		}, nil
 	}
 
@@ -348,17 +369,22 @@ func checkAuthzMode(c *Config, errs *[]FieldError) {
 						Message: "cannot be set when authorizer is configured without roles",
 					})
 				}
+				if c.Kinds[name].CreatorRole != "" {
+					*errs = append(*errs, FieldError{
+						Path:    fmt.Sprintf("kinds.%s.creator_role", name),
+						Message: "cannot be set when authorizer is configured without roles",
+					})
+				}
 			}
 			return
 		}
 
 		// authorizer + roles.
-		if c.Authorizer.RolesProperty != "" {
-			first := strings.SplitN(c.Authorizer.RolesProperty, ".", 2)[0]
-			if first == "root_id" || first == "member_type" {
+		if raw := c.Authorizer.RolesProperty; raw != "" {
+			if raw == "root_id" || raw == "member_type" {
 				*errs = append(*errs, FieldError{
 					Path:    "authorizer.roles_property",
-					Message: fmt.Sprintf("cannot start with reserved subject property %q", first),
+					Message: fmt.Sprintf("cannot collide with reserved subject property %q", raw),
 				})
 			}
 		}
@@ -377,13 +403,43 @@ func checkAuthzMode(c *Config, errs *[]FieldError) {
 		})
 	}
 
-	if c.CreatorRole == "" {
+	for _, name := range sortedMapKeys(c.Kinds) {
+		k := c.Kinds[name]
+		if k.CreatorRole != "" && !k.Root() {
+			*errs = append(*errs, FieldError{
+				Path:    fmt.Sprintf("kinds.%s.creator_role", name),
+				Message: "creator_role can only be set on a root kind",
+			})
+		}
+	}
+
+	// Determine which kinds bind the top-level creator_role vs a per-root creator_role.
+	var missingCreatorRole bool
+	var topLevelBoundKinds []string
+	perRootBoundKinds := map[string][]string{}
+	for _, kName := range sortedMapKeys(c.Kinds) {
+		k := c.Kinds[kName]
+		if !k.BindCreatorEnabled() {
+			continue
+		}
+		rootName := c.RootKindOf(kName)
+		if rk, ok := c.Kinds[rootName]; ok && rk.CreatorRole != "" {
+			perRootBoundKinds[rootName] = append(perRootBoundKinds[rootName], kName)
+		} else {
+			topLevelBoundKinds = append(topLevelBoundKinds, kName)
+			if c.CreatorRole == "" {
+				missingCreatorRole = true
+			}
+		}
+	}
+
+	if missingCreatorRole {
 		msg := "required unless authorizer is configured"
 		if c.Authorizer != nil {
 			msg = "required when roles is configured"
 		}
 		*errs = append(*errs, FieldError{Path: "creator_role", Message: msg})
-	} else if len(c.Roles) > 0 {
+	} else if c.CreatorRole != "" && len(c.Roles) > 0 {
 		role, ok := c.Roles[c.CreatorRole]
 		if !ok {
 			*errs = append(*errs, FieldError{
@@ -392,7 +448,7 @@ func checkAuthzMode(c *Config, errs *[]FieldError) {
 			})
 		} else {
 			var missing []string
-			for _, k := range sortedMapKeys(c.Kinds) {
+			for _, k := range topLevelBoundKinds {
 				if !sliceContains(role.BindableAt, k) {
 					missing = append(missing, k)
 				}
@@ -400,7 +456,37 @@ func checkAuthzMode(c *Config, errs *[]FieldError) {
 			if len(missing) > 0 {
 				*errs = append(*errs, FieldError{
 					Path:    "creator_role",
-					Message: fmt.Sprintf("%q must be bindable at every kind; it isn't at %s", c.CreatorRole, strings.Join(missing, ", ")),
+					Message: fmt.Sprintf("%q must be bindable at every kind that binds it; it isn't at %s", c.CreatorRole, strings.Join(missing, ", ")),
+				})
+			}
+		}
+	}
+
+	if len(c.Roles) > 0 {
+		for _, rootName := range c.RootKinds() {
+			roleSlug := c.Kinds[rootName].CreatorRole
+			if roleSlug == "" {
+				continue
+			}
+			at := fmt.Sprintf("kinds.%s.creator_role", rootName)
+			role, ok := c.Roles[roleSlug]
+			if !ok {
+				*errs = append(*errs, FieldError{
+					Path:    at,
+					Message: fmt.Sprintf("%q is not a role", roleSlug),
+				})
+				continue
+			}
+			var missing []string
+			for _, k := range perRootBoundKinds[rootName] {
+				if !sliceContains(role.BindableAt, k) {
+					missing = append(missing, k)
+				}
+			}
+			if len(missing) > 0 {
+				*errs = append(*errs, FieldError{
+					Path:    at,
+					Message: fmt.Sprintf("%q must be bindable at every kind in %s's tree that binds it; it isn't at %s", roleSlug, rootName, strings.Join(missing, ", ")),
 				})
 			}
 		}
@@ -495,6 +581,38 @@ func checkSpec(c *Config, spec routeSpec, errs *[]FieldError) bool {
 	}
 
 	ok := true
+	if spec.scopePathPrefix != nil && (spec.pathPrefix == nil || spec.pathPrefix.at != spec.scopePathPrefix.at) {
+		prefixParams, prefixErr := CheckPath(spec.scopePathPrefix.value)
+		if prefixErr != "" {
+			*errs = append(*errs, FieldError{Path: spec.scopePathPrefix.at, Message: prefixErr})
+			ok = false
+		} else if len(prefixParams) > 0 {
+			*errs = append(*errs, FieldError{
+				Path:    spec.scopePathPrefix.at,
+				Message: "path_prefix cannot contain {params}; put params on each route's path",
+			})
+			ok = false
+		}
+	}
+	pathPrefix := ""
+	prefixOK := true
+	if spec.pathPrefix != nil {
+		pathPrefix = spec.pathPrefix.value
+		prefixParams, prefixErr := CheckPath(pathPrefix)
+		if prefixErr != "" {
+			*errs = append(*errs, FieldError{Path: spec.pathPrefix.at, Message: prefixErr})
+			ok = false
+			prefixOK = false
+		} else if len(prefixParams) > 0 {
+			*errs = append(*errs, FieldError{
+				Path:    spec.pathPrefix.at,
+				Message: "path_prefix cannot contain {params}; put params on each route's path",
+			})
+			ok = false
+			prefixOK = false
+		}
+	}
+
 	params, errMsg := CheckPath(spec.path)
 	if errMsg != "" {
 		*errs = append(*errs, FieldError{Path: spec.pathAt, Message: errMsg})
@@ -511,34 +629,37 @@ func checkSpec(c *Config, spec routeSpec, errs *[]FieldError) bool {
 		}
 	}
 
-	full := computePublicPath(c, spec.scope, spec.path)
-	if len(full) > maxPathLen {
-		*errs = append(*errs, FieldError{
-			Path:    spec.pathAt,
-			Message: fmt.Sprintf("the public path %s is longer than %d bytes", full, maxPathLen),
-		})
-		ok = false
-	}
-	if len(ParamsOf(full)) > maxPathParams {
-		*errs = append(*errs, FieldError{
-			Path:    spec.pathAt,
-			Message: fmt.Sprintf("the public path %s has more than %d params", full, maxPathParams),
-		})
-		ok = false
-	}
+	if prefixOK {
+		full := computePublicPath(c, spec.scope, pathPrefix, spec.path)
+		if len(full) > maxPathLen {
+			*errs = append(*errs, FieldError{
+				Path:    spec.pathAt,
+				Message: fmt.Sprintf("the public path %s is longer than %d bytes", full, maxPathLen),
+			})
+			ok = false
+		}
+		if len(ParamsOf(full)) > maxPathParams {
+			*errs = append(*errs, FieldError{
+				Path:    spec.pathAt,
+				Message: fmt.Sprintf("the public path %s has more than %d params", full, maxPathParams),
+			})
+			ok = false
+		}
 
-	if scope.isKind {
-		for _, childName := range c.Children(spec.scope) {
-			collection := c.Kinds[childName].Collection()
-			if strings.HasPrefix(spec.path, collection+"/") {
-				*errs = append(*errs, FieldError{
-					Path: spec.pathAt,
-					Message: fmt.Sprintf(
-						"under the %s collection %s: the %s with that slug would be shadowed. Only %s itself can be a route here",
-						childName, collection, childName, collection,
-					),
-				})
-				ok = false
+		if scope.isKind {
+			relPath := joinSubpath(pathPrefix, spec.path)
+			for _, childName := range c.Children(spec.scope) {
+				collection := c.Kinds[childName].Collection()
+				if strings.HasPrefix(relPath, collection+"/") {
+					*errs = append(*errs, FieldError{
+						Path: spec.pathAt,
+						Message: fmt.Sprintf(
+							"under the %s collection %s: the %s with that slug would be shadowed. Only %s itself can be a route here",
+							childName, collection, childName, collection,
+						),
+					})
+					ok = false
+				}
 			}
 		}
 	}
@@ -594,11 +715,23 @@ func checkSpec(c *Config, spec routeSpec, errs *[]FieldError) bool {
 				Path:    v.missingAt,
 				Message: fmt.Sprintf("required for %s in a %s scope: a permission, list of permissions, or any_member", v.method, spec.scope),
 			})
-		} else if !scope.isKind && v.permissions != nil {
+		} else if scope.isPublic && v.permissions != nil {
 			*errs = append(*errs, FieldError{
 				Path:    v.permissions.at,
-				Message: fmt.Sprintf("a %s route takes no permissions", spec.scope),
+				Message: "a public route takes no permissions",
 			})
+		} else if scope.isUser && v.permissions != nil {
+			if v.permissions.value.AnyMember {
+				*errs = append(*errs, FieldError{
+					Path:    v.permissions.at,
+					Message: "any_member is only valid in a kind scope; list permissions or omit permissions on a user route",
+				})
+			} else if v.requireJWT != nil && v.requireJWT.value {
+				*errs = append(*errs, FieldError{
+					Path:    v.permissions.at,
+					Message: "permissions on a user route cannot be combined with require_jwt: true (require_jwt refuses all API keys and narrowed tokens)",
+				})
+			}
 		}
 		if scope.isPublic && v.audit != nil {
 			*errs = append(*errs, FieldError{

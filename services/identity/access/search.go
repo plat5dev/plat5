@@ -43,7 +43,7 @@ type ResourceSearchResult struct {
 // admit's exact resolution inside one repeatable-read snapshot (releasing the
 // transaction before calling the external AuthZEN PDP in authorizer mode).
 func (s *Store) SearchResources(ctx context.Context, snap *feed.Snapshot, in ResourceSearch) (*ResourceSearchResult, error) {
-	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "search_resources", externalAuthzTimeout(snap))
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "search_resources", ExternalAuthzTimeout(snap))
 	defer cancel()
 	defer op.End()
 
@@ -221,7 +221,7 @@ func authorizerCandidateQuery(
 	now time.Time,
 	batchLimit int,
 ) (string, []any) {
-	if snap.ExternalAuthz() && snap.ManagesRoles() && snap.Authorizer.RequireRoles {
+	if snap.ExternalAuthz() && snap.ManagesRoles() && snap.RequireRoles() {
 		kinds, roles := snap.BindablePairs()
 		return `
 			WITH bound_nodes AS (
@@ -338,7 +338,7 @@ func (s *Store) searchWithAuthorizer(
 			rolesProp := ""
 			if managesRoles {
 				roles = ResolveRoles(snap, held[i])
-				if len(roles) == 0 && snap.Authorizer.RequireRoles {
+				if len(roles) == 0 && snap.RequireRoles() {
 					continue
 				}
 				rolesProp = snap.Authorizer.RolesProperty

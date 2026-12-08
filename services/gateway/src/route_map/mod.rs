@@ -10,13 +10,16 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::authorizer::{AuthorizerSpec, RouteResource, RouteResourceDoc};
+use crate::authorizer::{AuthzMode, RouteResource, RouteResourceDoc};
 use crate::duration::parse_duration;
 use crate::kinds::Kinds;
 
 mod upstream;
 
 pub use upstream::{canonicalize_path, decode_and_validate_segment, BadParam, Upstream, Values};
+
+/// Default separator joining permission segments (`organization:read`).
+pub const DEFAULT_PERMISSION_SEPARATOR: &str = ":";
 
 /// A service in the gateway feed: its settings with defaults filled in, and its
 /// expanded routes.
@@ -188,10 +191,10 @@ pub struct Route {
     pub audit: bool,
     pub allow_deleted: bool,
     pub require_jwt: bool,
-    /// When set on a built-in member-directory `any_member` route (`/members/lookup`,
-    /// `/members/{member_id}`), narrowed credentials must explicitly hold this read
-    /// permission (`S-3`).
-    pub member_directory_read_perm: Option<String>,
+    /// When set on a child-collection listing `any_member` route
+    /// (`GET /<parent>/<child_collection>`), narrowed credentials must
+    /// explicitly hold that child kind's declared `list_permission`.
+    pub child_list_perm: Option<String>,
     pub resource: Option<RouteResource>,
     pub timeouts: Timeouts,
     pub max_body_bytes: u64,
@@ -234,25 +237,39 @@ impl RouteMap {
         rate_limits: &BTreeMap<String, PolicyDoc>,
         kinds: &Kinds,
     ) -> Result<Self, String> {
-        Self::from_feed_with_authorizer(services, rate_limits, kinds, None)
+        Self::from_feed_with_options(
+            services,
+            rate_limits,
+            kinds,
+            AuthzMode::Rbac,
+            DEFAULT_PERMISSION_SEPARATOR,
+        )
     }
 
     #[cfg(test)]
-    pub fn from_feed_with_authorizer(
+    pub fn from_feed_with_options(
         services: &BTreeMap<String, ServiceDoc>,
         rate_limits: &BTreeMap<String, PolicyDoc>,
         kinds: &Kinds,
-        authorizer: Option<&AuthorizerSpec>,
+        authz_mode: AuthzMode,
+        permission_separator: &str,
     ) -> Result<Self, String> {
         let compiled_policies = compile_policies(rate_limits)?;
-        Self::from_compiled(services, &compiled_policies, kinds, authorizer)
+        Self::from_compiled(
+            services,
+            &compiled_policies,
+            kinds,
+            authz_mode,
+            permission_separator,
+        )
     }
 
     pub fn from_compiled(
         services: &BTreeMap<String, ServiceDoc>,
         compiled_policies: &BTreeMap<String, CompiledPolicy>,
         kinds: &Kinds,
-        authorizer: Option<&AuthorizerSpec>,
+        authz_mode: AuthzMode,
+        permission_separator: &str,
     ) -> Result<Self, String> {
         let mut by_method: HashMap<String, Vec<CompiledRoute>> = HashMap::new();
         for (name, service) in services {
@@ -270,7 +287,8 @@ impl RouteMap {
                     doc,
                     compiled_policies,
                     kinds,
-                    authorizer,
+                    authz_mode,
+                    permission_separator,
                 )
                 .map_err(|e| {
                     format!(
@@ -405,6 +423,7 @@ fn match_segments(compiled: &CompiledRoute, request: &[String]) -> Option<Matche
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_route(
     service_name: &str,
     service: &ServiceDoc,
@@ -412,7 +431,8 @@ fn build_route(
     doc: &RouteDoc,
     rate_limits: &BTreeMap<String, CompiledPolicy>,
     kinds: &Kinds,
-    authorizer: Option<&AuthorizerSpec>,
+    authz_mode: AuthzMode,
+    _permission_separator: &str,
 ) -> Result<CompiledRoute, String> {
     let scope = match doc.scope.as_str() {
         "public" => Scope::Public,
@@ -435,11 +455,26 @@ fn build_route(
     let upstream = Upstream::compile(&doc.upstream, &scope, &chain, &own_params)?;
 
     let required = match (&scope, &doc.permissions) {
-        (Scope::Kind(_), Some(RequiredDoc::Permissions(list))) => Required::AnyOf(list.clone()),
+        (Scope::Kind(_), Some(RequiredDoc::Permissions(list)))
+            if !list.is_empty() && !list.iter().any(|p| p == "*") =>
+        {
+            Required::AnyOf(list.clone())
+        }
         (Scope::Kind(_), Some(RequiredDoc::Word(w))) if w == "any_member" => Required::AnyMember,
         (Scope::Kind(_), other) => return Err(format!("permissions {other:?}")),
-        _ => Required::Nothing,
+        (Scope::User, None) => Required::Nothing,
+        (Scope::User, Some(RequiredDoc::Permissions(list)))
+            if !list.is_empty() && !list.iter().any(|p| p == "*") =>
+        {
+            Required::AnyOf(list.clone())
+        }
+        (Scope::User, other) => return Err(format!("permissions {other:?}")),
+        (Scope::Public, None) => Required::Nothing,
+        (Scope::Public, other) => return Err(format!("permissions {other:?}")),
     };
+    if scope == Scope::User && doc.require_jwt && matches!(required, Required::AnyOf(_)) {
+        return Err("permissions on a user route cannot be combined with require_jwt".to_string());
+    }
 
     let policies = doc
         .rate_limit
@@ -461,7 +496,10 @@ fn build_route(
     let resource = match &doc.resource {
         None => None,
         Some(r) => {
-            if authorizer.is_none() {
+            if !matches!(scope, Scope::Kind(_)) {
+                return Err("resource is only valid in a kind scope".to_string());
+            }
+            if !authz_mode.uses_external_authorizer() {
                 return Err("resource requires top-level authorizer".to_string());
             }
             if !matches!(&required, Required::AnyOf(list) if !list.is_empty()) {
@@ -474,17 +512,12 @@ fn build_route(
         }
     };
 
-    let member_directory_read_perm =
-        if matches!(required, Required::AnyMember) && is_member_directory_route(doc) {
-            chain.first().map(|root_kind| {
-                kinds
-                    .list_permission(root_kind)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("{root_kind}:read"))
-            })
-        } else {
-            None
-        };
+    let child_list_perm = match (&scope, &required, doc.method.as_str()) {
+        (Scope::Kind(parent_kind), Required::AnyMember, "GET" | "HEAD") => kinds
+            .child_list_permission(parent_kind, &doc.path)
+            .map(str::to_string),
+        _ => None,
+    };
 
     Ok(CompiledRoute {
         segments,
@@ -501,21 +534,12 @@ fn build_route(
             audit: doc.audit,
             allow_deleted: doc.allow_deleted,
             require_jwt: doc.require_jwt,
-            member_directory_read_perm,
+            child_list_perm,
             resource,
             timeouts,
             max_body_bytes: service.max_body_bytes,
         }),
     })
-}
-
-fn is_member_directory_route(doc: &RouteDoc) -> bool {
-    let lookup = doc.method == "POST"
-        && (doc.upstream.ends_with("/members/lookup") || doc.path.ends_with("/members/lookup"));
-    let get_by_id = doc.method == "GET"
-        && (doc.upstream.ends_with("/members/{member_id}")
-            || doc.path.ends_with("/members/{member_id}"));
-    lookup || get_by_id
 }
 
 /// A path's segments. Each `{param}` is a whole segment; one named for a chain
@@ -818,5 +842,94 @@ mod tests {
             .unwrap();
             assert!(err.contains("invalid window"), "{window}: {err}");
         }
+    }
+
+    #[test]
+    fn member_directory_read_perm_uses_list_permission_or_permission_separator() {
+        let mut children = route(
+            "/orgs/{organization}/projects",
+            "GET",
+            "organization",
+            "/nodes/{organization.id}/children/project",
+        );
+        children["permissions"] = json!("any_member");
+        let mut lookup = route(
+            "/orgs/{organization}/members/lookup",
+            "POST",
+            "organization",
+            "/nodes/{organization.id}/members/lookup",
+        );
+        lookup["permissions"] = json!("any_member");
+        let mut roles = route(
+            "/orgs/{organization}/roles",
+            "GET",
+            "organization",
+            "/nodes/{organization.id}/roles",
+        );
+        roles["permissions"] = json!("any_member");
+        let services: BTreeMap<String, ServiceDoc> =
+            serde_json::from_value(json!({ "identity": service(vec![children, lookup, roles]) }))
+                .unwrap();
+        let rate_limits: BTreeMap<String, PolicyDoc> = BTreeMap::new();
+
+        // Child collection listing inherits child kind's declared list_permission;
+        // other any_member routes (lookup, roles) carry None so narrowed credentials fail closed.
+        let kinds_with_list = Kinds::from_feed(
+            &serde_json::from_value(json!({
+                "organization": { "path": "/orgs/{organization}", "list_permission": "organization:read" },
+                "project": { "parent": "organization", "path": "/projects/{project}", "list_permission": "project_view" }
+            }))
+            .unwrap(),
+        );
+        let map = RouteMap::from_feed(&services, &rate_limits, &kinds_with_list).unwrap();
+        let m_children = map.find_route("/orgs/acme/projects", "GET").unwrap();
+        assert_eq!(
+            m_children.route.child_list_perm.as_deref(),
+            Some("project_view")
+        );
+        let m_lookup = map.find_route("/orgs/acme/members/lookup", "POST").unwrap();
+        assert_eq!(m_lookup.route.child_list_perm, None);
+        let m_roles = map.find_route("/orgs/acme/roles", "GET").unwrap();
+        assert_eq!(m_roles.route.child_list_perm, None);
+    }
+
+    #[test]
+    fn user_scope_accepts_optional_permissions_and_rejects_invalid_ones() {
+        let mut ok_user = route(
+            "/user/api/notes",
+            "GET",
+            "user",
+            "/users/{user.id}/api/notes",
+        );
+        ok_user["permissions"] = json!(["personal:read", "bot:read"]);
+        let map = one(ok_user).unwrap();
+        let matched = map.find_route("/user/api/notes", "GET").unwrap();
+        assert_eq!(
+            matched.route.required,
+            Required::AnyOf(vec!["personal:read".into(), "bot:read".into()])
+        );
+
+        // User scope rejects any_member, empty list, wildcard, and require_jwt + permissions.
+        let mut user_any = route("/user/api/notes", "GET", "user", "/users/{user.id}/notes");
+        user_any["permissions"] = json!("any_member");
+        assert!(one(user_any).is_err());
+
+        let mut user_empty = route("/user/api/notes", "GET", "user", "/users/{user.id}/notes");
+        user_empty["permissions"] = json!([]);
+        assert!(one(user_empty).is_err());
+
+        let mut user_star = route("/user/api/notes", "GET", "user", "/users/{user.id}/notes");
+        user_star["permissions"] = json!(["*"]);
+        assert!(one(user_star).is_err());
+
+        let mut user_jwt_perms = route("/user/api/notes", "POST", "user", "/users/{user.id}/notes");
+        user_jwt_perms["permissions"] = json!(["personal:write"]);
+        user_jwt_perms["require_jwt"] = json!(true);
+        assert!(one(user_jwt_perms).is_err());
+
+        // Public scope still rejects permissions.
+        let mut pub_perms = route("/health", "GET", "public", "/health");
+        pub_perms["permissions"] = json!(["health:read"]);
+        assert!(one(pub_perms).is_err());
     }
 }

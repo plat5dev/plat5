@@ -98,6 +98,15 @@ type ExportStatus struct {
 	PrunedThrough *time.Time
 }
 
+// ExportPageResult carries the export status and event page read atomically
+// inside one REPEATABLE READ READ ONLY transaction so concurrent audit prune
+// cannot slip between the watermark check and the event query.
+type ExportPageResult struct {
+	Status  ExportStatus
+	Events  []*Event
+	HasMore bool
+}
+
 // Filter is one log's list query.
 type Filter struct {
 	Log            string
@@ -119,7 +128,17 @@ type Filter struct {
 	OccurredBefore *time.Time
 }
 
-// UserLog is the log key of a person's own log.
-func UserLog(userID string) string {
+// NodeLogKey is the namespaced audit_log_keys key for a node's log.
+func NodeLogKey(nodeID string) string {
+	return "node:" + nodeID
+}
+
+// UserLogKey is the namespaced audit_log_keys key for a person's own log.
+func UserLogKey(userID string) string {
 	return "user:" + userID
+}
+
+// UserLog is the log key of a person's own log (alias of UserLogKey).
+func UserLog(userID string) string {
+	return UserLogKey(userID)
 }

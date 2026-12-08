@@ -2,10 +2,15 @@ package feedhead_test
 
 import (
 	"context"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/plat5dev/plat5/internal/svc/feedhead"
 )
@@ -127,4 +132,106 @@ func TestHeadConcurrentFollowAdvanceResetRace(t *testing.T) {
 	if woken.Load() == 0 {
 		t.Fatal("expected readers to wake during concurrent Follow/Advance/reset")
 	}
+}
+
+type fakeExecer struct {
+	sql  string
+	args []any
+	err  error
+}
+
+func (f *fakeExecer) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	f.sql = sql
+	f.args = args
+	return pgconn.CommandTag{}, f.err
+}
+
+func TestValidChannelAndPGNotify(t *testing.T) {
+	for _, good := range []string{"plat5_config_head", "plat5_identity_events", "a", "a_1_b", strings.Repeat("a", 63)} {
+		if !feedhead.ValidChannel(good) {
+			t.Fatalf("ValidChannel(%q) = false, want true", good)
+		}
+	}
+	for _, bad := range []string{"", "1abc", "Upper", "a-b", "a;DROP TABLE x", strings.Repeat("a", 64)} {
+		if feedhead.ValidChannel(bad) {
+			t.Fatalf("ValidChannel(%q) = true, want false", bad)
+		}
+	}
+
+	// Nil and typed-nil pools are no-ops.
+	if err := feedhead.PGNotify(context.Background(), nil, "plat5_config_head", "1"); err != nil {
+		t.Fatalf("nil execer: %v", err)
+	}
+	var nilPool *pgxpool.Pool
+	if err := feedhead.PGNotify(context.Background(), nilPool, "plat5_config_head", "1"); err != nil {
+		t.Fatalf("typed-nil pool: %v", err)
+	}
+
+	fe := &fakeExecer{}
+	if err := feedhead.PGNotify(context.Background(), fe, "bad-channel", "1"); err == nil {
+		t.Fatal("expected invalid channel error")
+	}
+	if err := feedhead.PGNotify(context.Background(), fe, "plat5_config_head", "42"); err != nil {
+		t.Fatalf("PGNotify: %v", err)
+	}
+	if fe.sql != "SELECT pg_notify($1, $2)" || len(fe.args) != 2 || fe.args[0] != "plat5_config_head" || fe.args[1] != "42" {
+		t.Fatalf("unexpected exec call: sql=%q args=%v", fe.sql, fe.args)
+	}
+}
+
+func TestHeadFollowWithPostgresListenAndFallback(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	defer pool.Close()
+
+	var curSeq atomic.Int64
+	read := func(context.Context) (feedhead.Cursor, error) {
+		return feedhead.Cursor{Timeline: "tl-pg", Xid: 1, Seq: curSeq.Load()}, nil
+	}
+
+	ch := "plat5_feedhead_test_ch"
+	h := feedhead.NewWithOptions(feedhead.Options{Pool: pool, ListenChannel: ch})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		// Long poll interval proves LISTEN/NOTIFY wakes Follow in milliseconds.
+		h.Follow(ctx, read, 10*time.Second, nil)
+	}()
+
+	time.Sleep(100 * time.Millisecond) // allow LISTEN to subscribe
+	waitDone := make(chan bool, 1)
+	go func() {
+		waitDone <- h.WaitPast(ctx, feedhead.Cursor{Timeline: "tl-pg", Xid: 1, Seq: 0})
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	curSeq.Store(5)
+	start := time.Now()
+	if err := feedhead.PGNotify(ctx, pool, ch, "5"); err != nil {
+		t.Fatalf("PGNotify: %v", err)
+	}
+	select {
+	case woke := <-waitDone:
+		if !woke {
+			t.Fatal("WaitPast returned false")
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("LISTEN wakeup took too long: %v", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for PG LISTEN/NOTIFY wakeup")
+	}
+
+	cancel()
+	wg.Wait()
 }

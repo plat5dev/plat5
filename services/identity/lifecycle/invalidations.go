@@ -117,6 +117,14 @@ func NewInvalidationStore(pool *pgxpool.Pool) *InvalidationStore {
 	return &InvalidationStore{pool: pool}
 }
 
+// Pool returns the underlying Postgres pool (may be nil in unit tests).
+func (s *InvalidationStore) Pool() *pgxpool.Pool {
+	if s == nil {
+		return nil
+	}
+	return s.pool
+}
+
 // Head returns the effective newest universally visible invalidation cursor.
 func (s *InvalidationStore) Head(ctx context.Context) (feedhead.Cursor, error) {
 	head, _, err := s.State(ctx)
@@ -250,10 +258,9 @@ func (s *InvalidationStore) Prune(ctx context.Context) (int, error) {
 }
 
 func (s *InvalidationStore) PruneOlderThan(ctx context.Context, age time.Duration) (int, error) {
-	cutoff := time.Now().UTC().Add(-age)
 	total := 0
 	for {
-		n, err := s.pruneChunk(ctx, cutoff, pruneChunkSize)
+		n, err := s.pruneChunk(ctx, age, pruneChunkSize)
 		total += n
 		if err != nil || n < pruneChunkSize {
 			return total, err
@@ -261,7 +268,7 @@ func (s *InvalidationStore) PruneOlderThan(ctx context.Context, age time.Duratio
 	}
 }
 
-func (s *InvalidationStore) pruneChunk(ctx context.Context, cutoff time.Time, chunkSize int) (int, error) {
+func (s *InvalidationStore) pruneChunk(ctx context.Context, age time.Duration, chunkSize int) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*dbx.DefaultTimeout)
 	defer cancel()
 	tx, err := s.pool.Begin(ctx)
@@ -276,7 +283,7 @@ func (s *InvalidationStore) pruneChunk(ctx context.Context, cutoff time.Time, ch
 		WITH target AS (
 			SELECT id, txid
 			FROM admit_invalidations
-			WHERE created_at < $1
+			WHERE created_at < now() - make_interval(secs => $1)
 			  AND txid < pg_snapshot_xmin(pg_current_snapshot())
 			ORDER BY txid ASC, id ASC
 			LIMIT $2
@@ -294,7 +301,7 @@ func (s *InvalidationStore) pruneChunk(ctx context.Context, cutoff time.Time, ch
 			LIMIT 1
 		)
 		SELECT (SELECT count(*) FROM gone), (SELECT max_xid FROM top), (SELECT max_seq FROM top)
-	`, cutoff, chunkSize).Scan(&count, &maxXid, &maxSeq); err != nil {
+	`, age.Seconds(), chunkSize).Scan(&count, &maxXid, &maxSeq); err != nil {
 		return 0, err
 	}
 	if maxXid != nil && maxSeq != nil {
@@ -341,7 +348,17 @@ type InvalidationHandler struct {
 }
 
 func NewInvalidationHandler(store *InvalidationStore, config ConfigRevisionSource, wait time.Duration) *InvalidationHandler {
-	return &InvalidationHandler{store: store, config: config, head: feedhead.New(), wait: wait}
+	head := feedhead.New()
+	if store != nil && store.Pool() != nil {
+		head.WithListen(store.Pool(), InvalidationsNotifyChannel)
+	}
+	return &InvalidationHandler{store: store, config: config, head: head, wait: wait}
+}
+
+// WithListen overrides the Postgres pool and LISTEN channel used by Follow.
+func (h *InvalidationHandler) WithListen(pool *pgxpool.Pool, channel string) *InvalidationHandler {
+	h.head.WithListen(pool, channel)
+	return h
 }
 
 // Follow polls the visible invalidations head until ctx ends.
@@ -447,7 +464,7 @@ func (h *InvalidationHandler) List(c fiber.Ctx) error {
 				Events:         []Invalidation{},
 			})
 		}
-		if len(events) > 0 || (hasConfigRev && currentRev != clientConfigRev) {
+		if len(events) > 0 || (hasConfigRev && currentRev > clientConfigRev) {
 			if events == nil {
 				events = []Invalidation{}
 			}

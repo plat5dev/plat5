@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -138,6 +139,74 @@ func AfterConnectSetup(schema string, statementTimeout, idleInTxTimeout time.Dur
 		}
 		return nil
 	}, nil
+}
+
+// buildMigrationPoolConfig builds the pgxpool.Config used by ConnectForMigration.
+// It pins search_path when schema is non-empty, sets application_name when
+// appName is non-empty (preserving any URL-specified application_name), and
+// explicitly disables statement_timeout and idle_in_transaction_session_timeout
+// so long-running DDL (CREATE INDEX CONCURRENTLY, DETACH PARTITION CONCURRENTLY)
+// is never killed by runtime query timeouts.
+func buildMigrationPoolConfig(databaseURL, appName, schema string) (*pgxpool.Config, error) {
+	if strings.TrimSpace(databaseURL) == "" {
+		return nil, errors.New("DATABASE_URL is required")
+	}
+	var quotedSchema string
+	if schema != "" {
+		if !SchemaNameRe.MatchString(schema) {
+			return nil, fmt.Errorf("invalid schema name %q", schema)
+		}
+		quotedSchema = pgx.Identifier{schema}.Sanitize()
+	}
+	cfg, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse DATABASE_URL: %w", err)
+	}
+	ApplyPoolConfig(cfg, databaseURL, 4, 0)
+	if appName != "" {
+		if cfg.ConnConfig.RuntimeParams == nil {
+			cfg.ConnConfig.RuntimeParams = map[string]string{}
+		}
+		if _, exists := cfg.ConnConfig.RuntimeParams["application_name"]; !exists {
+			cfg.ConnConfig.RuntimeParams["application_name"] = appName
+		}
+	}
+	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		if quotedSchema != "" {
+			if _, err := conn.Exec(ctx, "SET search_path TO "+quotedSchema); err != nil {
+				return err
+			}
+		}
+		if _, err := conn.Exec(ctx, "SET statement_timeout = 0"); err != nil {
+			return err
+		}
+		if _, err := conn.Exec(ctx, "SET idle_in_transaction_session_timeout = 0"); err != nil {
+			return err
+		}
+		return nil
+	}
+	return cfg, nil
+}
+
+// ConnectForMigration opens a Postgres pool suitable for schema migrations and
+// maintenance jobs (such as audit prune), with NO statement_timeout and NO
+// idle_in_transaction_session_timeout.
+func ConnectForMigration(ctx context.Context, databaseURL, appName, schema string) (*pgxpool.Pool, error) {
+	cfg, err := buildMigrationPoolConfig(databaseURL, appName, schema)
+	if err != nil {
+		return nil, err
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("connect postgres: %w", err)
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := pool.Ping(pingCtx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("ping postgres: %w", err)
+	}
+	return pool, nil
 }
 
 // ValidateTargetRole checks role syntax, ensures it exists, and refuses running
@@ -373,14 +442,40 @@ func applyTransactional(ctx context.Context, conn *pgxpool.Conn, quotedSchema, m
 	return nil
 }
 
+type searchPathConn interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+}
+
 func applyNonTransactional(ctx context.Context, conn *pgxpool.Conn, quotedSchema, migrationsTable, version, body string) error {
+	return applyNonTransactionalOn(ctx, conn, func(closeCtx context.Context) {
+		_ = conn.Conn().Close(closeCtx)
+	}, quotedSchema, migrationsTable, version, body)
+}
+
+func applyNonTransactionalOn(
+	ctx context.Context,
+	conn searchPathConn,
+	closeConn func(context.Context),
+	quotedSchema, migrationsTable, version, body string,
+) error {
+	var prevSearchPath string
+	hasPrev := conn.QueryRow(ctx, `SELECT current_setting('search_path')`).Scan(&prevSearchPath) == nil
 	if _, err := conn.Exec(ctx, "SET search_path TO "+quotedSchema); err != nil {
 		return fmt.Errorf("set migration search_path %s: %w", version, err)
 	}
 	defer func() {
 		resetCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, _ = conn.Exec(resetCtx, "RESET search_path")
+		var restoreErr error
+		if hasPrev {
+			_, restoreErr = conn.Exec(resetCtx, `SELECT set_config('search_path', $1, false)`, prevSearchPath)
+		} else {
+			_, restoreErr = conn.Exec(resetCtx, "SET search_path TO "+quotedSchema)
+		}
+		if restoreErr != nil && closeConn != nil {
+			closeConn(resetCtx)
+		}
 	}()
 	if _, err := conn.Exec(ctx, body); err != nil {
 		return fmt.Errorf("apply non-transactional migration %s: %w", version, err)

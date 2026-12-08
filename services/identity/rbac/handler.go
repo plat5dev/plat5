@@ -172,7 +172,7 @@ func mapErr(c fiber.Ctx, err error, msg, resource, resourceID string) error {
 		resID = resourceID
 	}
 	if stderrors.Is(err, ErrDisabled) {
-		return errors.NotFoundError(resource, resID)
+		return errors.NotFoundError("rbac", nil)
 	}
 	if stderrors.Is(err, nodes.ErrNotFound) {
 		return errors.NotFoundError("node", httpx.PathParam(c, "node_id"))
@@ -230,6 +230,11 @@ func (h *Handler) CreateBinding(c fiber.Ctx) error {
 	if !snap.ManagesRoles() {
 		return errors.NotFoundError("binding", nil)
 	}
+	nodeID := httpx.PathParam(c, "node_id")
+	ctx, err := access.FiberCallerContext(c, nodeID)
+	if err != nil {
+		return err
+	}
 	var req CreateBindingRequest
 	if err := httpx.Body(c, &req); err != nil {
 		return err
@@ -246,12 +251,11 @@ func (h *Handler) CreateBinding(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	ctx := access.WithFiberCaller(c)
 	var b *Binding
 	if groupID != "" {
-		b, err = h.store.CreateGroupBinding(ctx, snap, httpx.PathParam(c, "node_id"), groupID, req.Role, expiresAt)
+		b, err = h.store.CreateGroupBinding(ctx, snap, nodeID, groupID, req.Role, expiresAt)
 	} else {
-		b, err = h.store.CreateBinding(ctx, snap, httpx.PathParam(c, "node_id"), memberID, req.Role, expiresAt)
+		b, err = h.store.CreateBinding(ctx, snap, nodeID, memberID, req.Role, expiresAt)
 	}
 	if err != nil {
 		return mapErr(c, err, "failed to create binding", "binding", "")
@@ -265,6 +269,11 @@ func (h *Handler) PatchBinding(c fiber.Ctx) error {
 	snap := h.src.Current()
 	if !snap.ManagesRoles() {
 		return errors.NotFoundError("binding", nil)
+	}
+	nodeID := httpx.PathParam(c, "node_id")
+	ctx, err := access.FiberCallerContext(c, nodeID)
+	if err != nil {
+		return err
 	}
 	var req PatchBindingRequest
 	if err := httpx.Body(c, &req); err != nil {
@@ -285,7 +294,7 @@ func (h *Handler) PatchBinding(c fiber.Ctx) error {
 	patch.ExpiresAtSet = expSet
 	patch.ExpiresAt = expVal
 	bindingID := httpx.PathParam(c, "binding_id")
-	before, after, err := h.store.PatchBinding(access.WithFiberCaller(c), snap, httpx.PathParam(c, "node_id"), bindingID, patch)
+	before, after, err := h.store.PatchBinding(ctx, snap, nodeID, bindingID, patch)
 	if err != nil {
 		return mapErr(c, err, "failed to update binding", "binding", bindingID)
 	}
@@ -319,8 +328,12 @@ func (h *Handler) DeleteBinding(c fiber.Ctx) error {
 }
 
 func (h *Handler) Membership(c fiber.Ctx) error {
+	snap := h.src.Current()
+	if !snap.ManagesRoles() {
+		return errors.NotFoundError("rbac", nil)
+	}
 	memberID := httpx.PathParam(c, "member_id")
-	m, err := h.store.Membership(c.Context(), h.src.Current(), httpx.PathParam(c, "node_id"), memberID)
+	m, err := h.store.Membership(c.Context(), snap, httpx.PathParam(c, "node_id"), memberID)
 	if err != nil {
 		return mapErr(c, err, "failed to read membership", "member", memberID)
 	}
@@ -459,9 +472,14 @@ func (h *Handler) AddGroupMember(c fiber.Ctx) error {
 	if err := httpx.Body(c, &req); err != nil {
 		return err
 	}
+	nodeID := httpx.PathParam(c, "node_id")
+	ctx, err := access.FiberCallerContext(c, nodeID)
+	if err != nil {
+		return err
+	}
 	groupID := httpx.PathParam(c, "group_id")
 	memberID := strings.TrimSpace(req.MemberID)
-	m, err := h.store.AddGroupMember(access.WithFiberCaller(c), snap, httpx.PathParam(c, "node_id"), groupID, memberID)
+	m, err := h.store.AddGroupMember(ctx, snap, nodeID, groupID, memberID)
 	if err != nil {
 		return mapErr(c, err, "failed to add group member", "group", groupID)
 	}
@@ -501,11 +519,11 @@ func (h *Handler) Roles(c fiber.Ctx) error {
 	default:
 		return errors.FieldError("all", "all must be true or false.")
 	}
-	roles, err := h.store.ListRoles(c.Context(), snap, httpx.PathParam(c, "node_id"), all)
+	roles, creatorRole, err := h.store.ListRoles(c.Context(), snap, httpx.PathParam(c, "node_id"), all)
 	if err != nil {
 		return mapErr(c, err, "failed to list roles", "role", "")
 	}
-	out := RolesResponse{Roles: make([]RoleResponse, 0, len(roles)), CreatorRole: snap.CreatorRole}
+	out := RolesResponse{Roles: make([]RoleResponse, 0, len(roles)), CreatorRole: creatorRole}
 	for _, r := range roles {
 		out.Roles = append(out.Roles, roleResponse(r, snap.ExternalAuthz()))
 	}
@@ -535,7 +553,12 @@ func (h *Handler) CreateRole(c fiber.Ctx) error {
 	if err := httpx.Body(c, &req); err != nil {
 		return err
 	}
-	r, err := h.store.CreateCustomRole(access.WithFiberCaller(c), snap, httpx.PathParam(c, "node_id"), CustomRoleInput(req))
+	nodeID := httpx.PathParam(c, "node_id")
+	ctx, err := access.FiberCallerContext(c, nodeID)
+	if err != nil {
+		return err
+	}
+	r, err := h.store.CreateCustomRole(ctx, snap, nodeID, CustomRoleInput(req))
 	if err != nil {
 		return mapErr(c, err, "failed to create role", "role", "")
 	}
@@ -566,8 +589,13 @@ func (h *Handler) PatchRole(c fiber.Ctx) error {
 	if err := httpx.Body(c, &req); err != nil {
 		return err
 	}
+	nodeID := httpx.PathParam(c, "node_id")
+	ctx, err := access.FiberCallerContext(c, nodeID)
+	if err != nil {
+		return err
+	}
 	roleID := httpx.PathParam(c, "role_id")
-	before, after, err := h.store.PatchCustomRole(access.WithFiberCaller(c), snap, httpx.PathParam(c, "node_id"), roleID, CustomRolePatch(req))
+	before, after, err := h.store.PatchCustomRole(ctx, snap, nodeID, roleID, CustomRolePatch(req))
 	if err != nil {
 		return mapErr(c, err, "failed to update role", "role", roleID)
 	}

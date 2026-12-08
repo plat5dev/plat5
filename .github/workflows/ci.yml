@@ -37,19 +37,23 @@ jobs:
               - '.github/workflows/ci.yml'
               - 'services/gateway/**'
               - 'services/control-plane/fixtures/**'
+              - 'testdata/conformance/**'
             control-plane:
               - '.github/workflows/ci.yml'
               - 'go.mod'
               - 'go.sum'
               - 'pkg/config/**'
+              - 'pkg/plat5http/**'
               - 'internal/svc/**'
               - 'services/control-plane/**'
               - 'schema/**'
+              - 'testdata/conformance/**'
             identity:
               - '.github/workflows/ci.yml'
               - 'internal/svc/**'
               - 'services/identity/**'
               - 'services/control-plane/fixtures/catalog/**'
+              - 'testdata/conformance/**'
             audit:
               - '.github/workflows/ci.yml'
               - 'internal/svc/**'

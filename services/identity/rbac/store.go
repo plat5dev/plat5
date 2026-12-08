@@ -78,6 +78,7 @@ func (s *Store) WithClock(now func() time.Time) *Store {
 
 // write is one transaction whose admit invalidations are recorded last.
 type write struct {
+	pool          *pgxpool.Pool
 	tx            pgx.Tx
 	invalidations []lifecycle.Invalidation
 	onInvalidate  func()
@@ -88,7 +89,7 @@ func (s *Store) begin(ctx context.Context) (*write, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &write{tx: tx, onInvalidate: s.onInvalidate}, nil
+	return &write{pool: s.pool, tx: tx, onInvalidate: s.onInvalidate}, nil
 }
 
 func (w *write) invalidate(invs ...lifecycle.Invalidation) {
@@ -106,6 +107,7 @@ func (w *write) commit(ctx context.Context) error {
 	if w.onInvalidate != nil && res.WroteInvalidations {
 		w.onInvalidate()
 	}
+	lifecycle.NotifyCommit(ctx, w.pool, res)
 	return nil
 }
 
@@ -137,7 +139,10 @@ func (m *MemberView) Status() string {
 }
 
 const memberViewSelect = `
-	SELECT m.id, m.root_id, m.member_type, p.name, p.email, m.suspended_at IS NOT NULL, m.removed_at IS NOT NULL, m.created_at
+	SELECT m.id, m.root_id, m.member_type,
+	       CASE WHEN m.removed_at IS NOT NULL THEN m.removed_name ELSE p.name END,
+	       CASE WHEN m.removed_at IS NOT NULL THEN NULL ELSE p.email END,
+	       m.suspended_at IS NOT NULL, m.removed_at IS NOT NULL, m.created_at
 	FROM members m LEFT JOIN principals p ON p.id = m.principal_id
 	WHERE `
 
@@ -171,15 +176,20 @@ func (s *Store) lockedRoot(ctx context.Context, w *write, rootID string) (*nodes
 	return n, nil
 }
 
-func (s *Store) checkRoot(ctx context.Context, rootID string) error {
+func (s *Store) getRoot(ctx context.Context, rootID string) (*nodes.Node, error) {
 	n, err := s.nodes.Get(ctx, rootID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if n.ParentID != nil {
-		return nodes.ErrNotFound
+		return nil, nodes.ErrNotFound
 	}
-	return nil
+	return n, nil
+}
+
+func (s *Store) checkRoot(ctx context.Context, rootID string) error {
+	_, err := s.getRoot(ctx, rootID)
+	return err
 }
 
 // checkActiveMember refuses a binding or group membership for anyone who is

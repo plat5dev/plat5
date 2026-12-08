@@ -39,6 +39,12 @@ func Connect(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	return ConnectSchema(ctx, databaseURL, Schema)
 }
 
+// ConnectForMigration opens a connection pool for schema migrations with no
+// statement_timeout or idle_in_transaction_session_timeout.
+func ConnectForMigration(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
+	return dbmigrate.ConnectForMigration(ctx, databaseURL, "control-plane-migrate", Schema)
+}
+
 // ConnectSchema opens a connection pool pinned to schema with DB timeouts and
 // preserving URL-configured pool_max_conns / pool_min_conns.
 func ConnectSchema(ctx context.Context, databaseURL, schema string) (*pgxpool.Pool, error) {
@@ -53,7 +59,7 @@ func ConnectSchema(ctx context.Context, databaseURL, schema string) (*pgxpool.Po
 	if err != nil {
 		return nil, fmt.Errorf("parse DATABASE_URL: %w", err)
 	}
-	dbmigrate.ApplyPoolConfig(cfg, databaseURL, 15, 1)
+	dbmigrate.ApplyPoolConfig(cfg, databaseURL, 5, 1)
 	cfg.AfterConnect = afterConnect
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)

@@ -72,7 +72,7 @@ func TestBuildResourceHonorsEnvOverrideAndOmitsSensitiveProcessAttrs(t *testing.
 	}
 	attrs := map[string]string{}
 	for _, kv := range res.Attributes() {
-		attrs[string(kv.Key)] = kv.Value.Emit()
+		attrs[string(kv.Key)] = kv.Value.String()
 	}
 	if attrs["service.name"] != "custom-svc" {
 		t.Fatalf("OTEL_SERVICE_NAME must override default, got %q", attrs["service.name"])

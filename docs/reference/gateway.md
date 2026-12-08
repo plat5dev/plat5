@@ -19,11 +19,11 @@ Every credential is `Authorization: Bearer`. Three dot-separated segments is a J
 
 ```
 POST {IDENTITY_INTERNAL_URL}/internal/admit
-{ "credential" | "idp", "chain": [{ "kind", "ref" }], "allow_deleted" }
+{ "credential" | "idp", "chain": [{ "kind", "ref" }], "allow_deleted", "allow_scoped_user"? }
 → { "valid", "key_id", "key_type", "jwt_authenticated", "allowed_cidrs", "root_allowed_cidrs",
-    "credential_permissions", "nodes": [{ "kind", "id" }], "member_id", "member_type",
-    "user_id", "permissions", "roles", "rate_limit_tier", "expires_at", "invalidation_seq",
-    "config_revision" }
+    "credential_permissions", "allowed_roots", "nodes": [{ "kind", "id" }], "member_id",
+    "member_type", "user_id", "permissions", "roles", "rate_limit_tier", "expires_at",
+    "invalidation_cursor", "config_revision" }
 ```
 
 On identity's `INTERNAL_PORT`. An empty chain is a user route. Contract: [`reference/api/internal.md`](api/internal.md#admit).
@@ -116,13 +116,13 @@ Each `allowed` runs the gateway's own route match, admit (using the admit cache)
 |-----------|-----------|
 | None matches the path and method | `false` |
 | `public` | `true` |
-| `user` | `true` when admit returns a `user_id` (an unrestricted user credential — and an interactive unscoped JWT when the route sets `require_jwt: true`), `false` otherwise (service account, narrowed personal key, or scoped JWT) |
+| `user` | `true` when admit returns a `user_id` and either the credential is unrestricted (and an interactive unscoped JWT when `require_jwt: true`) or the credential is narrowed (personal key with `allow_user_scope: true` and `allowed_permissions`, or scoped JWT) and matches one of the route's declared `permissions`; `false` otherwise |
 | A kind | `true` when admit accepts the caller on the chain (a deleted node only on an `allow_deleted` route), the root's `allowed_cidrs` permits the client IP, `require_jwt: true` (if set) is satisfied, and either built-in permissions or the configured top-level `authorizer` (batched) allows the route |
 
 - **Credential.** Missing, malformed, or locally refused JWT → **401**. Any admit answering `valid: false` makes the whole call **401** (counted once by the failed-auth limiter when enabled). A batch that needs no admit (all `public` or unmatched) never calls identity.
 - **Rate limit.** When rate limiting is enabled and `defaults.rate_limit` is set, counted once per call against `defaults.rate_limit` per admitted credential (or by client IP when the batch needs no admit), with `X-RateLimit-*` on 200 and 429.
 - **Not audited**, and nothing is forwarded. A new user's first check that hits admit creates them, like any first request.
-- **Validation.** Bad JSON, `checks` outside 1–100, or bad `method`/`path` → **422** `VALIDATION_ERROR`. Body over 256 KiB → **413** `PAYLOAD_TOO_LARGE`. Other methods on `/access/routes` → **404**.
+- **Validation & batch caps.** Bad JSON, `checks` outside 1–100, or bad `method`/`path` → **422** `VALIDATION_ERROR`. Two anti-amplification batch caps also return **422** `VALIDATION_ERROR`: expanding a batch into more than `MAX_BATCH_EVALUATIONS` (`100`) external authorizer evaluations (e.g. via multi-action routes), or exceeding `MAX_UNCACHED_NOT_ADMITTED` (`10`) uncached `NotAdmitted` lookups in a single call (counted once against the failed-auth IP limiter when enabled, which returns **429** `RATE_LIMITED` if the IP limit is exceeded). Body over 256 KiB → **413** `PAYLOAD_TOO_LARGE`. Other methods on `/access/routes` → **404**.
 
 ## TLS termination and upstream Host
 
@@ -158,11 +158,11 @@ On public proxy responses (errors included, not `/health` or `/metrics`), each a
 
 ## JWKS
 
-Configured via multi-issuer `IDP_CONFIG_FILE` or single-issuer `AUTH_*` shorthand (mutually exclusive; [`reference/idp.md`](idp.md)). For each issuer, `jwks_uri` / `AUTH_JWKS_URI` is optional: when omitted, the gateway discovers `jwks_uri` from `{issuer}/.well-known/openid-configuration`, falling back to `{issuer}/.well-known/oauth-authorization-server`. Set an explicit `jwks_uri` when the issuer doesn't serve discovery metadata or when the gateway reaches JWKS over a container-internal URL that differs from `issuer`. An empty cache retries every 2s until loaded; a loaded cache refreshes every 15 minutes (and on demand on an unknown `kid`, with a 30s cooldown). Tokens must use an allowed asymmetric algorithm (`RS256/384/512`, `PS256/384/512`, `ES256/384`, `EdDSA`), carry valid `exp`, `nbf` (if present), and `iss` claims (60s clock-skew leeway), and match an explicit configured audience (wildcard `*` is forbidden).
+Configured via multi-issuer `IDP_CONFIG_FILE` or single-issuer `AUTH_*` shorthand (mutually exclusive; [`reference/idp.md`](idp.md)). For each issuer, `jwks_uri` / `AUTH_JWKS_URI` is optional: when omitted, the gateway discovers `jwks_uri` from `{issuer}/.well-known/openid-configuration`, falling back to `{issuer}/.well-known/oauth-authorization-server`. Set an explicit `jwks_uri` when the issuer doesn't serve discovery metadata or when the gateway reaches JWKS over a container-internal URL that differs from `issuer`. An empty cache retries every 2s until loaded; a loaded cache refreshes every 15 minutes (clamped to `JWKS_MAX_STALE_TTL / 2`, minimum 2s, when `JWKS_MAX_STALE_TTL` is short) and on demand on an unknown `kid`, with a 30s cooldown. `JWKS_MAX_STALE_TTL` (default `24h`, minimum `1s`) bounds how long cached JWKS remain trusted when an issuer's JWKS endpoint is unreachable: once exceeded, cached keys expire (JWT requests attempt an on-demand refresh and fail closed with **503** if unreachable), `checks.jwks_ready` turns `false`, and `/health/ready` returns **503** until the JWKS refresh succeeds. Tokens must use an allowed asymmetric algorithm (`RS256/384/512`, `PS256/384/512`, `ES256/384`, `EdDSA`), carry valid `exp`, `nbf` (if present), and `iss` claims (60s clock-skew leeway), and match an explicit configured audience (wildcard `*` is forbidden).
 
 ## Boot and ready
 
-The gateway binds its internal health/metrics port immediately at boot so orchestrators can probe `/health/live` (**200**) while it waits for its first control-plane snapshot and JWKS. `/health/ready` is **200** when both `checks.config_ready` and `checks.jwks_ready` are `true`, otherwise **503** (and public requests before the first snapshot return **503**). The JSON body still reports `checks.valkey_ready` for visibility when `RATE_LIMIT_ENABLED=true`, but a Valkey outage does not fail readiness (rate limiting fails open). The control plane and audit aren't part of ready after initial load: while the control plane is down, the gateway serves its last snapshot; while audit is down, audited routes return **503** in `sync` mode (or queue in `async` mode) and unaudited routes keep working.
+The gateway binds its internal health/metrics port immediately at boot so orchestrators can probe `/health/live` (**200**) while it waits for its first control-plane snapshot and JWKS. `/health/ready` is **200** when both `checks.config_ready` and `checks.jwks_ready` are `true`, otherwise **503** (and public requests before the first snapshot return **503**). `checks.jwks_ready` requires every configured issuer to hold a JWKS refreshed within `JWKS_MAX_STALE_TTL` (default `24h`), so an IdP JWKS outage lasting longer than `JWKS_MAX_STALE_TTL` fails `/health/ready` with **503** until refreshed. The JSON body still reports `checks.valkey_ready` for visibility when `RATE_LIMIT_ENABLED=true`, but a Valkey outage does not fail readiness (rate limiting fails open). The control plane and audit aren't part of ready after initial load: while the control plane is down, the gateway serves its last snapshot; while audit is down, audited routes return **503** in `sync` mode (or queue in `async` mode) and unaudited routes keep working.
 
 ## Errors
 
@@ -170,10 +170,10 @@ The gateway binds its internal health/metrics port immediately at boot so orches
 |------|------|
 | Bad or missing credential, or key IP allowlist refusal | `UNAUTHORIZED` (401) |
 | Node not found, not in the tree, org security policy/IP refusal, or permission/authorizer denied | `FORBIDDEN` (403) |
-| A service account, narrowed personal key, or scoped JWT on a user route | `FORBIDDEN` (403) |
+| A service account, member key, personal key with `allow_user_scope: false`, or narrowed credential on an un-permissioned or mismatched user route | `FORBIDDEN` (403) |
 | Route not registered | `NOT_FOUND` (404) |
 | Request body too large | `PAYLOAD_TOO_LARGE` (413) |
-| Bad `/access/routes` body | `VALIDATION_ERROR` (422) |
+| Bad `/access/routes` body or exceeded batch caps | `VALIDATION_ERROR` (422) |
 | Rate limit (route policy or failed-auth IP) | `RATE_LIMITED` (429) |
 | JWKS, identity, outbound authorizer, or sync audit intent down | `SERVICE_UNAVAILABLE` (503) |
 | Upstream unreachable, timed out, or failing mid-proxy | **502** `SERVICE_UNAVAILABLE` |

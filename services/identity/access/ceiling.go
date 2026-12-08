@@ -12,33 +12,159 @@ import (
 	"github.com/plat5dev/plat5/identity/errors"
 	"github.com/plat5dev/plat5/identity/feed"
 	"github.com/plat5dev/plat5/identity/internal/dbx"
+	"github.com/plat5dev/plat5/internal/svc/signing"
+	"github.com/plat5dev/plat5/internal/svc/signing/fibersig"
 )
 
-// HeaderCredentialPermissions is the gateway-forwarded header carrying a
-// narrowed credential's allowed_permissions / JWT scopes (comma-separated, or
-// empty when narrowed to zero permissions) so identity's Layer B ceiling
-// check intersects against the active credential ceiling (S-3).
+// HeaderCredentialPermissions and HeaderAllowedRoots are internal
+// gateway-to-identity headers carrying a narrowed credential's permission
+// allowlist and/or root allowlist (comma-separated, or empty when narrowed to
+// zero entries) so identity enforces Layer B permission ceilings and filters
+// user/child discovery lists without exposing permissions to domain services.
 const (
 	HeaderMemberID              = "X-Plat5-Member-Id"
 	HeaderCredentialPermissions = "X-Plat5-Credential-Permissions"
+	HeaderAllowedRoots          = "X-Plat5-Allowed-Roots"
+	HeaderOperatorID            = "X-Plat5-Operator-Id"
 )
 
 // CallerCeiling carries the customer-plane caller identity and optional
 // credential permission narrowing forwarded by the gateway. When MemberID is
-// empty (operator/system calls), Layer B permission ceiling is bypassed.
+// empty and FailClosed is false (operator/system calls), Layer B permission
+// ceiling is bypassed. When FailClosed is true (a verified customer-plane
+// request arrived without X-Plat5-Member-Id), ceiling checks fail closed with
+// 403 FORBIDDEN.
 type CallerCeiling struct {
 	MemberID           string
 	HasCredentialPerms bool
 	CredentialPerms    []string
+	FailClosed         bool
 }
 
 // Active reports whether Layer B customer permission-ceiling enforcement
 // applies to this call.
 func (c CallerCeiling) Active() bool {
-	return c.MemberID != ""
+	return c.MemberID != "" || c.FailClosed
 }
 
-type callerCeilingKey struct{}
+// CredentialScope carries optional credential narrowing forwarded by the
+// gateway to identity on X-Plat5-Credential-Permissions and
+// X-Plat5-Allowed-Roots (used on user-scoped discovery routes such as
+// GET /users/{user_id}/nodes and GET /users/{user_id}/memberships).
+type CredentialScope struct {
+	Narrowed        bool
+	Perms           []string
+	RootsRestricted bool
+	AllowedRoots    []string
+}
+
+// Allows reports whether a credential scope permits perm (exact match; "*" is
+// never treated as a wildcard). Unrestricted credentials (Narrowed == false)
+// return true.
+func (cs CredentialScope) Allows(perm string) bool {
+	if !cs.Narrowed {
+		return true
+	}
+	if perm == "" || perm == "*" {
+		return false
+	}
+	for _, p := range cs.Perms {
+		if p == perm {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowsRoot reports whether a credential scope permits access to rootID.
+// Unrestricted credentials (RootsRestricted == false) return true.
+func (cs CredentialScope) AllowsRoot(rootID string) bool {
+	if !cs.RootsRestricted {
+		return true
+	}
+	if rootID == "" {
+		return false
+	}
+	for _, r := range cs.AllowedRoots {
+		if r == rootID {
+			return true
+		}
+	}
+	return false
+}
+
+// HasCredentialPerm reports whether a narrowed credential explicitly permits
+// perm (exact match; "*" is never treated as a wildcard). Unrestricted
+// credentials (HasCredentialPerms == false) return true.
+func (c CallerCeiling) HasCredentialPerm(perm string) bool {
+	return CredentialScope{Narrowed: c.HasCredentialPerms, Perms: c.CredentialPerms}.Allows(perm)
+}
+
+// IsOperatorCall reports whether the request arrived on the operator plane:
+// either verified via an operator-plane X-Plat5-Signature, or (when no
+// signature was verified on the request) carrying a non-empty
+// X-Plat5-Operator-Id. A verified customer-plane signature NEVER counts as an
+// operator call.
+func IsOperatorCall(c fiber.Ctx) bool {
+	verified, _ := c.Locals(fibersig.VerifiedKey).(*signing.Verified)
+	if verified != nil {
+		return verified.Plane == signing.PlaneOperator
+	}
+	return strings.TrimSpace(strings.Clone(c.Get(HeaderOperatorID))) != ""
+}
+
+type (
+	callerCeilingKey   struct{}
+	credentialScopeKey struct{}
+)
+
+// WithCredentialScope attaches a customer-plane CredentialScope to ctx for
+// credential-narrowed list filtering on user routes.
+func WithCredentialScope(ctx context.Context, scope CredentialScope) context.Context {
+	if !scope.Narrowed && !scope.RootsRestricted {
+		return ctx
+	}
+	return context.WithValue(ctx, credentialScopeKey{}, scope)
+}
+
+// CredentialScopeFromContext retrieves the CredentialScope attached to ctx, or
+// an unrestricted zero value when absent.
+func CredentialScopeFromContext(ctx context.Context) CredentialScope {
+	if cs, ok := ctx.Value(credentialScopeKey{}).(CredentialScope); ok {
+		return cs
+	}
+	return CredentialScope{}
+}
+
+// CredentialScopeFromFiber reads X-Plat5-Credential-Permissions and
+// X-Plat5-Allowed-Roots for customer-plane requests (bypassed on operator-plane calls).
+func CredentialScopeFromFiber(c fiber.Ctx) CredentialScope {
+	if IsOperatorCall(c) {
+		return CredentialScope{}
+	}
+	return parseCredentialScopeHeader(c)
+}
+
+func parseCredentialScopeHeader(c fiber.Ctx) CredentialScope {
+	var cs CredentialScope
+	if raw := c.Request().Header.Peek(HeaderCredentialPermissions); raw != nil {
+		cs.Narrowed = true
+		for _, part := range strings.Split(strings.Clone(string(raw)), ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				cs.Perms = append(cs.Perms, p)
+			}
+		}
+	}
+	if raw := c.Request().Header.Peek(HeaderAllowedRoots); raw != nil {
+		cs.RootsRestricted = true
+		for _, part := range strings.Split(strings.Clone(string(raw)), ",") {
+			if r := strings.TrimSpace(part); r != "" {
+				cs.AllowedRoots = append(cs.AllowedRoots, r)
+			}
+		}
+	}
+	return cs
+}
 
 // WithCaller attaches a customer-plane CallerCeiling to ctx for Layer B
 // permission-ceiling checks inside mutating store operations.
@@ -64,58 +190,63 @@ func WithFiberCaller(c fiber.Ctx) context.Context {
 	return WithCaller(c.Context(), CallerFromFiber(c))
 }
 
-// CallerFromFiber extracts CallerCeiling from the gateway-injected headers.
+// FiberCallerContext returns c.Context() enriched with the caller's Layer B
+// ceiling, or a 403 FORBIDDEN error when a verified customer-plane call omits
+// X-Plat5-Member-Id on a kind-scoped route.
+func FiberCallerContext(c fiber.Ctx, nodeID string) (context.Context, error) {
+	caller := CallerFromFiber(c)
+	if caller.FailClosed {
+		return nil, errors.ForbiddenError("member_identity_required", "node", nodeID)
+	}
+	return WithCaller(c.Context(), caller), nil
+}
+
+// CallerFromFiber extracts CallerCeiling from the request's verified signing
+// plane and gateway-injected headers.
+//
+// Operator-plane calls bypass Layer B CallerCeiling even when X-Plat5-As-Member
+// / X-Plat5-Member-Id is sent. Verified customer-plane calls missing
+// X-Plat5-Member-Id return FailClosed=true so kind-scoped writes and lists fail
+// closed with 403 FORBIDDEN rather than silently disabling enforcement.
 func CallerFromFiber(c fiber.Ctx) CallerCeiling {
-	memberID := strings.TrimSpace(strings.Clone(c.Get(HeaderMemberID)))
-	if memberID == "" {
+	if IsOperatorCall(c) {
 		return CallerCeiling{}
 	}
-	raw := c.Request().Header.Peek(HeaderCredentialPermissions)
-	if raw == nil {
-		return CallerCeiling{MemberID: memberID}
-	}
-	var perms []string
-	for _, part := range strings.Split(strings.Clone(string(raw)), ",") {
-		if p := strings.TrimSpace(part); p != "" {
-			perms = append(perms, p)
+	memberID := strings.TrimSpace(strings.Clone(c.Get(HeaderMemberID)))
+	if memberID == "" {
+		verified, _ := c.Locals(fibersig.VerifiedKey).(*signing.Verified)
+		if verified != nil && verified.Plane == signing.PlaneCustomer {
+			return CallerCeiling{FailClosed: true}
 		}
+		return CallerCeiling{}
+	}
+	cs := parseCredentialScopeHeader(c)
+	if !cs.Narrowed {
+		return CallerCeiling{MemberID: memberID}
 	}
 	return CallerCeiling{
 		MemberID:           memberID,
 		HasCredentialPerms: true,
-		CredentialPerms:    perms,
+		CredentialPerms:    cs.Perms,
 	}
 }
 
 // Intersect narrows p by a credential's allowed permissions / JWT scopes.
+// "*" in credPerms is never treated as a wildcard: a narrowed credential can
+// only retain explicitly named permissions.
 func (p Permissions) Intersect(credPerms []string) Permissions {
 	out := Permissions{Set: map[string]bool{}}
-	credAll := false
 	credSet := make(map[string]bool, len(credPerms))
 	for _, cp := range credPerms {
 		cp = strings.TrimSpace(cp)
-		if cp == "" {
+		if cp == "" || cp == "*" {
 			continue
 		}
-		if cp == "*" {
-			credAll = true
-		}
 		credSet[cp] = true
-	}
-	if p.All && credAll {
-		out.All = true
-		out.Set["*"] = true
-		return out
 	}
 	if p.All {
 		for cp := range credSet {
 			out.Set[cp] = true
-		}
-		return out
-	}
-	if credAll {
-		for perm := range p.Set {
-			out.Set[perm] = true
 		}
 		return out
 	}
@@ -137,6 +268,9 @@ func CallerPermissionsAt(
 	caller CallerCeiling,
 	now time.Time,
 ) (Permissions, error) {
+	if caller.FailClosed {
+		return Permissions{}, errors.ForbiddenError("member_identity_required", "node", nodeID)
+	}
 	held, heldCustom, err := HeldOnTargets(ctx, q, snap, []MemberTarget{{MemberID: caller.MemberID, NodeID: nodeID}}, false, now)
 	if err != nil {
 		return Permissions{}, err
@@ -205,6 +339,9 @@ func CheckPermsCeilingTx(
 	caller CallerCeiling,
 	now time.Time,
 ) error {
+	if caller.FailClosed {
+		return errors.ForbiddenError("member_identity_required", "node", nodeID)
+	}
 	if snap == nil || snap.ExternalAuthz() || !caller.Active() || len(targetPerms) == 0 {
 		return nil
 	}
@@ -225,6 +362,9 @@ func CheckRoleCeilingTx(
 	caller CallerCeiling,
 	now time.Time,
 ) error {
+	if caller.FailClosed {
+		return errors.ForbiddenError("member_identity_required", "node", nodeID)
+	}
 	if snap == nil || snap.ExternalAuthz() || !caller.Active() || roleRef == "" {
 		return nil
 	}
@@ -237,6 +377,8 @@ func CheckRoleCeilingTx(
 
 // CheckNodePermissionMapTx checks caller's ceiling across a map of
 // nodeID -> target permissions in a single batched HeldOnTargets query.
+// allowDeletedSelf is enabled so legitimate owners holding bindings directly on
+// a soft-deleted node satisfy the ceiling while non-owners still fail closed.
 func CheckNodePermissionMapTx(
 	ctx context.Context,
 	q dbx.Querier,
@@ -245,6 +387,9 @@ func CheckNodePermissionMapTx(
 	caller CallerCeiling,
 	now time.Time,
 ) error {
+	if caller.FailClosed {
+		return errors.ForbiddenError("member_identity_required", "node", "")
+	}
 	if snap == nil || snap.ExternalAuthz() || !caller.Active() || len(perNode) == 0 {
 		return nil
 	}
@@ -262,7 +407,7 @@ func CheckNodePermissionMapTx(
 	for i, nid := range nodeIDs {
 		targets[i] = MemberTarget{MemberID: caller.MemberID, NodeID: nid}
 	}
-	held, heldCustom, err := HeldOnTargets(ctx, q, snap, targets, false, now)
+	held, heldCustom, err := HeldOnTargets(ctx, q, snap, targets, true, now)
 	if err != nil {
 		return err
 	}
@@ -279,10 +424,12 @@ func CheckNodePermissionMapTx(
 }
 
 // CheckMemberBindingsCeilingTx verifies that caller holds every effective
-// permission held by targetMemberID across the entire tree, optionally
-// intersected with keyAllowedPerms (when creating/updating a narrowed SA key).
-// When keyAllowedPerms is non-empty, caller must also hold keyAllowedPerms at
-// homeNodeID so a caller cannot mint a key carrying permissions they lack.
+// permission held by targetMemberID across all non-purged nodes in the tree,
+// optionally intersected with keyAllowedPerms (when creating/updating a
+// narrowed member or SA key). Because allowed_permissions can only narrow
+// existing bindings and never grants permissions where the member has no
+// binding, the ceiling checks only the key's actual effective permissions at
+// each bound node.
 func CheckMemberBindingsCeilingTx(
 	ctx context.Context,
 	q dbx.Querier,
@@ -293,13 +440,13 @@ func CheckMemberBindingsCeilingTx(
 	caller CallerCeiling,
 	now time.Time,
 ) error {
+	if caller.FailClosed {
+		return errors.ForbiddenError("member_identity_required", "node", homeNodeID)
+	}
 	if snap == nil || snap.ExternalAuthz() || !caller.Active() {
 		return nil
 	}
 	perNode := map[string][]string{}
-	if len(keyAllowedPerms) > 0 {
-		perNode[homeNodeID] = append(perNode[homeNodeID], keyAllowedPerms...)
-	}
 
 	kinds, roles := snap.BindablePairs()
 	rows, err := q.Query(ctx, `
@@ -318,7 +465,7 @@ func CheckMemberBindingsCeilingTx(
 		JOIN nodes bn ON bn.id = b.node_id
 		LEFT JOIN custom_roles cr
 		  ON $5 AND cr.id = b.role AND cr.root_id = bn.root_id AND bn.kind = ANY(cr.bindable_at)
-		WHERE bn.status = 'active'
+		WHERE bn.status <> 'purged'
 		  AND `+CountsWithCustomSQL("$2", "$3", "cr"),
 		targetMemberID, kinds, roles, now, snap.CustomRoles)
 	if err != nil {

@@ -120,8 +120,9 @@ impl ApiError {
         }
     }
 
-    /// A valid credential that cannot call user routes (service account,
-    /// narrowed personal API key, or scoped JWT).
+    /// A valid credential that cannot call this user route (service account,
+    /// member key, root-pinned personal key, or a narrowed credential on an
+    /// un-permissioned user route).
     pub fn user_route_forbidden() -> Self {
         Self {
             error_type: "invalid_request_error".to_string(),

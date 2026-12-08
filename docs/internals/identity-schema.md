@@ -9,16 +9,16 @@ The canonical SQL DDL lives in [`services/identity/db/migrations/`](../../servic
 | Table(s) | Purpose |
 |----------|---------|
 | `nodes`, `node_ancestors` | Node hierarchy (`id`, `kind`, `parent_id`, `root_id`, `slug`, `status`, soft-delete grace & `deletion_id`, root-only `rate_limit_tier`) plus a closure table (`depth = 0` is self) for fast subtree and ancestor queries. `nodes_slug_uidx` enforces unique non-null slugs per `(COALESCE(parent_id, ''), kind, slug)` |
-| `principals`, `idp_links` | Internal credential owners (`user` or `service_account`, `status`, `name`, synced verified `email`, service account `node_id`) and unique `(issuer, subject)` IdP links (`ON DELETE CASCADE`) |
-| `members` | One active row per `(principal_id, root_id)` (`members_active_uidx`) — the tree-scoped ID services see. Stores `member_type` (which outlives a deleted principal), reversible `suspended_at`, and permanent `removed_at` |
+| `principals`, `idp_links` | Internal credential owners (`user` or `service_account`, `status`, `name`, synced verified `email`, user-only `rate_limit_tier`, service account `node_id`) and unique `(issuer, subject)` IdP links (`ON DELETE CASCADE`) |
+| `members` | One active row per `(principal_id, root_id)` (`members_active_uidx`) — the tree-scoped ID services see. Stores `member_type` (which outlives a deleted principal), reversible `suspended_at`, permanent `removed_at`, and `removed_name` (frozen display name snapshot captured on member or service-account removal for historical member lookups; cleared to `NULL` on GDPR user account deletion) |
 | `groups`, `group_members` | Flat collections of active members within one root tree (built-in RBAC / `roles`-managed modes) |
 | `custom_roles` | Root-scoped ULID-keyed custom roles (`permissions` never `*`, case-insensitive unique `display_name` per root) |
 | `bindings` | Direct (`member_id`) or group (`group_id`) role grants on a `node_id` with optional JIT `expires_at` (`CHECK` enforces exactly one subject) |
-| `user_api_keys`, `member_api_keys`, `service_account_api_keys` | SHA-256 hashed secrets (`key_hash`), display `key_prefix`, narrowing rules (`allowed_cidrs`, `allowed_permissions`, and `allowed_roots` on user keys), `expires_at`, and `revoked_at` |
+| `user_api_keys`, `member_api_keys`, `service_account_api_keys` | SHA-256 hashed secrets (`key_hash`), display `key_prefix`, narrowing rules (`allowed_cidrs`, `allowed_permissions`, and `allowed_roots`, `allow_user_scope`, `allow_tree_scope` on user keys), `expires_at`, and `revoked_at` |
 | `root_security_policies` | Per-root key-type switches (`allow_personal_keys`, `allow_member_keys`, `allow_service_account_keys`), `allowed_cidrs`, and `required_idp_claims` JSONB |
 | `invites` | Root-scoped hashed invite tokens (`token_hash`, `token_prefix`), optional `email`, optional `role` and child `grants` JSONB, `max_uses`/`use_count`, `status`, and `expires_at` |
 | `log_state` | Singleton metadata row holding DB-generated `timeline_id` (for deterministic PITR fork detection) and the `(pruned_xid, pruned_seq)` watermark for pruned admit invalidations |
-| `events`, `admit_invalidations` | Append-only lifecycle log and short-lived gateway admit-cache invalidations, both ordered by Postgres 17 commit visibility `(txid XID8, id BIGINT)` |
+| `events`, `admit_invalidations` | Append-only lifecycle log (`events` also records `creator_member_id` on `node.created` and originating `request_id` for correlation) and short-lived gateway admit-cache invalidations, both ordered by Postgres 17 commit visibility `(txid XID8, id BIGINT)` |
 
 Ids are lowercase ULIDs with no prefix ([ids](../concepts/model.md#ids-and-slugs)). Internal `principals.id` values never leave identity; a user's `user_id` is a separate id, sent only on user routes and in `user.*` events.
 

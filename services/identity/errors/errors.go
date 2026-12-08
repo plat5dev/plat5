@@ -31,8 +31,12 @@ type Field = apierr.Field
 // FallbackValidation is used only when a caller supplies an empty validation message.
 const FallbackValidation = apierr.FallbackValidation
 
-// DefaultMaxBodyBytes is used when FromError/FiberErrorHandler map 413 responses.
-const DefaultMaxBodyBytes = 1 << 20
+// DefaultMaxBodyBytes is used on internal routes and as the fallback for FromError/FiberErrorHandler.
+// PublicMaxBodyBytes aligns the public API Fiber BodyLimit with gateway's 64 KiB Content-Digest buffer.
+const (
+	PublicMaxBodyBytes  = 64 << 10
+	DefaultMaxBodyBytes = 1 << 20
+)
 
 func ValidationError(message string, details any) *ApiError {
 	return apierr.Validation(message, details)
@@ -120,7 +124,7 @@ func InviteNotRedeemableError(message, reason string) *ApiError {
 }
 
 func CursorAheadError() *ApiError {
-	return StateError(CodeCursorAhead, "The log has no event at this cursor. Read from its first event.", nil)
+	return StateError(CodeCursorAhead, "The log has no event at this cursor. Read from its first event.", map[string]any{"reason": "ahead"})
 }
 
 func CursorTimelineMismatchError(timeline string) *ApiError {
@@ -164,4 +168,9 @@ func FromError(err error) *ApiError {
 // FiberErrorHandler is Fiber's top-level JSON error handler for identity.
 func FiberErrorHandler(c fiber.Ctx, err error) error {
 	return fibererr.Handler(DefaultMaxBodyBytes)(c, err)
+}
+
+// FiberErrorHandlerWithLimit returns a Fiber JSON error handler reporting maxBodyBytes on 413.
+func FiberErrorHandlerWithLimit(maxBodyBytes int64) fiber.ErrorHandler {
+	return fibererr.Handler(maxBodyBytes)
 }

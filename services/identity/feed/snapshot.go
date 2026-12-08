@@ -24,6 +24,9 @@ const (
 // supportedFeatures lists every required_features capability this identity build implements (B-1).
 var supportedFeatures = map[string]bool{
 	"authorizer_require_roles": true,
+	"per_root_creator_role":    true,
+	"policy_claims":            true,
+	"user_route_permissions":   true,
 }
 
 // Authorizer is the deployment-wide external OpenID AuthZEN 1.0 PDP wiring
@@ -33,6 +36,7 @@ type Authorizer struct {
 	URL           string
 	Timeout       time.Duration
 	Token         string
+	AuthScheme    string
 	RolesProperty string
 	RequireRoles  bool
 }
@@ -41,6 +45,7 @@ type Authorizer struct {
 // so one piece of work sees one config.
 type Snapshot struct {
 	Revision       int64
+	AuthzMode      string
 	DeletionGrace  time.Duration
 	ReservedSlugs  map[string]bool
 	PolicyClaims   map[string]bool
@@ -75,6 +80,61 @@ func (s *Snapshot) ExternalAuthz() bool {
 
 func (s *Snapshot) ManagesRoles() bool {
 	return s != nil && len(s.Roles) > 0
+}
+
+func (s *Snapshot) RequireRoles() bool {
+	return s != nil && s.Authorizer != nil && s.Authorizer.RequireRoles
+}
+
+// RootKindOf returns the root kind name of kind's tree, or "" if unknown.
+func (s *Snapshot) RootKindOf(kind string) string {
+	if s == nil {
+		return ""
+	}
+	cur := kind
+	for steps := 0; steps <= len(s.Kinds); steps++ {
+		k, ok := s.Kinds[cur]
+		if !ok {
+			return ""
+		}
+		if k.IsRoot() {
+			return cur
+		}
+		cur = k.Parent
+	}
+	return ""
+}
+
+// SubtreeKinds returns the set of kind names belonging to rootKind's tree
+// (including rootKind itself), or nil if rootKind is not a root kind.
+func (s *Snapshot) SubtreeKinds(rootKind string) map[string]bool {
+	if s == nil {
+		return nil
+	}
+	if rk, ok := s.Kinds[rootKind]; !ok || !rk.IsRoot() {
+		return nil
+	}
+	out := make(map[string]bool)
+	for name := range s.Kinds {
+		if s.RootKindOf(name) == rootKind {
+			out[name] = true
+		}
+	}
+	return out
+}
+
+// CreatorRoleFor returns the effective creator_role for a node of kind,
+// checking the kind's root kind override before falling back to top-level creator_role.
+func (s *Snapshot) CreatorRoleFor(kind string) string {
+	if s == nil {
+		return ""
+	}
+	if rootKind := s.RootKindOf(kind); rootKind != "" {
+		if rk, ok := s.Kinds[rootKind]; ok && rk.CreatorRole != "" {
+			return rk.CreatorRole
+		}
+	}
+	return s.CreatorRole
 }
 
 func (s *Snapshot) BindablePairs() (kinds, roles []string) {
@@ -198,6 +258,7 @@ type Kind struct {
 	Parent         string
 	ListPermission string
 	BindCreator    bool
+	CreatorRole    string
 }
 
 func (s *Snapshot) Kind(name string) (Kind, bool) {
@@ -224,6 +285,7 @@ type wireKind struct {
 	Parent         string `json:"parent"`
 	ListPermission string `json:"list_permission"`
 	BindCreator    *bool  `json:"bind_creator"`
+	CreatorRole    string `json:"creator_role"`
 }
 
 type wireRole struct {
@@ -246,6 +308,7 @@ type wireCustomRoles struct {
 
 type wireSnapshot struct {
 	Revision          int64                         `json:"revision"`
+	AuthzMode         string                        `json:"authz_mode"`
 	RequiredFeatures  []string                      `json:"required_features"`
 	DeletionGrace     string                        `json:"deletion_grace"`
 	ReservedSlugs     []string                      `json:"reserved_slugs"`
@@ -351,11 +414,15 @@ func ParseWithAuthorizer(body []byte, envAuthz *Authorizer) (*Snapshot, error) {
 			Parent:         wk.Parent,
 			ListPermission: wk.ListPermission,
 			BindCreator:    wk.BindCreator == nil || *wk.BindCreator,
+			CreatorRole:    wk.CreatorRole,
 		}
 	}
 	for name, k := range s.Kinds {
 		if _, ok := s.Kinds[k.Parent]; !k.IsRoot() && !ok {
 			return nil, fmt.Errorf("kinds.%s.parent: no kind %q", name, k.Parent)
+		}
+		if k.CreatorRole != "" && !k.IsRoot() {
+			return nil, fmt.Errorf("kinds.%s.creator_role: creator_role can only be set on a root kind", name)
 		}
 	}
 	// Reject cycles in kind parent chains so recursive tree walks always terminate.
@@ -370,13 +437,20 @@ func ParseWithAuthorizer(body []byte, envAuthz *Authorizer) (*Snapshot, error) {
 			cur = s.Kinds[cur.Parent]
 		}
 	}
+	inferredMode := "rbac"
 	if s.Authorizer != nil {
 		if w.CustomRoles != nil || len(w.PermissionCatalog) > 0 {
 			return nil, fmt.Errorf("authorizer: cannot be combined with custom_roles or permission_catalog")
 		}
 		if len(w.Roles) == 0 {
+			inferredMode = "external"
 			if w.CreatorRole != "" {
 				return nil, fmt.Errorf("authorizer: creator_role cannot be set without roles")
+			}
+			for name, k := range s.Kinds {
+				if k.CreatorRole != "" {
+					return nil, fmt.Errorf("kinds.%s.creator_role: cannot be set without roles", name)
+				}
 			}
 			if s.Authorizer.RolesProperty != "" {
 				return nil, fmt.Errorf("authorizer.roles_property: requires roles")
@@ -385,8 +459,11 @@ func ParseWithAuthorizer(body []byte, envAuthz *Authorizer) (*Snapshot, error) {
 				return nil, fmt.Errorf("authorizer.require_roles: requires roles")
 			}
 		} else {
-			if w.CreatorRole == "" {
-				return nil, fmt.Errorf("creator_role: required when roles is configured")
+			inferredMode = "external_with_roles"
+			for name, k := range s.Kinds {
+				if k.BindCreator && s.CreatorRoleFor(name) == "" {
+					return nil, fmt.Errorf("creator_role: required when roles is configured")
+				}
 			}
 			for slug, wr := range w.Roles {
 				if len(wr.Permissions) > 0 {
@@ -402,12 +479,15 @@ func ParseWithAuthorizer(body []byte, envAuthz *Authorizer) (*Snapshot, error) {
 					return nil, fmt.Errorf("authorizer.roles_property %q must be a dot-separated property path", s.Authorizer.RolesProperty)
 				}
 			}
-			first := parts[0]
-			if first == "root_id" || first == "member_type" {
-				return nil, fmt.Errorf("authorizer.roles_property: cannot start with reserved property %q", first)
+			if raw := s.Authorizer.RolesProperty; raw == "root_id" || raw == "member_type" {
+				return nil, fmt.Errorf("authorizer.roles_property: cannot collide with reserved subject property %q", raw)
 			}
 		}
 	}
+	if w.AuthzMode != "" && w.AuthzMode != inferredMode {
+		return nil, fmt.Errorf("authz_mode %q does not match snapshot configuration (%s)", w.AuthzMode, inferredMode)
+	}
+	s.AuthzMode = inferredMode
 	roles, err := resolveRoles(w.Roles)
 	if err != nil {
 		return nil, err

@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/plat5dev/plat5/identity/internal/dbx"
+	"github.com/plat5dev/plat5/identity/internal/httpx"
 	"github.com/plat5dev/plat5/identity/metrics"
 	"github.com/plat5dev/plat5/internal/svc/feedhead"
 )
@@ -19,6 +20,12 @@ import (
 // PollInterval is how often each identity process polls the log head for
 // cross-replica writes.
 const PollInterval = feedhead.DefaultPollInterval
+
+// Postgres LISTEN/NOTIFY channels for cross-replica feed wakeups.
+const (
+	EventsNotifyChannel        = "plat5_identity_events"
+	InvalidationsNotifyChannel = "plat5_identity_invalidations"
+)
 
 // The event types: a fixed set, whatever kinds the deployment declares.
 const (
@@ -45,17 +52,19 @@ var Types = []string{
 
 // Event is one event in the lifecycle log.
 type Event struct {
-	ID         int64
-	Cursor     feedhead.Cursor
-	Type       string
-	Kind       *string
-	NodeID     *string
-	ParentID   *string
-	MemberID   *string
-	MemberType *string
-	RootID     *string
-	UserID     *string
-	OccurredAt time.Time
+	ID              int64
+	Cursor          feedhead.Cursor
+	Type            string
+	Kind            *string
+	NodeID          *string
+	ParentID        *string
+	CreatorMemberID *string
+	MemberID        *string
+	MemberType      *string
+	RootID          *string
+	UserID          *string
+	RequestID       *string
+	OccurredAt      time.Time
 }
 
 func NodeEvent(typ, kind, nodeID, rootID string, parentID *string) Event {
@@ -65,6 +74,15 @@ func NodeEvent(typ, kind, nodeID, rootID string, parentID *string) Event {
 		p = &v
 	}
 	return Event{Type: typ, Kind: &kind, NodeID: &nodeID, ParentID: p, RootID: &rootID}
+}
+
+func NodeCreatedEvent(kind, nodeID, rootID string, parentID *string, creatorMemberID string) Event {
+	e := NodeEvent(TypeNodeCreated, kind, nodeID, rootID, parentID)
+	if creatorMemberID != "" {
+		v := creatorMemberID
+		e.CreatorMemberID = &v
+	}
+	return e
 }
 
 func MemberEvent(typ, memberID, memberType, rootID string) Event {
@@ -93,6 +111,31 @@ func RecordBatch(ctx context.Context, tx pgx.Tx, events []Event) error {
 	return err
 }
 
+// NotifyCommit sends best-effort Postgres NOTIFY wakeups for any logs written
+// in res so peer identity replicas wake long-pollers in milliseconds.
+func NotifyCommit(ctx context.Context, pool *pgxpool.Pool, res CommitResult) {
+	if pool == nil {
+		return
+	}
+	if res.WroteEvents {
+		_ = feedhead.PGNotify(ctx, pool, EventsNotifyChannel, "")
+	}
+	if res.WroteInvalidations {
+		_ = feedhead.PGNotify(ctx, pool, InvalidationsNotifyChannel, "")
+	}
+}
+
+func resolveEventRequestID(explicit *string, ctxReqID string) *string {
+	if explicit != nil && *explicit != "" {
+		return explicit
+	}
+	if ctxReqID != "" {
+		v := ctxReqID
+		return &v
+	}
+	return nil
+}
+
 // RecordCommit writes lifecycle events and admit invalidations in one
 // lock-free pipelined batch. Postgres 17 assigns txid = pg_current_xact_id()
 // via column default, and readers gate visibility on txid < pg_snapshot_xmin(),
@@ -101,15 +144,17 @@ func RecordCommit(ctx context.Context, tx pgx.Tx, events []Event, invalidations 
 	if len(events) == 0 && len(invalidations) == 0 {
 		return CommitResult{}, nil
 	}
+	ctxReqID := httpx.RequestID(ctx)
 	batch := &pgx.Batch{}
 	execs := 0
 	if len(events) == 1 {
 		execs++
 		e := events[0]
+		reqID := resolveEventRequestID(e.RequestID, ctxReqID)
 		batch.Queue(`
-			INSERT INTO events (type, kind, node_id, parent_id, member_id, member_type, root_id, user_id)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		`, e.Type, e.Kind, e.NodeID, e.ParentID, e.MemberID, e.MemberType, e.RootID, e.UserID)
+			INSERT INTO events (type, kind, node_id, parent_id, creator_member_id, member_id, member_type, root_id, user_id, request_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		`, e.Type, e.Kind, e.NodeID, e.ParentID, e.CreatorMemberID, e.MemberID, e.MemberType, e.RootID, e.UserID, reqID)
 	} else if len(events) > 1 {
 		execs++
 		n := len(events)
@@ -117,27 +162,31 @@ func RecordCommit(ctx context.Context, tx pgx.Tx, events []Event, invalidations 
 		kinds := make([]*string, n)
 		nodeIDs := make([]*string, n)
 		parentIDs := make([]*string, n)
+		creatorMemberIDs := make([]*string, n)
 		memberIDs := make([]*string, n)
 		memberTypes := make([]*string, n)
 		rootIDs := make([]*string, n)
 		userIDs := make([]*string, n)
+		requestIDs := make([]*string, n)
 		for i, e := range events {
 			types[i] = e.Type
 			kinds[i] = e.Kind
 			nodeIDs[i] = e.NodeID
 			parentIDs[i] = e.ParentID
+			creatorMemberIDs[i] = e.CreatorMemberID
 			memberIDs[i] = e.MemberID
 			memberTypes[i] = e.MemberType
 			rootIDs[i] = e.RootID
 			userIDs[i] = e.UserID
+			requestIDs[i] = resolveEventRequestID(e.RequestID, ctxReqID)
 		}
 		batch.Queue(`
-			INSERT INTO events (type, kind, node_id, parent_id, member_id, member_type, root_id, user_id)
-			SELECT u.type, u.kind, u.node_id, u.parent_id, u.member_id, u.member_type, u.root_id, u.user_id
-			FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[])
-				WITH ORDINALITY AS u (type, kind, node_id, parent_id, member_id, member_type, root_id, user_id, ord)
+			INSERT INTO events (type, kind, node_id, parent_id, creator_member_id, member_id, member_type, root_id, user_id, request_id)
+			SELECT u.type, u.kind, u.node_id, u.parent_id, u.creator_member_id, u.member_id, u.member_type, u.root_id, u.user_id, u.request_id
+			FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[], $10::text[])
+				WITH ORDINALITY AS u (type, kind, node_id, parent_id, creator_member_id, member_id, member_type, root_id, user_id, request_id, ord)
 			ORDER BY u.ord
-		`, types, kinds, nodeIDs, parentIDs, memberIDs, memberTypes, rootIDs, userIDs)
+		`, types, kinds, nodeIDs, parentIDs, creatorMemberIDs, memberIDs, memberTypes, rootIDs, userIDs, requestIDs)
 	}
 	hasInvs := queueInvalidations(batch, invalidations)
 	if hasInvs {
@@ -166,6 +215,14 @@ type Store struct {
 
 func NewStore(pool *pgxpool.Pool) *Store {
 	return &Store{pool: pool}
+}
+
+// Pool returns the underlying Postgres pool (may be nil in unit tests).
+func (s *Store) Pool() *pgxpool.Pool {
+	if s == nil {
+		return nil
+	}
+	return s.pool
 }
 
 // Head returns the newest universally visible event cursor (Xid=0, Seq=0 on the
@@ -217,8 +274,8 @@ func (s *Store) List(ctx context.Context, after feedhead.Cursor, limit int, type
 	)
 	if after.IsZero() {
 		rows, err = s.pool.Query(ctx, `
-			SELECT st.timeline_id, e.txid::text, e.id, e.type, e.kind, e.node_id, e.parent_id,
-			       e.member_id, e.member_type, e.root_id, e.user_id, e.occurred_at
+			SELECT st.timeline_id, e.txid::text, e.id, e.type, e.kind, e.node_id, e.parent_id, e.creator_member_id,
+			       e.member_id, e.member_type, e.root_id, e.user_id, e.request_id, e.occurred_at
 			FROM log_state st
 			JOIN events e ON true
 			WHERE st.id = true
@@ -229,8 +286,8 @@ func (s *Store) List(ctx context.Context, after feedhead.Cursor, limit int, type
 		`, types, limit+1)
 	} else {
 		rows, err = s.pool.Query(ctx, `
-			SELECT st.timeline_id, e.txid::text, e.id, e.type, e.kind, e.node_id, e.parent_id,
-			       e.member_id, e.member_type, e.root_id, e.user_id, e.occurred_at
+			SELECT st.timeline_id, e.txid::text, e.id, e.type, e.kind, e.node_id, e.parent_id, e.creator_member_id,
+			       e.member_id, e.member_type, e.root_id, e.user_id, e.request_id, e.occurred_at
 			FROM log_state st
 			JOIN events e ON true
 			WHERE st.id = true
@@ -247,8 +304,8 @@ func (s *Store) List(ctx context.Context, after feedhead.Cursor, limit int, type
 	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (*Event, error) {
 		var e Event
 		var timeline, xidStr string
-		if err := r.Scan(&timeline, &xidStr, &e.ID, &e.Type, &e.Kind, &e.NodeID, &e.ParentID,
-			&e.MemberID, &e.MemberType, &e.RootID, &e.UserID, &e.OccurredAt); err != nil {
+		if err := r.Scan(&timeline, &xidStr, &e.ID, &e.Type, &e.Kind, &e.NodeID, &e.ParentID, &e.CreatorMemberID,
+			&e.MemberID, &e.MemberType, &e.RootID, &e.UserID, &e.RequestID, &e.OccurredAt); err != nil {
 			return nil, err
 		}
 		xid, err := strconv.ParseUint(xidStr, 10, 64)

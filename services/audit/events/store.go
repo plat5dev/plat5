@@ -28,9 +28,16 @@ const (
 	sweeperLockSpace      = int32(0x706c6173) // "plas"
 	defaultSweepBatchSize = 500
 	maxSweepBatchesPerRun = 10
+
+	// ExportNotifyChannel is the Postgres LISTEN/NOTIFY channel announced when
+	// finalized audit events commit so peer audit replicas wake immediately.
+	ExportNotifyChannel = "plat5_audit_events"
 )
 
-var ErrNotFound = stderrors.New("not found")
+var (
+	ErrNotFound     = stderrors.New("not found")
+	ErrExportPruned = stderrors.New("export cursor behind pruned audit history")
+)
 
 type Store struct {
 	pool           *pgxpool.Pool
@@ -49,6 +56,21 @@ func NewStore(pool *pgxpool.Pool) *Store {
 // to coalesce an immediate export-head poll.
 func (s *Store) WithExportNotifier(fn func()) {
 	s.exportNotifier = fn
+}
+
+// Pool returns the underlying Postgres pool (may be nil in unit tests).
+func (s *Store) Pool() *pgxpool.Pool {
+	if s == nil {
+		return nil
+	}
+	return s.pool
+}
+
+func (s *Store) notifyExport(ctx context.Context) {
+	if s.exportNotifier != nil {
+		s.exportNotifier()
+	}
+	_ = feedhead.PGNotify(ctx, s.pool, ExportNotifyChannel, "")
 }
 
 const eventColumns = `e.id, e.occurred_at, e.source, e.request_id, e.idempotency_key, e.action,
@@ -109,19 +131,7 @@ func (s *Store) CreateIntent(parentCtx context.Context, in *Intent, final *Outco
 			namedMemberID = final.NamedMemberID
 		}
 	}
-	logs := make([]string, 0, len(in.Nodes)+len(namedNodes)+2)
-	for _, n := range in.Nodes {
-		logs = append(logs, n.ID)
-	}
-	if in.Actor.UserID != nil {
-		logs = append(logs, UserLog(*in.Actor.UserID))
-	}
-	if final != nil {
-		logs = append(logs, namedNodes...)
-		if createdID != nil {
-			logs = append(logs, *createdID)
-		}
-	}
+	logs := buildEventLogKeys(in, namedNodes, createdID)
 	eventID := id.NewAt(in.OccurredAt)
 
 	insert := func(insertCtx context.Context) (bool, error) {
@@ -184,8 +194,8 @@ func (s *Store) CreateIntent(parentCtx context.Context, in *Intent, final *Outco
 	if err != nil {
 		return false, op.Fail(err)
 	}
-	if created && final != nil && s.exportNotifier != nil {
-		s.exportNotifier()
+	if created && final != nil {
+		s.notifyExport(ctx)
 	}
 	op.OK("")
 	return created, nil
@@ -225,17 +235,7 @@ func (s *Store) RecordServiceEvent(parentCtx context.Context, in *Intent, out *O
 		}
 		namedMemberID = out.NamedMemberID
 	}
-	logs := make([]string, 0, len(in.Nodes)+len(namedNodes)+2)
-	for _, n := range in.Nodes {
-		logs = append(logs, n.ID)
-	}
-	if in.Actor.UserID != nil {
-		logs = append(logs, UserLog(*in.Actor.UserID))
-	}
-	logs = append(logs, namedNodes...)
-	if out.CreatedID != nil {
-		logs = append(logs, *out.CreatedID)
-	}
+	logs := buildEventLogKeys(in, namedNodes, out.CreatedID)
 	newID := id.NewAt(in.OccurredAt)
 
 	lookupExisting := func(qCtx context.Context, q interface {
@@ -339,14 +339,93 @@ func (s *Store) RecordServiceEvent(parentCtx context.Context, in *Intent, out *O
 	if eventID == "" {
 		return "", false, op.Fail(fmt.Errorf("service event idempotency_key %q resolved to empty id", idemKey))
 	}
-	if created && s.exportNotifier != nil {
-		s.exportNotifier()
+	if created {
+		s.notifyExport(ctx)
 	}
 	op.OK("")
 	return eventID, created, nil
 }
 
 var errRaceUnresolved = stderrors.New("concurrent service event conflict unresolved")
+
+// buildEventLogKeys returns the namespaced audit_log_keys entries for an event.
+// Node keys are prefixed with "node:" and user keys with "user:", preventing
+// namespace collisions. createdID is only indexed as a node log key when it is
+// a valid canonical ULID produced by an identity node-creating route (never for
+// arbitrary non-node resources or untrusted services).
+func buildEventLogKeys(in *Intent, namedNodes []string, createdID *string) []string {
+	logs := make([]string, 0, len(in.Nodes)+len(namedNodes)+2)
+	for _, n := range in.Nodes {
+		if n.ID != "" && !strings.ContainsRune(n.ID, ':') {
+			logs = append(logs, NodeLogKey(n.ID))
+		}
+	}
+	if in.Actor.UserID != nil && *in.Actor.UserID != "" && !strings.ContainsRune(*in.Actor.UserID, ':') {
+		logs = append(logs, UserLogKey(*in.Actor.UserID))
+	}
+	for _, nid := range namedNodes {
+		if nid != "" && !strings.ContainsRune(nid, ':') {
+			logs = append(logs, NodeLogKey(nid))
+		}
+	}
+	if shouldIndexCreatedNode(in.Service, in.Method, in.Route, createdID) {
+		logs = append(logs, NodeLogKey(*createdID))
+	}
+	return logs
+}
+
+// shouldIndexCreatedNode reports whether createdID should be indexed into
+// audit_log_keys under NodeLogKey(*createdID). Only canonical lowercase ULIDs
+// produced by identity's node-creating POST routes qualify.
+func shouldIndexCreatedNode(service string, method, route, createdID *string) bool {
+	if service != "identity" || createdID == nil || !id.Valid(*createdID) {
+		return false
+	}
+	if method == nil || !strings.EqualFold(strings.TrimSpace(*method), "POST") {
+		return false
+	}
+	if route == nil {
+		return false
+	}
+	return isIdentityNodeCreateRoute(*route)
+}
+
+func isIdentityNodeCreateRoute(route string) bool {
+	r := strings.TrimSpace(route)
+	if !strings.HasPrefix(r, "/") || len(r) < 2 {
+		return false
+	}
+	r = strings.TrimRight(r, "/")
+	if strings.HasPrefix(r, "/roots/") || strings.Contains(r, "/children/") {
+		return true
+	}
+	if r == "/user" || strings.HasPrefix(r, "/user/") || r == "/users" || strings.HasPrefix(r, "/users/") {
+		return false
+	}
+	for _, suffix := range []string{
+		"/restore",
+		"/release-slug",
+		"/bindings",
+		"/roles",
+		"/groups",
+		"/members",
+		"/members/lookup",
+		"/invites",
+		"/invites/redeem",
+		"/service-accounts",
+		"/keys",
+		"/idp-links",
+	} {
+		if strings.HasSuffix(r, suffix) {
+			return false
+		}
+	}
+	last := r[strings.LastIndexByte(r, '/')+1:]
+	if last == "" || strings.HasPrefix(last, "{") || strings.HasPrefix(last, ":") {
+		return false
+	}
+	return true
+}
 
 // addLogs puts the event in each log. Empty keys are ignored; a log it's
 // already in is kept.
@@ -394,7 +473,8 @@ func (s *Store) ApplyOutcome(ctx context.Context, requestID string, out *Outcome
 	// chain's logs, and named nodes sent for it are ignored. When the caller
 	// sends occurred_at, include it so Postgres prunes to a single partition.
 	// finalized_xid and finalized_seq are trigger-assigned (no global lock).
-	var eventID string
+	var eventID, service string
+	var method, route *string
 	var at time.Time
 	var stored []string
 	updateArgs := []any{requestID, out.Outcome, out.Status, details, out.CreatedID, named, out.NamedMemberID}
@@ -409,8 +489,8 @@ func (s *Store) ApplyOutcome(ctx context.Context, requestID string, out *Outcome
 			named_node_ids = CASE WHEN root_id IS NULL THEN $6::text[] ELSE '{}' END,
 			named_member_id = CASE WHEN root_id IS NULL THEN $7::text END
 		WHERE source = 'gateway' AND request_id = $1`+occurredCond+` AND outcome = 'pending'
-		RETURNING id, occurred_at, named_node_ids
-	`, updateArgs...).Scan(&eventID, &at, &stored)
+		RETURNING id, occurred_at, service, method, route, named_node_ids
+	`, updateArgs...).Scan(&eventID, &at, &service, &method, &route, &stored)
 	if dbx.IsNoRows(err) {
 		var exists bool
 		existsArgs := []any{requestID}
@@ -436,9 +516,14 @@ func (s *Store) ApplyOutcome(ctx context.Context, requestID string, out *Outcome
 		return "", op.Fail(err)
 	}
 
-	logs := stored
-	if out.CreatedID != nil {
-		logs = append(logs, *out.CreatedID)
+	logs := make([]string, 0, len(stored)+1)
+	for _, nid := range stored {
+		if nid != "" && !strings.ContainsRune(nid, ':') {
+			logs = append(logs, NodeLogKey(nid))
+		}
+	}
+	if shouldIndexCreatedNode(service, method, route, out.CreatedID) {
+		logs = append(logs, NodeLogKey(*out.CreatedID))
 	}
 	if err := addLogs(ctx, tx, logs, eventID, at); err != nil {
 		return "", op.Fail(err)
@@ -446,9 +531,7 @@ func (s *Store) ApplyOutcome(ctx context.Context, requestID string, out *Outcome
 	if err := tx.Commit(ctx); err != nil {
 		return "", op.Fail(err)
 	}
-	if s.exportNotifier != nil {
-		s.exportNotifier()
-	}
+	s.notifyExport(ctx)
 	op.OK("")
 	return metrics.OutcomeApplied, nil
 }
@@ -525,8 +608,8 @@ func (s *Store) SweepStalePending(ctx context.Context, olderThan time.Duration, 
 	}
 	metrics.SetStalePending(remaining)
 	metrics.AddStalePendingFinalized(total)
-	if total > 0 && s.exportNotifier != nil {
-		s.exportNotifier()
+	if total > 0 {
+		s.notifyExport(ctx)
 	}
 	op.OK("")
 	return total, nil
@@ -673,17 +756,17 @@ func (s *Store) List(ctx context.Context, f Filter) ([]*Event, bool, error) {
 	return out, hasMore, nil
 }
 
-// ExportStatus returns the current visible export head and pruning watermark in
-// one consistent Postgres snapshot (P4-1, B-2).
-func (s *Store) ExportStatus(ctx context.Context) (ExportStatus, error) {
-	ctx, cancel := context.WithTimeout(ctx, dbx.DefaultTimeout)
-	defer cancel()
+type queryRunner interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
 
+func queryExportStatus(ctx context.Context, q queryRunner) (ExportStatus, error) {
 	var timeline string
 	var headXidStr, prunedXidStr string
 	var headSeq, prunedSeq int64
 	var prunedThrough *time.Time
-	err := s.pool.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		SELECT
 			s.timeline_id,
 			COALESCE(head.finalized_xid::text, '0'),
@@ -725,6 +808,83 @@ func (s *Store) ExportStatus(ctx context.Context) (ExportStatus, error) {
 	return st, nil
 }
 
+const (
+	exportEventsFromZeroSQL = `
+		SELECT s.timeline_id, idx.finalized_xid::text, idx.finalized_seq, idx.occurred_at, s.pruned_through, ` + eventColumns + `
+		FROM audit_export_state s
+		JOIN audit_export_index idx ON true
+		LEFT JOIN audit_events e ON e.id = idx.event_id AND e.occurred_at = idx.occurred_at
+		WHERE s.id = true
+		  AND idx.finalized_xid < pg_snapshot_xmin(pg_current_snapshot())
+		  AND (s.pruned_through IS NULL OR idx.occurred_at >= s.pruned_through)
+		  AND e.id IS NOT NULL
+		ORDER BY idx.finalized_xid ASC, idx.finalized_seq ASC
+		LIMIT $1
+	`
+	exportEventsAfterSQL = `
+		SELECT s.timeline_id, idx.finalized_xid::text, idx.finalized_seq, idx.occurred_at, s.pruned_through, ` + eventColumns + `
+		FROM audit_export_state s
+		JOIN audit_export_index idx ON true
+		LEFT JOIN audit_events e ON e.id = idx.event_id AND e.occurred_at = idx.occurred_at
+		WHERE s.id = true
+		  AND idx.finalized_xid < pg_snapshot_xmin(pg_current_snapshot())
+		  AND (idx.finalized_xid, idx.finalized_seq) > ($1::xid8, $2::bigint)
+		ORDER BY idx.finalized_xid ASC, idx.finalized_seq ASC
+		LIMIT $3
+	`
+)
+
+func queryExportEvents(ctx context.Context, q queryRunner, after feedhead.Cursor, limit int) ([]*Event, bool, feedhead.Cursor, error) {
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if after.IsZero() {
+		rows, err = q.Query(ctx, exportEventsFromZeroSQL, limit+1)
+	} else {
+		rows, err = q.Query(ctx, exportEventsAfterSQL, strconv.FormatUint(after.Xid, 10), after.Seq, limit+1)
+	}
+	if err != nil {
+		return nil, false, feedhead.Cursor{}, err
+	}
+	defer rows.Close()
+
+	var out []*Event
+	var prunedCursor feedhead.Cursor
+	for rows.Next() {
+		e, cur, pruned, err := scanExportRow(rows)
+		if err != nil {
+			return nil, false, feedhead.Cursor{}, err
+		}
+		if pruned {
+			if prunedCursor.IsZero() || cur.Compare(prunedCursor) > 0 {
+				prunedCursor = cur
+			}
+			continue
+		}
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, feedhead.Cursor{}, err
+	}
+	if !prunedCursor.IsZero() {
+		return nil, false, prunedCursor, nil
+	}
+	hasMore := len(out) > limit
+	if hasMore {
+		out = out[:limit]
+	}
+	return out, hasMore, feedhead.Cursor{}, nil
+}
+
+// ExportStatus returns the current visible export head and pruning watermark in
+// one consistent Postgres snapshot (P4-1, B-2).
+func (s *Store) ExportStatus(ctx context.Context) (ExportStatus, error) {
+	ctx, cancel := context.WithTimeout(ctx, dbx.DefaultTimeout)
+	defer cancel()
+	return queryExportStatus(ctx, s.pool)
+}
+
 // ExportHead returns the newest committed and universally visible export cursor.
 func (s *Store) ExportHead(ctx context.Context) (feedhead.Cursor, error) {
 	st, err := s.ExportStatus(ctx)
@@ -742,56 +902,128 @@ func (s *Store) Export(ctx context.Context, after feedhead.Cursor, limit int) ([
 	defer cancel()
 	defer op.End()
 
-	var (
-		rows pgx.Rows
-		err  error
-	)
-	if after.IsZero() {
-		rows, err = s.pool.Query(ctx, `
-			SELECT s.timeline_id, idx.finalized_xid::text, idx.finalized_seq, `+eventColumns+`
-			FROM audit_export_state s
-			JOIN audit_export_index idx ON true
-			JOIN audit_events e ON e.id = idx.event_id AND e.occurred_at = idx.occurred_at
-			WHERE s.id = true
-			  AND idx.finalized_xid < pg_snapshot_xmin(pg_current_snapshot())
-			ORDER BY idx.finalized_xid ASC, idx.finalized_seq ASC
-			LIMIT $1
-		`, limit+1)
-	} else {
-		rows, err = s.pool.Query(ctx, `
-			SELECT s.timeline_id, idx.finalized_xid::text, idx.finalized_seq, `+eventColumns+`
-			FROM audit_export_state s
-			JOIN audit_export_index idx ON true
-			JOIN audit_events e ON e.id = idx.event_id AND e.occurred_at = idx.occurred_at
-			WHERE s.id = true
-			  AND idx.finalized_xid < pg_snapshot_xmin(pg_current_snapshot())
-			  AND (idx.finalized_xid, idx.finalized_seq) > ($1::xid8, $2::bigint)
-			ORDER BY idx.finalized_xid ASC, idx.finalized_seq ASC
-			LIMIT $3
-		`, strconv.FormatUint(after.Xid, 10), after.Seq, limit+1)
-	}
+	out, hasMore, prunedCursor, err := queryExportEvents(ctx, s.pool, after, limit)
 	if err != nil {
 		return nil, false, op.Fail(err)
 	}
-	defer rows.Close()
-
-	var out []*Event
-	for rows.Next() {
-		e, err := scanEventRow(rows, true)
-		if err != nil {
-			return nil, false, op.Fail(err)
-		}
-		out = append(out, e)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, false, op.Fail(err)
-	}
-	hasMore := len(out) > limit
-	if hasMore {
-		out = out[:limit]
+	if !prunedCursor.IsZero() {
+		return nil, false, op.Expected("pruned", ErrExportPruned)
 	}
 	op.OK("")
 	return out, hasMore, nil
+}
+
+// ExportPage reads ExportStatus and the matching page of finalized events
+// inside a single REPEATABLE READ READ ONLY transaction so concurrent audit
+// prune can never slip between the watermark check and the event query and
+// silently skip pruned events with HTTP 200.
+func (s *Store) ExportPage(ctx context.Context, after feedhead.Cursor, limit int) (ExportPageResult, error) {
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "export_page", dbx.DefaultTimeout)
+	defer cancel()
+	defer op.End()
+
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return ExportPageResult{}, op.Fail(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	st, err := queryExportStatus(ctx, tx)
+	if err != nil {
+		return ExportPageResult{}, op.Fail(err)
+	}
+	if !after.IsZero() {
+		if after.Timeline != st.Head.Timeline ||
+			after.Compare(st.Head) > 0 ||
+			(!st.PrunedCursor.IsZero() && after.Compare(st.PrunedCursor) < 0) {
+			op.OK("cursor_invalid")
+			return ExportPageResult{Status: st}, nil
+		}
+	}
+
+	events, hasMore, prunedCursor, err := queryExportEvents(ctx, tx, after, limit)
+	if err != nil {
+		return ExportPageResult{}, op.Fail(err)
+	}
+	if !prunedCursor.IsZero() {
+		if st.PrunedCursor.IsZero() || prunedCursor.Compare(st.PrunedCursor) > 0 {
+			st.PrunedCursor = prunedCursor
+		}
+		if st.PrunedCursor.Compare(st.Head) > 0 {
+			st.Head = st.PrunedCursor
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return ExportPageResult{}, op.Fail(err)
+		}
+		op.OK("cursor_pruned")
+		return ExportPageResult{Status: st}, nil
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ExportPageResult{}, op.Fail(err)
+	}
+	op.OK("")
+	return ExportPageResult{Status: st, Events: events, HasMore: hasMore}, nil
+}
+
+func scanExportRow(row dbx.Scannable) (*Event, feedhead.Cursor, bool, error) {
+	var (
+		timeline, xidStr                   string
+		seq                                int64
+		idxOccurredAt                      time.Time
+		prunedThrough                      *time.Time
+		eID, eSource, eActorType, eService *string
+		eOutcome                           *string
+		eOccurredAt                        *time.Time
+		e                                  Event
+		nodes, params, details             []byte
+	)
+	if err := row.Scan(
+		&timeline, &xidStr, &seq, &idxOccurredAt, &prunedThrough,
+		&eID, &eOccurredAt, &eSource, &e.RequestID, &e.IdempotencyKey, &e.Action,
+		&e.RootID, &nodes, &eActorType, &e.Actor.MemberID, &e.Actor.UserID,
+		&e.Actor.AuthType, &e.Actor.KeyID, &e.Actor.Ref, &eService, &e.Method, &e.Route, &params, &e.IP,
+		&e.UserAgent, &eOutcome, &e.Status, &details, &e.CreatedID, &e.NamedNodeIDs, &e.NamedMemberID,
+	); err != nil {
+		return nil, feedhead.Cursor{}, false, err
+	}
+	xid, err := strconv.ParseUint(xidStr, 10, 64)
+	if err != nil {
+		return nil, feedhead.Cursor{}, false, fmt.Errorf("finalized_xid %q: %w", xidStr, err)
+	}
+	cur := feedhead.Cursor{Timeline: timeline, Xid: xid, Seq: seq}
+	if eID == nil || (prunedThrough != nil && idxOccurredAt.UTC().Before(prunedThrough.UTC())) {
+		return nil, cur, true, nil
+	}
+	e.ID = *eID
+	e.ExportCursor = cur
+	if eOccurredAt != nil {
+		e.OccurredAt = eOccurredAt.UTC()
+	}
+	if eSource != nil {
+		e.Source = *eSource
+	}
+	if eActorType != nil {
+		e.Actor.Type = *eActorType
+	}
+	if eService != nil {
+		e.Service = *eService
+	}
+	if eOutcome != nil {
+		e.Outcome.Outcome = *eOutcome
+	}
+	if err := json.Unmarshal(nodes, &e.Nodes); err != nil {
+		return nil, feedhead.Cursor{}, false, fmt.Errorf("nodes: %w", err)
+	}
+	if err := json.Unmarshal(params, &e.Params); err != nil {
+		return nil, feedhead.Cursor{}, false, fmt.Errorf("params: %w", err)
+	}
+	if details != nil {
+		e.Details = json.RawMessage(details)
+	}
+	return &e, cur, false, nil
 }
 
 func scanEventRow(row dbx.Scannable, withExportCursor bool) (*Event, error) {

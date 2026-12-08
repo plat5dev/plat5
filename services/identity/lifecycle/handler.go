@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/plat5dev/plat5/identity/errors"
 	"github.com/plat5dev/plat5/identity/internal/httpx"
@@ -29,9 +30,21 @@ type Handler struct {
 	wait  time.Duration
 }
 
-// NewHandler serves the lifecycle log from store.
+// NewHandler serves the lifecycle log from store. When store has a Postgres
+// pool, cross-replica LISTEN/NOTIFY wakeups on EventsNotifyChannel are enabled
+// automatically (with non-fatal fallback to polling).
 func NewHandler(store *Store, wait time.Duration) *Handler {
-	return &Handler{store: store, head: feedhead.New(), wait: wait}
+	head := feedhead.New()
+	if store != nil && store.Pool() != nil {
+		head.WithListen(store.Pool(), EventsNotifyChannel)
+	}
+	return &Handler{store: store, head: head, wait: wait}
+}
+
+// WithListen overrides the Postgres pool and LISTEN channel used by Follow.
+func (h *Handler) WithListen(pool *pgxpool.Pool, channel string) *Handler {
+	h.head.WithListen(pool, channel)
+	return h
 }
 
 // Follow polls the visible log head every interval (and on local Notify calls)
@@ -52,16 +65,18 @@ func (h *Handler) Close() {
 
 // EventResponse is one lifecycle event on GET /internal/events.
 type EventResponse struct {
-	ID         string  `json:"id"`
-	Type       string  `json:"type"`
-	Kind       *string `json:"kind,omitempty"`
-	NodeID     *string `json:"node_id,omitempty"`
-	ParentID   *string `json:"parent_id,omitempty"`
-	MemberID   *string `json:"member_id,omitempty"`
-	MemberType *string `json:"member_type,omitempty"`
-	RootID     *string `json:"root_id,omitempty"`
-	UserID     *string `json:"user_id,omitempty"`
-	OccurredAt string  `json:"occurred_at"`
+	ID              string  `json:"id"`
+	Type            string  `json:"type"`
+	Kind            *string `json:"kind,omitempty"`
+	NodeID          *string `json:"node_id,omitempty"`
+	ParentID        *string `json:"parent_id,omitempty"`
+	CreatorMemberID *string `json:"creator_member_id,omitempty"`
+	MemberID        *string `json:"member_id,omitempty"`
+	MemberType      *string `json:"member_type,omitempty"`
+	RootID          *string `json:"root_id,omitempty"`
+	UserID          *string `json:"user_id,omitempty"`
+	RequestID       *string `json:"request_id,omitempty"`
+	OccurredAt      string  `json:"occurred_at"`
 }
 
 type ListResponse struct {
@@ -113,17 +128,23 @@ func (h *Handler) List(c fiber.Ctx) error {
 func response(events []*Event, more bool) ListResponse {
 	out := ListResponse{Events: make([]EventResponse, 0, len(events)), HasMore: more}
 	for _, e := range events {
+		var reqID *string
+		if e.RequestID != nil && *e.RequestID != "" {
+			reqID = e.RequestID
+		}
 		out.Events = append(out.Events, EventResponse{
-			ID:         e.Cursor.String(),
-			Type:       e.Type,
-			Kind:       e.Kind,
-			NodeID:     e.NodeID,
-			ParentID:   e.ParentID,
-			MemberID:   e.MemberID,
-			MemberType: e.MemberType,
-			RootID:     e.RootID,
-			UserID:     e.UserID,
-			OccurredAt: httpx.FormatTime(e.OccurredAt),
+			ID:              e.Cursor.String(),
+			Type:            e.Type,
+			Kind:            e.Kind,
+			NodeID:          e.NodeID,
+			ParentID:        e.ParentID,
+			CreatorMemberID: e.CreatorMemberID,
+			MemberID:        e.MemberID,
+			MemberType:      e.MemberType,
+			RootID:          e.RootID,
+			UserID:          e.UserID,
+			RequestID:       reqID,
+			OccurredAt:      httpx.FormatTime(e.OccurredAt),
 		})
 	}
 	return out

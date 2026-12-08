@@ -2,8 +2,10 @@ package config_test
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/plat5dev/plat5/pkg/config"
 )
@@ -94,8 +96,20 @@ func TestBuiltinExpansionAndAuthzModes(t *testing.T) {
 	if !ok {
 		t.Fatal("expected expanded identity service")
 	}
-	if !idSvc.Builtin || idSvc.URL != config.DefaultIdentityURL {
+	if !idSvc.Builtin || idSvc.URL != config.DefaultIdentityURL || idSvc.MaxBodyBytes != config.DefaultBuiltinMaxBodyBytes {
 		t.Fatalf("unexpected identity service metadata: %+v", idSvc)
+	}
+	if auditSvc := checked.Services["audit"]; !auditSvc.Builtin || auditSvc.MaxBodyBytes != config.DefaultBuiltinMaxBodyBytes {
+		t.Fatalf("unexpected audit service metadata: %+v", auditSvc)
+	}
+	if apiSvc := checked.Services["api"]; apiSvc.MaxBodyBytes != config.DefaultMaxBodyBytes {
+		t.Fatalf("expected user service to keep defaults.max_body_bytes, got %+v", apiSvc)
+	}
+	explicitBody := baseRBACFlat()
+	explicitBody["identity"] = map[string]any{"max_body_bytes": 131072}
+	explicitChecked, errs, err := config.ParseAndCheck(explicitBody)
+	if err != nil || len(errs) > 0 || explicitChecked.Services["identity"].MaxBodyBytes != 131072 {
+		t.Fatalf("explicit identity max_body_bytes override failed: errs=%v err=%v got=%+v", errs, err, explicitChecked)
 	}
 	if r := findRoute(t, idSvc, "GET", "/orgs/{organization}/membership"); r == nil || r.Upstream != "/nodes/{organization.id}/members/{member.id}" {
 		t.Fatalf("expected Layer A GET /membership -> /members/{member.id}, got %+v", r)
@@ -116,7 +130,7 @@ func TestBuiltinExpansionAndAuthzModes(t *testing.T) {
 	}{
 		{"GET", "/user", false},
 		{"DELETE", "/user", true},
-		{"GET", "/user/keys", false},
+		{"GET", "/user/keys", true},
 		{"POST", "/user/keys", true},
 		{"PATCH", "/user/keys/{key_id}", true},
 		{"DELETE", "/user/keys/{key_id}", true},
@@ -137,8 +151,48 @@ func TestBuiltinExpansionAndAuthzModes(t *testing.T) {
 			t.Fatalf("%s %s: require_jwt = %v, want %v", tc.method, tc.path, r.RequireJWT, tc.wantJWT)
 		}
 	}
-	if findRoute(t, idSvc, "POST", "/orgs/{organization}/roles") == nil || findRoute(t, idSvc, "GET", "/orgs/{organization}/permissions") == nil {
-		t.Fatal("expected custom role routes in built-in RBAC mode")
+	if r := findRoute(t, idSvc, "GET", "/user/memberships"); r == nil || r.Upstream != "/users/{user.id}/memberships" || r.RequireJWT {
+		t.Fatalf("expected GET /user/memberships -> /users/{user.id}/memberships, got %+v", r)
+	}
+	// Disabled custom_roles must omit custom-role mutation and /permissions routes.
+	for _, tc := range []struct{ method, path string }{
+		{"POST", "/orgs/{organization}/roles"},
+		{"PATCH", "/orgs/{organization}/roles/{role_id}"},
+		{"DELETE", "/orgs/{organization}/roles/{role_id}"},
+		{"GET", "/orgs/{organization}/permissions"},
+	} {
+		if findRoute(t, idSvc, tc.method, tc.path) != nil {
+			t.Fatalf("%s %s must be omitted when custom_roles is disabled", tc.method, tc.path)
+		}
+	}
+	if findRoute(t, idSvc, "GET", "/orgs/{organization}/roles") == nil || findRoute(t, idSvc, "GET", "/orgs/{organization}/roles/{role_id}") == nil {
+		t.Fatal("expected read-only GET /roles routes when custom_roles is disabled")
+	}
+	servedRBAC, err := config.ServedOf(checked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if servedRBAC.Gateway["authz_mode"] != config.AuthzModeRBAC || servedRBAC.Identity["authz_mode"] != config.AuthzModeRBAC {
+		t.Fatalf("expected authz_mode=%q in feeds, got gw=%v id=%v", config.AuthzModeRBAC, servedRBAC.Gateway["authz_mode"], servedRBAC.Identity["authz_mode"])
+	}
+
+	// Enabling custom_roles in RBAC mode mounts all 4 custom-role/permission routes.
+	crFlat := baseRBACFlat()
+	crFlat["custom_roles"] = true
+	crChecked, errs, err := config.ParseAndCheck(crFlat)
+	if err != nil || len(errs) > 0 {
+		t.Fatalf("expected valid RBAC+custom_roles config, got errs=%v err=%v", errs, err)
+	}
+	crID := crChecked.Services["identity"]
+	for _, tc := range []struct{ method, path string }{
+		{"POST", "/orgs/{organization}/roles"},
+		{"PATCH", "/orgs/{organization}/roles/{role_id}"},
+		{"DELETE", "/orgs/{organization}/roles/{role_id}"},
+		{"GET", "/orgs/{organization}/permissions"},
+	} {
+		if findRoute(t, crID, tc.method, tc.path) == nil {
+			t.Fatalf("expected %s %s when custom_roles is enabled", tc.method, tc.path)
+		}
 	}
 
 	// 2. Authorizer + roles (e.g. Cerbos with require_roles: true): Layer B kept, custom roles omitted, required_features emitted.
@@ -169,12 +223,22 @@ func TestBuiltinExpansionAndAuthzModes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if servedCerbos.Gateway["authz_mode"] != config.AuthzModeExternalWithRoles || servedCerbos.Identity["authz_mode"] != config.AuthzModeExternalWithRoles {
+		t.Fatalf("expected authz_mode=%q in hybrid feeds, got gw=%v id=%v", config.AuthzModeExternalWithRoles, servedCerbos.Gateway["authz_mode"], servedCerbos.Identity["authz_mode"])
+	}
+	// Hybrid mode roles must omit "permissions" rather than emitting fake [].
+	servedRoles := servedCerbos.Identity["roles"].(map[string]any)
+	for slug, rawRole := range servedRoles {
+		if _, hasPerms := rawRole.(map[string]any)["permissions"]; hasPerms {
+			t.Fatalf("hybrid role %q must omit permissions, got %+v", slug, rawRole)
+		}
+	}
 	authzObj := servedCerbos.Gateway["authorizer"].(map[string]any)
 	if authzObj["require_roles"] != true || authzObj["roles_property"] != "cerbos.roles" {
 		t.Fatalf("unexpected served authorizer: %+v", authzObj)
 	}
-	if rf, ok := servedCerbos.Gateway["required_features"].([]any); !ok || len(rf) != 1 || rf[0] != config.FeatureAuthorizerRequireRoles {
-		t.Fatalf("expected gateway required_features=[%s], got %+v", config.FeatureAuthorizerRequireRoles, servedCerbos.Gateway["required_features"])
+	if rf, ok := servedCerbos.Gateway["required_features"].([]any); !ok || len(rf) != 2 || rf[0] != config.FeatureAuthorizerRequireRoles || rf[1] != config.FeatureRouteRequireJWT {
+		t.Fatalf("expected gateway required_features=[%s %s], got %+v", config.FeatureAuthorizerRequireRoles, config.FeatureRouteRequireJWT, servedCerbos.Gateway["required_features"])
 	}
 	if rf, ok := servedCerbos.Identity["required_features"].([]any); !ok || len(rf) != 1 || rf[0] != config.FeatureAuthorizerRequireRoles {
 		t.Fatalf("expected identity required_features=[%s], got %+v", config.FeatureAuthorizerRequireRoles, servedCerbos.Identity["required_features"])
@@ -194,7 +258,17 @@ func TestBuiltinExpansionAndAuthzModes(t *testing.T) {
 	if err != nil || len(errs) > 0 {
 		t.Fatalf("expected valid authorizer-only config, got errs=%v err=%v", errs, err)
 	}
+	servedTopaz, err := config.ServedOf(tChecked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if servedTopaz.Gateway["authz_mode"] != config.AuthzModeExternal || servedTopaz.Identity["authz_mode"] != config.AuthzModeExternal {
+		t.Fatalf("expected authz_mode=%q in external feeds, got gw=%v id=%v", config.AuthzModeExternal, servedTopaz.Gateway["authz_mode"], servedTopaz.Identity["authz_mode"])
+	}
 	tID := tChecked.Services["identity"]
+	if findRoute(t, tID, "GET", "/user/memberships") == nil {
+		t.Fatal("Layer A GET /user/memberships must remain live in authorizer-only mode")
+	}
 	if findRoute(t, tID, "GET", "/orgs/{organization}/membership") == nil {
 		t.Fatal("Layer A GET /membership must remain live in authorizer-only mode")
 	}
@@ -523,12 +597,61 @@ func TestServicesFeedMergeAndParse(t *testing.T) {
 		t.Fatalf("expected any_member when colliding with specific perm, got %+v", anyRoute.Permissions)
 	}
 
-	// ParseServicesFeed rejects unknown fields and bad timeouts.
-	if _, err := config.ParseServicesFeed([]byte(`{"revision":1,"unknown":true,"services":{}}`)); err == nil {
-		t.Fatal("expected unknown field error")
+	// ParseServicesFeed ignores unknown additive fields for forward-compatible rolling upgrades,
+	// preserves required_features, and still rejects bad timeouts and trailing data.
+	additiveFeed, err := config.ParseServicesFeed([]byte(`{
+		"revision": 2,
+		"unknown_top_level": true,
+		"required_features": ["future_feature"],
+		"services": {
+			"api": {
+				"url": "http://api:3000",
+				"future_service_field": {"nested": 123},
+				"routes": [
+					{"method": "GET", "upstream": "/health", "scope": "public", "future_route_flag": true}
+				]
+			}
+		}
+	}`))
+	if err != nil {
+		t.Fatalf("ParseServicesFeed must ignore unknown fields: %v", err)
+	}
+	if additiveFeed.Revision != 2 || len(additiveFeed.RequiredFeatures) != 1 || additiveFeed.RequiredFeatures[0] != "future_feature" {
+		t.Fatalf("unexpected parsed services feed: %+v", additiveFeed)
+	}
+	if _, err := config.ParseServicesFeed([]byte(`{"revision":1,"services":{"api":{"url":"http://api:3000","timeouts":{"read":"bogus"}}}}`)); err == nil {
+		t.Fatal("expected bad timeout error")
+	}
+	if _, err := config.ParseServicesFeed([]byte(`{"revision":1,"services":{}}{"trailing":1}`)); err == nil {
+		t.Fatal("expected trailing data error")
 	}
 	if missing := config.CheckRequiredFeatures([]string{"future_v99", config.FeatureAuthorizerRequireRoles}, []string{config.FeatureAuthorizerRequireRoles}); len(missing) != 1 || missing[0] != "future_v99" {
 		t.Fatalf("unexpected missing features: %v", missing)
+	}
+}
+
+func TestNormalizeJSONBoundedWriter(t *testing.T) {
+	// 1. Oversized single string fails fast with ErrNormalizedJSONTooLarge.
+	bigStr := strings.Repeat("a", (16<<20)+1)
+	if _, _, err := config.NormalizeJSON(map[string]any{"big": bigStr}); !errors.Is(err, config.ErrNormalizedJSONTooLarge) {
+		t.Fatalf("expected ErrNormalizedJSONTooLarge for oversized string, got %v", err)
+	}
+
+	// 2. Shared-slice DAG expansion bomb (exponentially >16 MiB) aborts quickly with minimal memory.
+	lvl := any(strings.Repeat("x", 1024))
+	for range 8 {
+		arr := make([]any, 10)
+		for i := range arr {
+			arr[i] = lvl
+		}
+		lvl = arr
+	}
+	start := time.Now()
+	if _, _, err := config.NormalizeJSON(map[string]any{"bomb": lvl}); !errors.Is(err, config.ErrNormalizedJSONTooLarge) {
+		t.Fatalf("expected ErrNormalizedJSONTooLarge for DAG bomb, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("NormalizeJSON DAG bomb took too long: %v", elapsed)
 	}
 }
 
@@ -552,4 +675,716 @@ func TestExactKeyFirstClaims(t *testing.T) {
 	if v, ok := config.ClaimAt(claims, "a.b"); !ok || v != "flat-wins" {
 		t.Fatalf("exact top-level key must win over dot traversal, got %v %v", v, ok)
 	}
+}
+
+func TestRoleMarshalJSONOmitsNilPermissions(t *testing.T) {
+	// nil Permissions (hybrid mode) must omit "permissions".
+	hybrid := config.Role{BindableAt: []string{"organization"}}
+	raw, err := json.Marshal(hybrid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m["permissions"]; ok {
+		t.Fatalf("nil Permissions should omit key, got %s", string(raw))
+	}
+
+	// Non-nil empty Permissions slice marshals as [].
+	empty := config.Role{BindableAt: []string{"organization"}, Permissions: []string{}}
+	raw, err = json.Marshal(empty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m = nil
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	perms, ok := m["permissions"].([]any)
+	if !ok || len(perms) != 0 {
+		t.Fatalf("non-nil empty Permissions should marshal as [], got %s", string(raw))
+	}
+
+	// Non-empty Permissions marshals as list.
+	full := config.Role{BindableAt: []string{"organization"}, Permissions: []string{"*"}}
+	raw, err = json.Marshal(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m = nil
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	perms, ok = m["permissions"].([]any)
+	if !ok || len(perms) != 1 || perms[0] != "*" {
+		t.Fatalf("expected [*], got %s", string(raw))
+	}
+}
+
+func TestRolesPropertyFlatKeyCollision(t *testing.T) {
+	makeHybrid := func(prop string) map[string]any {
+		flat := baseRBACFlat()
+		for _, r := range flat["roles"].(map[string]any) {
+			delete(r.(map[string]any), "permissions")
+		}
+		flat["authorizer"] = map[string]any{
+			"mode":           "authzen",
+			"roles_property": prop,
+		}
+		return flat
+	}
+
+	for _, bad := range []string{"root_id", "member_type"} {
+		_, errs, err := config.ParseAndCheck(makeHybrid(bad))
+		if err != nil || len(errs) == 0 || !strings.Contains(config.JoinFieldErrors(errs), "reserved subject property") {
+			t.Fatalf("roles_property=%q should be rejected, got errs=%v err=%v", bad, errs, err)
+		}
+	}
+	// Flat keys with dot prefixes are NOT nested objects in AuthZEN subject.properties,
+	// so root_id.roles / member_type.x do NOT collide with root_id / member_type.
+	for _, good := range []string{"root_id.roles", "member_type.roles", "cerbos.roles", "roles"} {
+		_, errs, err := config.ParseAndCheck(makeHybrid(good))
+		if err != nil || len(errs) > 0 {
+			t.Fatalf("roles_property=%q should be accepted, got errs=%v err=%v", good, errs, err)
+		}
+	}
+}
+
+func TestPerRootCreatorRoleAndMultiRootScoping(t *testing.T) {
+	multiRoot := func() map[string]any {
+		return map[string]any{
+			"kinds": map[string]any{
+				"organization": map[string]any{
+					"path":            "/orgs/{organization}",
+					"list_permission": "organization:read",
+					"creator_role":    "org_admin",
+				},
+				"project": map[string]any{
+					"parent":          "organization",
+					"path":            "/projects/{project}",
+					"list_permission": "project:read",
+					"bind_creator":    false,
+				},
+				"workspace": map[string]any{
+					"path":            "/workspaces/{workspace}",
+					"list_permission": "workspace:read",
+					"creator_role":    "ws_owner",
+				},
+				"board": map[string]any{
+					"parent":          "workspace",
+					"path":            "/boards/{board}",
+					"list_permission": "board:read",
+				},
+			},
+			"roles": map[string]any{
+				// org_admin is NOT bindable at project (bind_creator=false) or workspace/board — must still pass!
+				"org_admin": map[string]any{
+					"bindable_at": []any{"organization"},
+					"permissions": []any{"*"},
+				},
+				"ws_owner": map[string]any{
+					"bindable_at": []any{"workspace", "board"},
+					"permissions": []any{"*"},
+				},
+			},
+			"identity": true,
+			"services": map[string]any{
+				"api": map[string]any{
+					"url": "http://api:3000",
+					"scopes": map[string]any{
+						"project": map[string]any{
+							"upstream_prefix": "/projects/{project.id}",
+							"routes": []any{
+								map[string]any{
+									"path":    "/tasks",
+									"methods": map[string]any{"GET": map[string]any{"permissions": "task:read"}},
+								},
+							},
+						},
+						"board": map[string]any{
+							"upstream_prefix": "/boards/{board.id}",
+							"routes": []any{
+								map[string]any{
+									"path":    "/cards",
+									"methods": map[string]any{"GET": map[string]any{"permissions": "card:read"}},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	// 1. Both roots define kinds.<root>.creator_role, top-level creator_role omitted,
+	//    and project has bind_creator: false so org_admin need not be bindable at project.
+	checked, errs, err := config.ParseAndCheck(multiRoot())
+	if err != nil || len(errs) > 0 {
+		t.Fatalf("expected valid multi-root config, got errs=%v err=%v", errs, err)
+	}
+	if got := checked.Config.CreatorRoleFor("organization"); got != "org_admin" {
+		t.Fatalf("CreatorRoleFor(organization) = %q, want org_admin", got)
+	}
+	if got := checked.Config.CreatorRoleFor("project"); got != "org_admin" {
+		t.Fatalf("CreatorRoleFor(project) = %q, want org_admin", got)
+	}
+	if got := checked.Config.CreatorRoleFor("board"); got != "ws_owner" {
+		t.Fatalf("CreatorRoleFor(board) = %q, want ws_owner", got)
+	}
+
+	// Served identity feed emits kinds.*.creator_role and scopes tree-specific permissions in permission_catalog.
+	served, err := config.ServedOf(checked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, hasTopCreator := served.Identity["creator_role"]; hasTopCreator {
+		t.Fatalf("top-level creator_role should be omitted when unset, got %v", served.Identity["creator_role"])
+	}
+	servedKinds := served.Identity["kinds"].(map[string]any)
+	if servedKinds["organization"].(map[string]any)["creator_role"] != "org_admin" {
+		t.Fatalf("expected organization.creator_role=org_admin, got %+v", servedKinds["organization"])
+	}
+	idFeats, _ := served.Identity["required_features"].([]any)
+	if !strings.Contains(strings.Join(toStrings(idFeats), ","), config.FeaturePerRootCreatorRole) {
+		t.Fatalf("expected identity required_features to include %s, got %+v", config.FeaturePerRootCreatorRole, idFeats)
+	}
+	gwFeats, _ := served.Gateway["required_features"].([]any)
+	if strings.Contains(strings.Join(toStrings(gwFeats), ","), config.FeaturePerRootCreatorRole) {
+		t.Fatalf("gateway required_features should not include %s, got %+v", config.FeaturePerRootCreatorRole, gwFeats)
+	}
+	// RootKindOf returns "" for unknown kinds instead of echoing the unknown name.
+	if got := checked.Config.RootKindOf("nonexistent"); got != "" {
+		t.Fatalf("RootKindOf(nonexistent) = %q, want empty", got)
+	}
+	if got := checked.Config.RootKindOf(""); got != "" {
+		t.Fatalf("RootKindOf(\"\") = %q, want empty", got)
+	}
+	if got := checked.Config.RootKindOf("board"); got != "workspace" {
+		t.Fatalf("RootKindOf(board) = %q, want workspace", got)
+	}
+	if got := checked.Config.RootKindOf("organization"); got != "organization" {
+		t.Fatalf("RootKindOf(organization) = %q, want organization", got)
+	}
+	catalog := served.Identity["permission_catalog"].(map[string]any)
+	taskBindable := catalog["task:read"].(map[string]any)["bindable_at"].([]any)
+	if len(taskBindable) != 2 || taskBindable[0] != "organization" || taskBindable[1] != "project" {
+		t.Fatalf("expected task:read scoped to org subtree, got %+v", taskBindable)
+	}
+	cardBindable := catalog["card:read"].(map[string]any)["bindable_at"].([]any)
+	if len(cardBindable) != 2 || cardBindable[0] != "board" || cardBindable[1] != "workspace" {
+		t.Fatalf("expected card:read scoped to workspace subtree, got %+v", cardBindable)
+	}
+
+	// 2. Fallback to top-level creator_role on roots without kinds.<root>.creator_role.
+	mixed := multiRoot()
+	delete(mixed["kinds"].(map[string]any)["organization"].(map[string]any), "creator_role")
+	mixed["creator_role"] = "org_admin"
+	mixedChecked, errs, err := config.ParseAndCheck(mixed)
+	if err != nil || len(errs) > 0 {
+		t.Fatalf("expected mixed fallback config to pass, got errs=%v err=%v", errs, err)
+	}
+	if got := mixedChecked.Config.CreatorRoleFor("organization"); got != "org_admin" {
+		t.Fatalf("fallback CreatorRoleFor(organization) = %q, want org_admin", got)
+	}
+	if got := mixedChecked.Config.CreatorRoleFor("workspace"); got != "ws_owner" {
+		t.Fatalf("override CreatorRoleFor(workspace) = %q, want ws_owner", got)
+	}
+
+	// 3. Reject creator_role on a non-root kind.
+	nonRoot := multiRoot()
+	nonRoot["kinds"].(map[string]any)["project"].(map[string]any)["creator_role"] = "org_admin"
+	_, errs, err = config.ParseAndCheck(nonRoot)
+	if err != nil || len(errs) == 0 || !strings.Contains(config.JoinFieldErrors(errs), "kinds.project.creator_role: creator_role can only be set on a root kind") {
+		t.Fatalf("expected non-root creator_role error, got errs=%v err=%v", errs, err)
+	}
+
+	// 4. Reject per-root creator_role when not bindable at a bind_creator=true child in its tree.
+	missingChild := multiRoot()
+	missingChild["roles"].(map[string]any)["ws_owner"].(map[string]any)["bindable_at"] = []any{"workspace"}
+	_, errs, err = config.ParseAndCheck(missingChild)
+	if err != nil || len(errs) == 0 || !strings.Contains(config.JoinFieldErrors(errs), "kinds.workspace.creator_role") || !strings.Contains(config.JoinFieldErrors(errs), "board") {
+		t.Fatalf("expected ws_owner bindable_at error mentioning board, got errs=%v err=%v", errs, err)
+	}
+
+	// 5. Reject kinds.<root>.creator_role in standalone external authorizer mode.
+	extOnly := baseRBACFlat()
+	delete(extOnly, "roles")
+	delete(extOnly, "creator_role")
+	delete(extOnly["kinds"].(map[string]any)["project"].(map[string]any), "bind_creator")
+	extOnly["kinds"].(map[string]any)["organization"].(map[string]any)["creator_role"] = "admin"
+	extOnly["authorizer"] = map[string]any{"mode": "authzen"}
+	_, errs, err = config.ParseAndCheck(extOnly)
+	if err != nil || len(errs) == 0 || !strings.Contains(config.JoinFieldErrors(errs), "kinds.organization.creator_role: cannot be set when authorizer is configured without roles") {
+		t.Fatalf("expected standalone authorizer creator_role error, got errs=%v err=%v", errs, err)
+	}
+}
+
+func TestUpstreamPrefixRootAvoidsDoubleSlash(t *testing.T) {
+	flat := baseRBACFlat()
+	flat["services"].(map[string]any)["api"].(map[string]any)["scopes"].(map[string]any)["public"] = map[string]any{
+		"upstream_prefix": "/",
+		"routes": []any{
+			map[string]any{"path": "/", "methods": []any{"GET"}},
+			map[string]any{"path": "/tasks", "methods": []any{"GET"}},
+		},
+	}
+	flat["services"].(map[string]any)["api"].(map[string]any)["scopes"].(map[string]any)["user"] = map[string]any{
+		"upstream_prefix": "/",
+		"routes": []any{
+			map[string]any{"path": "/profile", "methods": []any{"GET"}},
+		},
+	}
+
+	checked, errs, err := config.ParseAndCheck(flat)
+	if err != nil || len(errs) > 0 {
+		t.Fatalf("ParseAndCheck failed: errs=%v err=%v", errs, err)
+	}
+	apiSvc := checked.Services["api"]
+	for _, tc := range []struct {
+		method, path, wantUpstream string
+	}{
+		{"GET", "/", "/"},
+		{"GET", "/tasks", "/tasks"},
+		{"GET", "/profile", "/profile"},
+	} {
+		r := findRoute(t, apiSvc, tc.method, tc.path)
+		if r == nil {
+			t.Fatalf("missing route %s %s", tc.method, tc.path)
+		}
+		if r.Upstream != tc.wantUpstream {
+			t.Fatalf("%s %s: upstream = %q, want %q", tc.method, tc.path, r.Upstream, tc.wantUpstream)
+		}
+	}
+}
+
+func TestRequiredFeaturesExpansion(t *testing.T) {
+	// 1. No identity builtin, no require_jwt, no policy_claims, no authorizer.require_roles -> no required_features.
+	plain := baseRBACFlat()
+	delete(plain, "identity")
+	delete(plain, "audit")
+	checked, errs, err := config.ParseAndCheck(plain)
+	if err != nil || len(errs) > 0 {
+		t.Fatalf("plain ParseAndCheck failed: errs=%v err=%v", errs, err)
+	}
+	served, err := config.ServedOf(checked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := served.Gateway["required_features"]; ok {
+		t.Fatalf("plain gateway should omit required_features, got %v", served.Gateway["required_features"])
+	}
+	if _, ok := served.Identity["required_features"]; ok {
+		t.Fatalf("plain identity should omit required_features, got %v", served.Identity["required_features"])
+	}
+	if _, ok := served.Services["required_features"]; ok {
+		t.Fatalf("plain services should omit required_features, got %v", served.Services["required_features"])
+	}
+
+	// 2. User route with require_jwt: true emits route_require_jwt on gateway only (not identity or services).
+	withJWT := baseRBACFlat()
+	delete(withJWT, "identity")
+	delete(withJWT, "audit")
+	withJWT["services"].(map[string]any)["api"].(map[string]any)["scopes"].(map[string]any)["project"].(map[string]any)["routes"].([]any)[0].(map[string]any)["methods"].(map[string]any)["POST"].(map[string]any)["require_jwt"] = true
+	checkedJWT, errs, err := config.ParseAndCheck(withJWT)
+	if err != nil || len(errs) > 0 {
+		t.Fatalf("withJWT ParseAndCheck failed: errs=%v err=%v", errs, err)
+	}
+	servedJWT, err := config.ServedOf(checkedJWT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rf, ok := servedJWT.Gateway["required_features"].([]any); !ok || len(rf) != 1 || rf[0] != config.FeatureRouteRequireJWT {
+		t.Fatalf("gateway required_features = %+v, want [%s]", servedJWT.Gateway["required_features"], config.FeatureRouteRequireJWT)
+	}
+	if _, ok := servedJWT.Identity["required_features"]; ok {
+		t.Fatalf("identity should not emit route_require_jwt, got %+v", servedJWT.Identity["required_features"])
+	}
+	if _, ok := servedJWT.Services["required_features"]; ok {
+		t.Fatalf("services should not emit route_require_jwt, got %+v", servedJWT.Services["required_features"])
+	}
+
+	// 3. policy_claims emits policy_claims on BOTH gateway and identity, never on /internal/services.
+	withClaims := baseRBACFlat()
+	delete(withClaims, "identity")
+	delete(withClaims, "audit")
+	withClaims["policy_claims"] = []any{"amr", "idp_connection"}
+	checkedClaims, errs, err := config.ParseAndCheck(withClaims)
+	if err != nil || len(errs) > 0 {
+		t.Fatalf("withClaims ParseAndCheck failed: errs=%v err=%v", errs, err)
+	}
+	servedClaims, err := config.ServedOf(checkedClaims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rf, ok := servedClaims.Gateway["required_features"].([]any); !ok || len(rf) != 1 || rf[0] != config.FeaturePolicyClaims {
+		t.Fatalf("gateway required_features = %+v, want [%s]", servedClaims.Gateway["required_features"], config.FeaturePolicyClaims)
+	}
+	if rf, ok := servedClaims.Identity["required_features"].([]any); !ok || len(rf) != 1 || rf[0] != config.FeaturePolicyClaims {
+		t.Fatalf("identity required_features = %+v, want [%s]", servedClaims.Identity["required_features"], config.FeaturePolicyClaims)
+	}
+	if _, ok := servedClaims.Services["required_features"]; ok {
+		t.Fatalf("services should not emit policy_claims, got %+v", servedClaims.Services["required_features"])
+	}
+
+	// 4. All three features enabled together emit sorted slices cleanly.
+	allThree := baseRBACFlat()
+	allThree["policy_claims"] = []any{"amr"}
+	allThree["authorizer"] = map[string]any{
+		"mode":           "authzen",
+		"roles_property": "roles",
+		"require_roles":  true,
+	}
+	for _, r := range allThree["roles"].(map[string]any) {
+		delete(r.(map[string]any), "permissions")
+	}
+	checkedAll, errs, err := config.ParseAndCheck(allThree)
+	if err != nil || len(errs) > 0 {
+		t.Fatalf("allThree ParseAndCheck failed: errs=%v err=%v", errs, err)
+	}
+	servedAll, err := config.ServedOf(checkedAll)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rf, ok := servedAll.Gateway["required_features"].([]any); !ok || len(rf) != 3 ||
+		rf[0] != config.FeatureAuthorizerRequireRoles || rf[1] != config.FeaturePolicyClaims || rf[2] != config.FeatureRouteRequireJWT {
+		t.Fatalf("gateway required_features = %+v, want all 3 sorted", servedAll.Gateway["required_features"])
+	}
+	if rf, ok := servedAll.Identity["required_features"].([]any); !ok || len(rf) != 2 ||
+		rf[0] != config.FeatureAuthorizerRequireRoles || rf[1] != config.FeaturePolicyClaims {
+		t.Fatalf("identity required_features = %+v, want 2 sorted", servedAll.Identity["required_features"])
+	}
+	if _, ok := servedAll.Services["required_features"]; ok {
+		t.Fatalf("services should omit customer-only features, got %+v", servedAll.Services["required_features"])
+	}
+}
+
+func TestUserRoutePermissionsAndOverrides(t *testing.T) {
+	// 1. Custom user routes with route-level and per-verb permissions, plus built-in overrides.
+	flat := baseRBACFlat()
+	flat["identity"] = map[string]any{
+		"overrides": map[string]any{
+			"GET /user":             map[string]any{"permissions": "user:read"},
+			"GET /user/memberships": map[string]any{"permissions": []any{"user:memberships:read", "bot:use"}},
+			// Overriding require_jwt: false alongside permissions on a default require_jwt route is valid.
+			"DELETE /user": map[string]any{"require_jwt": false, "permissions": "user:delete"},
+		},
+	}
+	flat["services"].(map[string]any)["api"].(map[string]any)["scopes"].(map[string]any)["user"] = map[string]any{
+		"path_prefix":     "/user/api",
+		"upstream_prefix": "/users/{user.id}/api",
+		"routes": []any{
+			map[string]any{
+				"path":        "/notes",
+				"permissions": "personal:notes:read",
+				"methods": map[string]any{
+					"GET":  nil,
+					"POST": map[string]any{"permissions": []any{"personal:notes:write", "bot:write"}},
+				},
+			},
+			map[string]any{
+				"path":    "/unscoped",
+				"methods": []any{"GET"},
+			},
+		},
+	}
+
+	checked, errs, err := config.ParseAndCheck(flat)
+	if err != nil || len(errs) > 0 {
+		t.Fatalf("expected valid user-route permissions config, got errs=%v err=%v", errs, err)
+	}
+	apiSvc := checked.Services["api"]
+	if r := findRoute(t, apiSvc, "GET", "/user/api/notes"); r == nil || r.Permissions == nil || r.Permissions.String() != "personal:notes:read" || r.Upstream != "/users/{user.id}/api/notes" {
+		t.Fatalf("unexpected GET /user/api/notes: %+v", r)
+	}
+	if r := findRoute(t, apiSvc, "POST", "/user/api/notes"); r == nil || r.Permissions == nil || r.Permissions.String() != "personal:notes:write, bot:write" {
+		t.Fatalf("unexpected POST /user/api/notes: %+v", r)
+	}
+	if r := findRoute(t, apiSvc, "GET", "/user/api/unscoped"); r == nil || r.Permissions != nil {
+		t.Fatalf("unexpected GET /user/api/unscoped: %+v", r)
+	}
+	idSvc := checked.Services["identity"]
+	if r := findRoute(t, idSvc, "GET", "/user"); r == nil || r.Permissions == nil || r.Permissions.String() != "user:read" {
+		t.Fatalf("unexpected GET /user override: %+v", r)
+	}
+	if r := findRoute(t, idSvc, "GET", "/user/memberships"); r == nil || r.Permissions == nil || r.Permissions.String() != "user:memberships:read, bot:use" {
+		t.Fatalf("unexpected GET /user/memberships override: %+v", r)
+	}
+	if r := findRoute(t, idSvc, "DELETE", "/user"); r == nil || r.RequireJWT || r.Permissions == nil || r.Permissions.String() != "user:delete" {
+		t.Fatalf("unexpected DELETE /user override: %+v", r)
+	}
+
+	served, err := config.ServedOf(checked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Gateway & identity feeds emit user_route_permissions; services feed omits it.
+	gwFeats, _ := served.Gateway["required_features"].([]any)
+	if !strings.Contains(strings.Join(toStrings(gwFeats), ","), config.FeatureUserRoutePermissions) {
+		t.Fatalf("expected gateway required_features to contain %s, got %+v", config.FeatureUserRoutePermissions, gwFeats)
+	}
+	idFeats, _ := served.Identity["required_features"].([]any)
+	if !strings.Contains(strings.Join(toStrings(idFeats), ","), config.FeatureUserRoutePermissions) {
+		t.Fatalf("expected identity required_features to contain %s, got %+v", config.FeatureUserRoutePermissions, idFeats)
+	}
+	if _, ok := served.Services["required_features"]; ok {
+		t.Fatalf("services feed should omit required_features, got %+v", served.Services["required_features"])
+	}
+	// User-only permissions must NOT pollute root custom-role permission_catalog.
+	catalog := served.Identity["permission_catalog"].(map[string]any)
+	for _, userOnly := range []string{"personal:notes:read", "personal:notes:write", "user:read", "user:memberships:read"} {
+		if _, leaked := catalog[userOnly]; leaked {
+			t.Fatalf("user-only permission %q must not enter root permission_catalog", userOnly)
+		}
+	}
+
+	// 2. Reject any_member on user routes (custom and built-in override).
+	badAnyMember := baseRBACFlat()
+	badAnyMember["services"].(map[string]any)["api"].(map[string]any)["scopes"].(map[string]any)["user"] = map[string]any{
+		"routes": []any{
+			map[string]any{"path": "/user/me", "methods": map[string]any{"GET": map[string]any{"permissions": "any_member"}}},
+		},
+	}
+	if _, errs, err := config.ParseAndCheck(badAnyMember); err != nil || len(errs) == 0 || !strings.Contains(config.JoinFieldErrors(errs), "any_member is only valid in a kind scope") {
+		t.Fatalf("expected any_member rejection on user route, got errs=%v err=%v", errs, err)
+	}
+
+	badOvAny := baseRBACFlat()
+	badOvAny["identity"] = map[string]any{
+		"overrides": map[string]any{
+			"GET /user": map[string]any{"permissions": "any_member"},
+		},
+	}
+	if _, errs, err := config.ParseAndCheck(badOvAny); err != nil || len(errs) == 0 || !strings.Contains(config.JoinFieldErrors(errs), "any_member is only valid in a kind scope") {
+		t.Fatalf("expected any_member rejection on built-in user override, got errs=%v err=%v", errs, err)
+	}
+
+	// 3. Reject permissions + require_jwt: true on user routes (custom and built-in override).
+	badReqJWT := baseRBACFlat()
+	badReqJWT["services"].(map[string]any)["api"].(map[string]any)["scopes"].(map[string]any)["user"] = map[string]any{
+		"routes": []any{
+			map[string]any{
+				"path":        "/user/secret",
+				"permissions": "user:secret",
+				"require_jwt": true,
+				"methods":     []any{"POST"},
+			},
+		},
+	}
+	if _, errs, err := config.ParseAndCheck(badReqJWT); err != nil || len(errs) == 0 || !strings.Contains(config.JoinFieldErrors(errs), "cannot be combined with require_jwt: true") {
+		t.Fatalf("expected require_jwt + permissions rejection on user route, got errs=%v err=%v", errs, err)
+	}
+
+	badOvJWT := baseRBACFlat()
+	badOvJWT["identity"] = map[string]any{
+		"overrides": map[string]any{
+			"DELETE /user": map[string]any{"permissions": "user:delete"},
+		},
+	}
+	if _, errs, err := config.ParseAndCheck(badOvJWT); err != nil || len(errs) == 0 || !strings.Contains(config.JoinFieldErrors(errs), "cannot be combined with require_jwt: true") {
+		t.Fatalf("expected require_jwt + permissions rejection on built-in user override, got errs=%v err=%v", errs, err)
+	}
+
+	// 4. Public routes still reject permissions.
+	badPublic := baseRBACFlat()
+	badPublic["services"].(map[string]any)["api"].(map[string]any)["scopes"].(map[string]any)["public"] = map[string]any{
+		"routes": []any{
+			map[string]any{"path": "/health", "permissions": "health:read", "methods": []any{"GET"}},
+		},
+	}
+	if _, errs, err := config.ParseAndCheck(badPublic); err != nil || len(errs) == 0 || !strings.Contains(config.JoinFieldErrors(errs), "a public route takes no permissions") {
+		t.Fatalf("expected public permissions rejection, got errs=%v err=%v", errs, err)
+	}
+}
+
+func TestScopePathPrefix(t *testing.T) {
+	// 1. Valid path_prefix across user, public, and kind scopes (with "/" route, explicit upstream, and wrap precedence).
+	flat := baseRBACFlat()
+	scopes := flat["services"].(map[string]any)["api"].(map[string]any)["scopes"].(map[string]any)
+	scopes["user"] = map[string]any{
+		"path_prefix":     "/user/api",
+		"upstream_prefix": "/users/{user.id}/api",
+		"routes": []any{
+			map[string]any{"path": "/", "methods": []any{"GET"}},
+			map[string]any{"path": "/people/{person_id}", "methods": []any{"GET"}},
+			map[string]any{"path": "/custom", "upstream": "/users/{user.id}/override", "methods": []any{"POST"}},
+		},
+	}
+	scopes["public"] = map[string]any{
+		"path_prefix": "/api/v1",
+		"routes": []any{
+			map[string]any{"path": "/", "methods": []any{"GET"}},
+			map[string]any{"path": "/health", "methods": []any{"GET"}},
+		},
+	}
+	scopes["project"] = map[string]any{
+		"path_prefix":     "/billing",
+		"upstream_prefix": "/projects/{project.id}",
+		"routes": []any{
+			map[string]any{"path": "/", "methods": map[string]any{"GET": map[string]any{"permissions": "project:read"}}},
+			map[string]any{"path": "/invoices", "methods": map[string]any{"GET": map[string]any{"permissions": "project:read"}}},
+		},
+	}
+	scopes["organization"] = map[string]any{
+		"path_prefix":     "/",
+		"upstream_prefix": "/orgs/{organization.id}",
+		"routes": []any{
+			map[string]any{"path": "/summary", "methods": map[string]any{"GET": map[string]any{"permissions": "organization:read"}}},
+		},
+	}
+
+	checked, errs, err := config.ParseAndCheck(flat)
+	if err != nil || len(errs) > 0 {
+		t.Fatalf("expected valid path_prefix config, got errs=%v err=%v", errs, err)
+	}
+	apiSvc := checked.Services["api"]
+	for _, tc := range []struct {
+		method, path, wantUpstream string
+	}{
+		{"GET", "/user/api", "/users/{user.id}/api"},
+		{"GET", "/user/api/people/{person_id}", "/users/{user.id}/api/people/{person_id}"},
+		{"POST", "/user/api/custom", "/users/{user.id}/override"},
+		{"GET", "/api/v1", "/"},
+		{"GET", "/api/v1/health", "/health"},
+		{"GET", "/orgs/{organization}/projects/{project}/billing", "/projects/{project.id}"},
+		{"GET", "/orgs/{organization}/projects/{project}/billing/invoices", "/projects/{project.id}/invoices"},
+		{"GET", "/orgs/{organization}/summary", "/orgs/{organization.id}/summary"},
+	} {
+		r := findRoute(t, apiSvc, tc.method, tc.path)
+		if r == nil {
+			t.Fatalf("missing route %s %s", tc.method, tc.path)
+		}
+		if r.Upstream != tc.wantUpstream {
+			t.Fatalf("%s %s: upstream = %q, want %q", tc.method, tc.path, r.Upstream, tc.wantUpstream)
+		}
+	}
+
+	// 2. Reject {params}, trailing slash, uppercase, and dot segments in path_prefix.
+	for _, badPrefix := range []string{"/user/{uid}", "/user/api/", "/User/api", "/user/../api", "/user//api"} {
+		bad := baseRBACFlat()
+		bad["services"].(map[string]any)["api"].(map[string]any)["scopes"].(map[string]any)["user"] = map[string]any{
+			"path_prefix":     badPrefix,
+			"upstream_prefix": "/users/{user.id}",
+			"routes": []any{
+				map[string]any{"path": "/notes", "methods": []any{"GET"}},
+			},
+		}
+		if _, errs, err := config.ParseAndCheck(bad); err != nil || len(errs) == 0 {
+			t.Fatalf("path_prefix %q should be rejected, got errs=%v err=%v", badPrefix, errs, err)
+		}
+	}
+
+	// 3. Child collection shadowing catches kind path_prefix + route.path under child collection.
+	shadow := baseRBACFlat()
+	shadow["services"].(map[string]any)["api"].(map[string]any)["scopes"].(map[string]any)["organization"] = map[string]any{
+		"path_prefix":     "/projects",
+		"upstream_prefix": "/orgs/{organization.id}",
+		"routes": []any{
+			map[string]any{"path": "/archived", "methods": map[string]any{"GET": map[string]any{"permissions": "organization:read"}}},
+		},
+	}
+	if _, errs, err := config.ParseAndCheck(shadow); err != nil || len(errs) == 0 || !strings.Contains(config.JoinFieldErrors(errs), "would be shadowed") {
+		t.Fatalf("expected child collection shadowing error with path_prefix, got errs=%v err=%v", errs, err)
+	}
+
+	// 4. Per-route path_prefix override (`""` opt-out to wrap built-in routes, or custom prefix).
+	override := baseRBACFlat()
+	override["identity"] = true
+	ovScopes := override["services"].(map[string]any)["api"].(map[string]any)["scopes"].(map[string]any)
+	ovScopes["user"] = map[string]any{
+		"path_prefix":     "/user/api",
+		"upstream_prefix": "/users/{user.id}/api",
+		"routes": []any{
+			map[string]any{"path": "/notes", "methods": []any{"GET"}},
+			map[string]any{"path_prefix": "", "path": "/orgs", "upstream": "/users/{user.id}/orgs", "methods": []any{"POST"}},
+			map[string]any{"path_prefix": "/v2/user", "path": "/profile", "methods": []any{"GET"}},
+		},
+	}
+	ovScopes["organization"] = map[string]any{
+		"path_prefix":     "/api",
+		"upstream_prefix": "/orgs/{organization.id}",
+		"routes": []any{
+			map[string]any{"path": "/summary", "methods": map[string]any{"GET": map[string]any{"permissions": "organization:read"}}},
+			map[string]any{"path_prefix": "", "path": "/", "methods": map[string]any{"DELETE": map[string]any{"permissions": "organization:delete"}}},
+		},
+	}
+	ovChecked, ovErrs, ovErr := config.ParseAndCheck(override)
+	if ovErr != nil || len(ovErrs) > 0 {
+		t.Fatalf("expected valid per-route path_prefix override, got errs=%v err=%v", ovErrs, ovErr)
+	}
+	ovAPI := ovChecked.Services["api"]
+	if r := findRoute(t, ovAPI, "GET", "/user/api/notes"); r == nil {
+		t.Fatalf("missing inherited user route /user/api/notes")
+	}
+	if r := findRoute(t, ovAPI, "POST", "/orgs"); r == nil {
+		t.Fatalf("missing opted-out wrapped route POST /orgs")
+	}
+	if findRoute(t, ovChecked.Services["identity"], "POST", "/orgs") != nil {
+		t.Fatalf("POST /orgs should be wrapped by api and omitted from built-in identity")
+	}
+	if r := findRoute(t, ovAPI, "GET", "/v2/user/profile"); r == nil || r.Upstream != "/users/{user.id}/api/profile" {
+		t.Fatalf("unexpected custom route path_prefix expansion: %+v", r)
+	}
+	if r := findRoute(t, ovAPI, "DELETE", "/orgs/{organization}"); r == nil {
+		t.Fatalf("missing opted-out kind wrapped route DELETE /orgs/{organization}")
+	}
+	if findRoute(t, ovChecked.Services["identity"], "DELETE", "/orgs/{organization}") != nil {
+		t.Fatalf("DELETE /orgs/{organization} should be wrapped by api and omitted from built-in identity")
+	}
+	// Built-in GET /user/keys defaults to require_jwt: true.
+	if r := findRoute(t, ovChecked.Services["identity"], "GET", "/user/keys"); r == nil || !r.RequireJWT {
+		t.Fatalf("expected built-in GET /user/keys to set require_jwt: true, got %+v", r)
+	}
+	// GET /internal/services emits user_param for user routes carrying {user.id}.
+	ovServed, err := config.ServedOf(ovChecked)
+	if err != nil {
+		t.Fatalf("ServedOf failed: %v", err)
+	}
+	svcsMap := ovServed.Services["services"].(map[string]any)
+	apiEntry := svcsMap["api"].(map[string]any)
+	var sawUserParam bool
+	for _, rawRoute := range apiEntry["routes"].([]any) {
+		rm := rawRoute.(map[string]any)
+		if rm["scope"] == "user" && rm["upstream"] == "/users/{user.id}/api/notes" {
+			if rm["user_param"] != "user.id" {
+				t.Fatalf("expected user_param=user.id on user catalog route, got %+v", rm)
+			}
+			sawUserParam = true
+		}
+	}
+	if !sawUserParam {
+		t.Fatalf("did not find user catalog route in GET /internal/services")
+	}
+
+	// 5. Invalid scope path_prefix is still rejected even if every route opts out, and invalid route path_prefix is rejected.
+	badScopeOverride := baseRBACFlat()
+	badScopeOverride["services"].(map[string]any)["api"].(map[string]any)["scopes"].(map[string]any)["user"] = map[string]any{
+		"path_prefix": "/bad/{uid}",
+		"routes": []any{
+			map[string]any{"path_prefix": "", "path": "/notes", "methods": []any{"GET"}},
+		},
+	}
+	if _, errs, err := config.ParseAndCheck(badScopeOverride); err != nil || len(errs) == 0 {
+		t.Fatalf("expected invalid scope path_prefix to be rejected even when route opts out")
+	}
+	badRouteOverride := baseRBACFlat()
+	badRouteOverride["services"].(map[string]any)["api"].(map[string]any)["scopes"].(map[string]any)["user"] = map[string]any{
+		"routes": []any{
+			map[string]any{"path_prefix": "/bad/{uid}", "path": "/notes", "methods": []any{"GET"}},
+		},
+	}
+	if _, errs, err := config.ParseAndCheck(badRouteOverride); err != nil || len(errs) == 0 {
+		t.Fatalf("expected invalid route path_prefix to be rejected")
+	}
+}
+
+func toStrings(items []any) []string {
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if s, ok := item.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
 }

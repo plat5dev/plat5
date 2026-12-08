@@ -29,6 +29,15 @@ fn main() {
         }
     }
 
+    // Docker Compose passes `SSL_CERT_FILE: ${SSL_CERT_FILE:-}` as an empty string
+    // when unset; clear empty/whitespace values before any worker threads or TLS
+    // initialization so rustls-native-certs falls back to the OS CA store.
+    if std::env::var_os("SSL_CERT_FILE")
+        .is_some_and(|v| v.to_str().is_some_and(|s| s.trim().is_empty()))
+    {
+        std::env::remove_var("SSL_CERT_FILE");
+    }
+
     gateway::net::install_rustls_provider();
 
     let telemetry_guard = telemetry::init_telemetry().unwrap_or_else(|err| {
@@ -72,7 +81,8 @@ fn main() {
     let mut my_server = Server::new(Some(opt)).unwrap();
     my_server.bootstrap();
 
-    let jwt_validators = auth::MultiIssuerValidator::new(cfg.issuers.clone());
+    let jwt_validators =
+        auth::MultiIssuerValidator::with_max_stale_ttl(cfg.issuers.clone(), cfg.jwks_max_stale_ttl);
     jwt_validators.spawn_refresh_loops(rt.handle(), shutdown_rx.clone());
 
     let limiter = if let Some(ref url) = cfg.valkey_url {

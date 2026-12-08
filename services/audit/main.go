@@ -1,10 +1,10 @@
 // Command audit stores Plat5's customer and user audit logs and serves them back.
 // Contract: docs/concepts/audit.md, docs/internals/audit-storage.md.
 //
-//	audit migrate     as the schema owner: migrations, then the writer's grants
-//	audit serve       as the writer: the internal write/export API and read routes
-//	audit prune       as the schema owner: detach/drop monthly partitions older than cutoff
-//	audit healthcheck probe http://127.0.0.1:$INTERNAL_PORT/health/live
+//	audit migrate                       as the schema owner: migrations, then the writer's grants
+//	audit serve                         as the writer: the internal write/export API and read routes
+//	audit prune                         as the schema owner: detach/drop monthly partitions older than cutoff
+//	audit healthcheck [--live|--ready]  probe http://127.0.0.1:$INTERNAL_PORT/health/ready (default) or /health/live
 package main
 
 import (
@@ -72,11 +72,9 @@ func run(cmd string, args []string) error {
 
 	switch cmd {
 	case "healthcheck":
-		path := "/health/ready"
-		if len(args) == 1 && (args[0] == "--live" || args[0] == "/health/live") {
-			path = "/health/live"
-		} else if len(args) > 0 && (len(args) != 1 || (args[0] != "--ready" && args[0] != "/health/ready")) {
-			return fmt.Errorf("unexpected arguments: %v", args)
+		path, err := healthcheck.ParseArgs(args)
+		if err != nil {
+			return err
 		}
 		port, err := strconv.Atoi(cfg.InternalPort)
 		if err != nil {
@@ -95,7 +93,7 @@ func run(cmd string, args []string) error {
 			return fmt.Errorf("unexpected arguments: %v", fs.Args())
 		}
 		logger := svctelem.NewLogger(os.Stdout, slog.LevelInfo)
-		pool, err := db.Connect(ctx, cfg.DatabaseURL)
+		pool, err := db.ConnectForMigration(ctx, cfg.DatabaseURL, "audit-migrate")
 		if err != nil {
 			return fmt.Errorf("failed to connect to postgres: %w", err)
 		}
@@ -123,7 +121,7 @@ func run(cmd string, args []string) error {
 			return err
 		}
 		logger := svctelem.NewLogger(os.Stdout, slog.LevelInfo)
-		pool, err := db.Connect(ctx, cfg.DatabaseURL)
+		pool, err := db.ConnectForMigration(ctx, cfg.DatabaseURL, "audit-prune")
 		if err != nil {
 			return fmt.Errorf("failed to connect to postgres: %w", err)
 		}
@@ -185,14 +183,15 @@ func serve(runCtx context.Context, stop context.CancelFunc, cfg config.Config) e
 	var verifier *signing.Verifier
 	if len(cfg.GatewaySigningKeys) > 0 || len(cfg.OperatorSigningKeys) > 0 {
 		verifier = signing.NewVerifier(signing.VerifierConfig{
-			CustomerKeys:      cfg.GatewaySigningKeys,
-			OperatorKeys:      cfg.OperatorSigningKeys,
-			RequireBodyDigest: true,
+			CustomerKeys:        cfg.GatewaySigningKeys,
+			OperatorKeys:        cfg.OperatorSigningKeys,
+			ExpectedAuthorities: cfg.UpstreamSigningAuthorities,
+			RequireBodyDigest:   true,
 		})
 	}
 
 	var draining atomic.Bool
-	app := newPublicApp(telem, handler, verifier)
+	app := newPublicApp(telem, handler, verifier, cfg.RequireUpstreamSignature)
 	internalApp := newInternalApp(telem, pool, handler, &draining)
 
 	baseLogger.Info("starting audit server",
@@ -279,14 +278,14 @@ func serve(runCtx context.Context, stop context.CancelFunc, cfg config.Config) e
 	return listenErr
 }
 
-func newPublicApp(telem *svctelem.Telemetry, handler *events.Handler, verifier *signing.Verifier) *fiber.App {
+func newPublicApp(telem *svctelem.Telemetry, handler *events.Handler, verifier *signing.Verifier, requireSignature bool) *fiber.App {
 	app := fiber.New(fiber.Config{
 		AppName:      "audit",
-		BodyLimit:    httpx.MaxBodyBytes,
+		BodyLimit:    httpx.PublicMaxBodyBytes,
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 30 * time.Second,
 		IdleTimeout:  120 * time.Second,
-		ErrorHandler: fibererr.Handler(httpx.MaxBodyBytes),
+		ErrorHandler: fibererr.Handler(httpx.PublicMaxBodyBytes),
 	})
 	app.Use(recover.New())
 	app.Use(middleware.SecurityHeaders())
@@ -298,7 +297,9 @@ func newPublicApp(telem *svctelem.Telemetry, handler *events.Handler, verifier *
 	))
 	app.Use(middleware.RequestLogger(telem))
 	if verifier != nil && verifier.Enabled() {
-		app.Use(fibersig.Middleware(verifier, nil))
+		app.Use(fibersig.MiddlewareWithConfig(verifier, fibersig.Config{
+			RequireSignature: requireSignature,
+		}))
 	}
 
 	handler.MountPublic(app)

@@ -28,7 +28,8 @@ const (
 
 	minInviteExpiry = 60 * time.Second
 	maxInviteExpiry = 30 * 24 * time.Hour
-	maxInviteGrants = 50
+	// Aligned with gateway MAX_NAMED_NODES (32): [root.ID, grants...] <= 32.
+	maxInviteGrants = 31
 )
 
 // DefaultInviteExpiry is how long a token works when expires_in is omitted.
@@ -333,12 +334,22 @@ func (s *Store) ExpireInvites(ctx context.Context) (int, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "expire_invites", dbx.DefaultTimeout)
 	defer cancel()
 	defer op.End()
-	tag, err := s.pool.Exec(ctx, `UPDATE invites SET status = 'expired' WHERE status = 'active' AND expires_at <= $1`, s.now().UTC())
+	var (
+		rowsAffected int64
+		err          error
+	)
+	if s.customClock {
+		tag, execErr := s.pool.Exec(ctx, `UPDATE invites SET status = 'expired' WHERE status = 'active' AND expires_at <= $1`, s.now().UTC())
+		rowsAffected, err = tag.RowsAffected(), execErr
+	} else {
+		tag, execErr := s.pool.Exec(ctx, `UPDATE invites SET status = 'expired' WHERE status = 'active' AND expires_at <= now()`)
+		rowsAffected, err = tag.RowsAffected(), execErr
+	}
 	if err != nil {
 		return 0, op.Fail(err)
 	}
 	op.OK("ok")
-	return int(tag.RowsAffected()), nil
+	return int(rowsAffected), nil
 }
 
 // Redeemed is what a redeem did: the member in the invite's tree, and the
@@ -362,6 +373,11 @@ func (s *Store) Redeem(ctx context.Context, snap *feed.Snapshot, userID, token s
 	defer cancel()
 	defer op.End()
 
+	credScope := access.CredentialScopeFromContext(ctx)
+	if credScope.RootsRestricted && len(credScope.AllowedRoots) == 0 {
+		return nil, op.Expected("forbidden", ErrForbidden)
+	}
+
 	u, err := s.user(ctx, s.pool, userID)
 	if err != nil {
 		return nil, op.Reject(err, ErrNotFound)
@@ -380,6 +396,9 @@ func (s *Store) Redeem(ctx context.Context, snap *feed.Snapshot, userID, token s
 	}
 	if err != nil {
 		return nil, op.Fail(err)
+	}
+	if !credScope.AllowsRoot(rootID) {
+		return nil, op.Expected("forbidden", ErrForbidden)
 	}
 
 	w, err := s.begin(ctx)
@@ -458,6 +477,10 @@ func (s *Store) Redeem(ctx context.Context, snap *feed.Snapshot, userID, token s
 				return nil, op.Fail(err)
 			}
 			liveGrants = append(liveGrants, g)
+		}
+		if (inv.Role == nil || *inv.Role == "") && len(inv.Grants) > 0 && len(liveGrants) == 0 {
+			return nil, op.Expected("targets deleted", errors.InviteNotRedeemableError(
+				"All target nodes for this invite have been deleted.", "targets_deleted"))
 		}
 	}
 

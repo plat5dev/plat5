@@ -1,9 +1,9 @@
 // Command control-plane validates, plans, stores, and serves Plat5 deployment
 // configurations across gateway, identity, and operator consumers.
 //
-//	control-plane migrate [--strict]  as the schema owner: migrations, then APP_ROLE grants
-//	control-plane serve               as the app role: Admin API (PORT) and internal feeds (INTERNAL_PORT)
-//	control-plane healthcheck         loopback /health/live probe for distroless containers
+//	control-plane migrate [--strict]            as the schema owner: migrations, then APP_ROLE grants
+//	control-plane serve                         as the app role: Admin API (PORT) and internal feeds (INTERNAL_PORT)
+//	control-plane healthcheck [--live|--ready]  loopback /health/ready (default) or /health/live probe for distroless containers
 package main
 
 import (
@@ -60,11 +60,9 @@ func main() {
 		if err != nil {
 			log.Fatalf("control-plane healthcheck: %v", err)
 		}
-		path := "/health/ready"
-		if len(args) == 1 && (args[0] == "--live" || args[0] == "/health/live") {
-			path = "/health/live"
-		} else if len(args) > 0 && args[0] != "--ready" && args[0] != "/health/ready" {
-			log.Fatalf("control-plane healthcheck: unexpected arguments %v", args)
+		path, err := healthcheck.ParseArgs(args)
+		if err != nil {
+			log.Fatalf("control-plane healthcheck: %v", err)
 		}
 		if err := healthcheck.Run(port, path); err != nil {
 			log.Fatalf("control-plane healthcheck: %v", err)
@@ -102,7 +100,7 @@ func runMigrate(args []string) error {
 		appRole = db.DefaultAppRole
 	}
 
-	pool, err := db.Connect(ctx, databaseURL)
+	pool, err := db.ConnectForMigration(ctx, databaseURL)
 	if err != nil {
 		return err
 	}
@@ -159,6 +157,10 @@ func runServe() error {
 	if adminToken != "" && authCfg != nil {
 		telem.Logger.Warn("static ADMIN_TOKEN is enabled alongside OIDC AUTH_CONFIG_FILE; omit ADMIN_TOKEN in production unless required for break-glass")
 	}
+	jwksMaxStaleTTL, err := auth.ParseJWKSMaxStaleTTL(os.Getenv("JWKS_MAX_STALE_TTL"))
+	if err != nil {
+		return err
+	}
 
 	port, err := parsePortEnv("PORT", 5002)
 	if err != nil {
@@ -189,7 +191,7 @@ func runServe() error {
 		return fmt.Errorf("read control-plane head: %w", err)
 	}
 
-	f := feed.New(head)
+	f := feed.New(head).WithListen(pool, store.ConfigHeadNotifyChannel)
 	f.SetOnChange(telemetry.SetConfigRevision)
 
 	var wg sync.WaitGroup
@@ -199,7 +201,7 @@ func runServe() error {
 		f.Follow(ctx, st, telem.Logger)
 	}()
 
-	authenticator := auth.New(adminToken, authCfg)
+	authenticator := auth.New(adminToken, authCfg).WithJWKSMaxStaleTTL(jwksMaxStaleTTL)
 	authenticator.StartRefresh(ctx, &wg, telem.Logger)
 
 	wg.Add(1)

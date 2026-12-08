@@ -2,10 +2,13 @@ package members
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/plat5dev/plat5/identity/access"
 	"github.com/plat5dev/plat5/identity/errors"
+	"github.com/plat5dev/plat5/identity/feed"
 	"github.com/plat5dev/plat5/identity/internal/dbx"
 	"github.com/plat5dev/plat5/identity/internal/id"
 	"github.com/plat5dev/plat5/identity/lifecycle"
@@ -237,7 +240,7 @@ func (s *Store) removeMembers(ctx context.Context, w *write, memberIDs []string)
 		if row.removed {
 			continue
 		}
-		if err := s.removeMember(ctx, w, row); err != nil {
+		if err := s.removeMember(ctx, w, row, false); err != nil {
 			return err
 		}
 	}
@@ -357,6 +360,11 @@ func (s *Store) deleteAccountOnce(ctx context.Context, userID string) (string, b
 	if err != nil {
 		return "", false, err
 	}
+	// Clear any frozen display_name on previously-removed member rows before
+	// deleting the principal (GDPR erasure: removed member rows stay, with no name).
+	if _, err := w.tx.Exec(ctx, `UPDATE members SET removed_name = NULL WHERE principal_id = $1 AND removed_name IS NOT NULL`, u.principalID); err != nil {
+		return "", false, err
+	}
 	tag, err := w.tx.Exec(ctx, `DELETE FROM principals WHERE id = $1`, u.principalID)
 	if err != nil {
 		return "", false, err
@@ -374,4 +382,186 @@ func (s *Store) deleteAccountOnce(ctx context.Context, userID string) (string, b
 		return "", false, err
 	}
 	return priorStatus, true, nil
+}
+
+// GetUserRateLimitTier returns a user's opaque rate_limit_tier, or nil when unset.
+func (s *Store) GetUserRateLimitTier(ctx context.Context, userID string) (*string, error) {
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "get_user_rate_limit_tier", dbx.DefaultTimeout)
+	defer cancel()
+	defer op.End()
+	if !id.Valid(userID) {
+		return nil, op.Expected("not found", ErrNotFound)
+	}
+	var tier *string
+	err := s.pool.QueryRow(ctx, `SELECT rate_limit_tier FROM principals WHERE kind = 'user' AND user_id = $1`, userID).Scan(&tier)
+	if dbx.IsNoRows(err) {
+		return nil, op.Expected("not found", ErrNotFound)
+	}
+	if err != nil {
+		return nil, op.Fail(err)
+	}
+	op.OK("ok")
+	return tier, nil
+}
+
+// SetUserRateLimitTier sets or clears a user's rate_limit_tier, validating
+// non-nil values against the deployment's configured rate-limit tiers.
+// Changing the tier invalidates the user and their active personal keys.
+func (s *Store) SetUserRateLimitTier(ctx context.Context, snap *feed.Snapshot, userID string, tier *string) (*string, *string, error) {
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "set_user_rate_limit_tier", dbx.DefaultTimeout)
+	defer cancel()
+	defer op.End()
+	normalized, err := nodes.ValidateRateLimitTier(snap, tier)
+	if err != nil {
+		return nil, nil, op.Expected("invalid", err)
+	}
+	if !id.Valid(userID) {
+		return nil, nil, op.Expected("not found", ErrNotFound)
+	}
+	w, err := s.begin(ctx)
+	if err != nil {
+		return nil, nil, op.Fail(err)
+	}
+	defer w.rollback(ctx)
+	var principalID string
+	var before *string
+	err = w.tx.QueryRow(ctx, `SELECT id, rate_limit_tier FROM principals WHERE kind = 'user' AND user_id = $1 FOR UPDATE`, userID).Scan(&principalID, &before)
+	if dbx.IsNoRows(err) {
+		return nil, nil, op.Expected("not found", ErrNotFound)
+	}
+	if err != nil {
+		return nil, nil, op.Fail(err)
+	}
+	if _, err := w.tx.Exec(ctx, `
+		UPDATE principals
+		SET rate_limit_tier = $2,
+		    updated_at = CASE WHEN rate_limit_tier IS NOT DISTINCT FROM $2 THEN updated_at ELSE $3 END
+		WHERE id = $1
+	`, principalID, normalized, s.now().UTC()); err != nil {
+		return nil, nil, op.Fail(err)
+	}
+	changed := (before == nil) != (normalized == nil) || (before != nil && normalized != nil && *before != *normalized)
+	if changed {
+		w.invalidate(lifecycle.InvalidateUser(userID))
+		kRows, err := w.tx.Query(ctx, `SELECT id FROM user_api_keys WHERE user_id = $1 AND revoked_at IS NULL`, userID)
+		if err != nil {
+			return nil, nil, op.Fail(err)
+		}
+		keyIDs, err := pgx.CollectRows(kRows, pgx.RowTo[string])
+		if err != nil {
+			return nil, nil, op.Fail(err)
+		}
+		for _, kid := range keyIDs {
+			w.invalidate(lifecycle.InvalidateKey(kid))
+		}
+	}
+	if err := w.commit(ctx); err != nil {
+		return nil, nil, op.Fail(err)
+	}
+	op.OK("ok")
+	return before, normalized, nil
+}
+
+// UserMembershipFilter narrows GET /users/{user_id}/memberships.
+// Empty Kind matches all root kinds; empty Status matches active and suspended
+// memberships; empty RootStatus defaults to active roots.
+type UserMembershipFilter struct {
+	Kind       string
+	Status     string
+	RootStatus string
+}
+
+// UserMembershipRoot is the root summary returned inside ListUserMemberships.
+type UserMembershipRoot struct {
+	ID          string
+	Kind        string
+	Slug        *string
+	DisplayName string
+	Status      string
+}
+
+// UserMembership is one active or suspended tree membership returned by
+// GET /users/{user_id}/memberships (Layer A, independent of Layer B permissions).
+type UserMembership struct {
+	MemberID string
+	Status   string
+	Root     UserMembershipRoot
+}
+
+// ListUserMemberships returns active and/or suspended memberships of userID
+// across active (or deleted when filter.RootStatus == "deleted") roots,
+// optionally filtered by root kind, membership status, and X-Plat5-Allowed-Roots.
+// Paginated by member_id ascending (independent of Layer B permissions).
+func (s *Store) ListUserMemberships(ctx context.Context, snap *feed.Snapshot, userID string, filter UserMembershipFilter, limit int, startingAfter string) ([]UserMembership, bool, error) {
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "list_user_memberships", dbx.DefaultTimeout)
+	defer cancel()
+	defer op.End()
+
+	if filter.Kind != "" && snap != nil {
+		k, ok := snap.Kind(filter.Kind)
+		if !ok || k.Parent != "" {
+			return nil, false, op.Expected("invalid", errors.FieldError("kind", fmt.Sprintf("Unknown root kind %q.", filter.Kind)))
+		}
+	}
+	switch filter.Status {
+	case "", StatusActive, StatusSuspended:
+	default:
+		return nil, false, op.Expected("invalid", errors.FieldError("status", "status must be active or suspended."))
+	}
+	rootStatus := filter.RootStatus
+	if rootStatus == "" {
+		rootStatus = nodes.StatusActive
+	}
+	if rootStatus != nodes.StatusActive && rootStatus != nodes.StatusDeleted {
+		return nil, false, op.Expected("invalid", errors.FieldError("root_status", "root_status must be active or deleted."))
+	}
+
+	u, err := s.user(ctx, s.pool, userID)
+	if err != nil {
+		return nil, false, op.Reject(err, ErrNotFound)
+	}
+	credScope := access.CredentialScopeFromContext(ctx)
+	if credScope.RootsRestricted && len(credScope.AllowedRoots) == 0 {
+		op.OK("ok")
+		return []UserMembership{}, false, nil
+	}
+	allowedRoots := credScope.AllowedRoots
+	if allowedRoots == nil {
+		allowedRoots = []string{}
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT m.id,
+		       CASE WHEN m.suspended_at IS NOT NULL THEN 'suspended' ELSE 'active' END,
+		       n.id, n.kind, n.slug, n.display_name, n.status
+		FROM members m
+		JOIN nodes n ON n.id = m.root_id
+		WHERE m.principal_id = $1
+		  AND m.removed_at IS NULL
+		  AND n.status = $4
+		  AND ($5 = '' OR n.kind = $5)
+		  AND ($6 = '' OR ($6 = 'active' AND m.suspended_at IS NULL) OR ($6 = 'suspended' AND m.suspended_at IS NOT NULL))
+		  AND (NOT $7 OR m.root_id = ANY($8::text[]))
+		  AND m.id > $2
+		ORDER BY m.id ASC
+		LIMIT $3
+	`, u.principalID, startingAfter, limit+1, rootStatus, filter.Kind, filter.Status, credScope.RootsRestricted, allowedRoots)
+	if err != nil {
+		return nil, false, op.Fail(err)
+	}
+	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (UserMembership, error) {
+		var item UserMembership
+		if err := r.Scan(
+			&item.MemberID, &item.Status,
+			&item.Root.ID, &item.Root.Kind, &item.Root.Slug, &item.Root.DisplayName, &item.Root.Status,
+		); err != nil {
+			return UserMembership{}, err
+		}
+		return item, nil
+	})
+	if err != nil {
+		return nil, false, op.Fail(err)
+	}
+	out, hasMore := dbx.Page(out, limit)
+	op.OK("ok")
+	return out, hasMore, nil
 }

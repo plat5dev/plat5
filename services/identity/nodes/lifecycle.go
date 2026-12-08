@@ -32,6 +32,9 @@ func (s *Store) Delete(ctx context.Context, snap *feed.Snapshot, nodeID string) 
 	defer cancel()
 	defer op.End()
 
+	if !id.Valid(nodeID) {
+		return false, op.Expected("not found", ErrNotFound)
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return false, op.Fail(err)
@@ -46,7 +49,10 @@ func (s *Store) Delete(ctx context.Context, snap *feed.Snapshot, nodeID string) 
 		return false, nil
 	}
 
-	now := s.now().UTC()
+	now, err := s.dbNow(ctx, tx)
+	if err != nil {
+		return false, op.Fail(err)
+	}
 	rows, err := tx.Query(ctx, `
 		UPDATE nodes n
 		SET status = 'deleted', deleted_at = $2, purge_after = $3, deletion_id = $4, updated_at = $2
@@ -72,7 +78,7 @@ func (s *Store) Delete(ctx context.Context, snap *feed.Snapshot, nodeID string) 
 	if err := tx.Commit(ctx); err != nil {
 		return false, op.Fail(err)
 	}
-	s.notify(commitRes)
+	s.notify(ctx, commitRes)
 	metrics.RecordNodeOps("deleted", len(deleted))
 	op.OK("deleted")
 	return true, nil
@@ -86,6 +92,9 @@ func (s *Store) Restore(ctx context.Context, nodeID string) (*Node, bool, error)
 	defer cancel()
 	defer op.End()
 
+	if !id.Valid(nodeID) {
+		return nil, false, op.Expected("not found", ErrNotFound)
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, false, op.Fail(err)
@@ -99,9 +108,32 @@ func (s *Store) Restore(ctx context.Context, nodeID string) (*Node, bool, error)
 		op.OK("unchanged")
 		return n, false, nil
 	}
-	now := s.now().UTC()
+	now, err := s.dbNow(ctx, tx)
+	if err != nil {
+		return nil, false, op.Fail(err)
+	}
 	if n.Status == StatusPurged || !now.Before(*n.PurgeAfter) {
 		return nil, false, op.Expected("past grace", errors.GraceExpiredError())
+	}
+	// Refuse partial restoration if a chunked purge already purged any
+	// descendant from this same deletion_id.
+	if n.DeletionID != nil {
+		var partialPurge bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM node_ancestors na
+				JOIN nodes d ON d.id = na.node_id
+				WHERE na.ancestor_id = $1
+				  AND d.status = 'purged'
+				  AND d.deletion_id = $2
+			)
+		`, n.ID, *n.DeletionID).Scan(&partialPurge); err != nil {
+			return nil, false, op.Fail(err)
+		}
+		if partialPurge {
+			return nil, false, op.Expected("descendant already purged", errors.GraceExpiredError())
+		}
 	}
 	var parentStatus, parentKind string
 	if n.ParentID != nil {
@@ -124,7 +156,7 @@ func (s *Store) Restore(ctx context.Context, nodeID string) (*Node, bool, error)
 	if err != nil {
 		return nil, false, op.Fail(err)
 	}
-	restored, err := s.restoreTopDown(ctx, tx, rows, n.ParentID)
+	restored, err := s.restoreTopDown(ctx, tx, rows, n.ParentID, now)
 	if err != nil {
 		return nil, false, op.Fail(err)
 	}
@@ -143,7 +175,7 @@ func (s *Store) Restore(ctx context.Context, nodeID string) (*Node, bool, error)
 	if err := tx.Commit(ctx); err != nil {
 		return nil, false, op.Fail(err)
 	}
-	s.notify(commitRes)
+	s.notify(ctx, commitRes)
 	metrics.RecordNodeOps("restored", len(restored))
 	op.OK("restored")
 	return out, true, nil
@@ -153,7 +185,7 @@ func (s *Store) Restore(ctx context.Context, nodeID string) (*Node, bool, error)
 // depth, shallowest first). A node comes back only if its parent is live or
 // coming back with it, so nothing live ever sits under a deleted node.
 // topParent is the restored node's parent, live, or nil for a root.
-func (s *Store) restoreTopDown(ctx context.Context, tx pgx.Tx, rows pgx.Rows, topParent *string) ([]changedNode, error) {
+func (s *Store) restoreTopDown(ctx context.Context, tx pgx.Tx, rows pgx.Rows, topParent *string, now time.Time) ([]changedNode, error) {
 	cands, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (changedNode, error) {
 		var c changedNode
 		err := r.Scan(&c.id, &c.kind, &c.rootID, &c.parentID, &c.depth)
@@ -182,7 +214,7 @@ func (s *Store) restoreTopDown(ctx context.Context, tx pgx.Tx, rows pgx.Rows, to
 	if _, err := tx.Exec(ctx, `
 		UPDATE nodes SET status = 'active', deleted_at = NULL, purge_after = NULL, deletion_id = NULL, updated_at = $2
 		WHERE id = ANY($1)
-	`, ids, s.now().UTC()); err != nil {
+	`, ids, now); err != nil {
 		return nil, err
 	}
 	return restored, nil
@@ -209,9 +241,13 @@ func (s *Store) ReleaseSlug(ctx context.Context, nodeID string) (*string, *Node,
 	}
 	freed := n.Slug
 	if freed != nil {
+		now, err := s.dbNow(ctx, tx)
+		if err != nil {
+			return nil, nil, op.Fail(err)
+		}
 		n, err = scanNode(tx.QueryRow(ctx, `
 			UPDATE nodes SET slug = NULL, updated_at = $2 WHERE id = $1 RETURNING `+nodeColumns,
-			n.ID, s.now().UTC()))
+			n.ID, now))
 		if err != nil {
 			return nil, nil, op.Fail(err)
 		}
@@ -239,11 +275,27 @@ func (s *Store) PurgeDue(ctx context.Context) (int, error) {
 
 func (s *Store) purgeBatch(ctx context.Context) (int, error) {
 	listCtx, cancel := context.WithTimeout(ctx, dbx.DefaultTimeout)
-	now := s.now().UTC()
+	now, err := s.dbNow(listCtx, s.pool)
+	if err != nil {
+		cancel()
+		return 0, err
+	}
+	// Select trees with either a due deleted node or an unfinished chunked purge
+	// (a deleted child sitting under an already-purged parent).
 	rows, err := s.pool.Query(listCtx, `
 		SELECT DISTINCT root_id FROM (
-			SELECT root_id FROM nodes WHERE status = 'deleted' AND purge_after <= $1
-			ORDER BY purge_after LIMIT $2
+			(
+				SELECT root_id FROM nodes
+				WHERE status = 'deleted' AND purge_after <= $1
+				ORDER BY purge_after LIMIT $2
+			)
+			UNION ALL
+			(
+				SELECT n.root_id FROM nodes n
+				JOIN nodes p ON p.id = n.parent_id
+				WHERE n.status = 'deleted' AND p.status = 'purged'
+				LIMIT $2
+			)
 		) due
 	`, now, purgeBatch)
 	if err != nil {
@@ -267,8 +319,8 @@ func (s *Store) purgeBatch(ctx context.Context) (int, error) {
 }
 
 // purgeTree purges one tree's due nodes in bounded transactions of at most
-// purgeChunkSize nodes (deepest descendants first so any due parent/root stays
-// deleted until the final chunk).
+// purgeChunkSize nodes (parents before children so `node.purged` events stay
+// top-down across chunks and root/parent immediately flips to `purged`).
 func (s *Store) purgeTree(ctx context.Context, rootID string, now time.Time) (int, error) {
 	total := 0
 	for {
@@ -280,8 +332,9 @@ func (s *Store) purgeTree(ctx context.Context, rootID string, now time.Time) (in
 	}
 }
 
-// purgeTreeChunk purges up to chunkSize due nodes (and deleted descendants) in
-// one tree inside a single transaction.
+// purgeTreeChunk purges up to chunkSize due nodes (and deleted descendants,
+// including descendants under an ancestor already purged by an earlier chunk)
+// in one tree inside a single transaction.
 func (s *Store) purgeTreeChunk(ctx context.Context, rootID string, now time.Time, chunkSize int) (int, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "purge_due_nodes", 4*dbx.DefaultTimeout)
 	defer cancel()
@@ -296,10 +349,10 @@ func (s *Store) purgeTreeChunk(ctx context.Context, rootID string, now time.Time
 		return 0, op.Fail(err)
 	}
 
-	// Pick deepest nodes first so any due ancestor (including the root) stays
-	// deleted until all deeper descendants are purged. When total due nodes fit
-	// in chunkSize, every due node (root + subtree) is purged in one shot and
-	// sorted parents-before-children for events.
+	// Pick shallowest nodes first (depth ASC) so:
+	//  1. `node.purged` events are strictly parents-before-children across chunks.
+	//  2. The root/parent flips to `purged` in chunk 1, eliminating any restore race.
+	//  3. Remaining deleted descendants stay eligible via `due.status = 'purged'`.
 	rows, err := tx.Query(ctx, `
 		WITH candidates AS (
 			SELECT DISTINCT a.node_id,
@@ -308,14 +361,16 @@ func (s *Store) purgeTreeChunk(ctx context.Context, rootID string, now time.Time
 			JOIN nodes due ON due.id = a.ancestor_id
 			JOIN nodes target ON target.id = a.node_id
 			WHERE due.root_id = $1
-			  AND due.status = 'deleted'
-			  AND due.purge_after <= $2
+			  AND (
+			      (due.status = 'deleted' AND due.purge_after <= $2)
+			      OR due.status = 'purged'
+			  )
 			  AND target.status = 'deleted'
 		),
 		chunk AS (
 			SELECT node_id, depth
 			FROM candidates
-			ORDER BY depth DESC, node_id ASC
+			ORDER BY depth ASC, node_id ASC
 			LIMIT $4
 		)
 		UPDATE nodes n
@@ -340,10 +395,19 @@ func (s *Store) purgeTreeChunk(ctx context.Context, rootID string, now time.Time
 		return 0, nil
 	}
 	ids := make([]string, len(purged))
-	rootPurged := false
 	for i, p := range purged {
 		ids[i] = p.id
-		rootPurged = rootPurged || p.id == rootID
+	}
+
+	// Defer root-wide member/group/invite/policy teardown until the final chunk
+	// (when the root and every node in its tree are `purged`) so child service
+	// accounts are always removed alongside their owning child node's purge.
+	var rootDone bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND status = 'purged')
+		   AND NOT EXISTS (SELECT 1 FROM nodes WHERE root_id = $1 AND status <> 'purged')
+	`, rootID).Scan(&rootDone); err != nil {
+		return 0, op.Fail(err)
 	}
 
 	invs, err := nodeInvalidations(ctx, tx, rootID, purged)
@@ -375,16 +439,19 @@ func (s *Store) purgeTreeChunk(ctx context.Context, rootID string, now time.Time
 
 	// Service accounts that belong to a purged node go with it.
 	if err := removeMembers(`
-		UPDATE members m SET removed_at = $2, suspended_at = NULL
+		UPDATE members m SET removed_at = $2, suspended_at = NULL, removed_name = p.name
 		FROM principals p
 		WHERE p.id = m.principal_id AND p.node_id = ANY($1) AND m.removed_at IS NULL
 		RETURNING m.id, m.member_type
 	`, ids, now); err != nil {
 		return 0, op.Fail(err)
 	}
-	if rootPurged {
+	if rootDone {
 		if err := removeMembers(`
-			UPDATE members m SET removed_at = $2, suspended_at = NULL
+			UPDATE members m
+			SET removed_at = $2,
+			    suspended_at = NULL,
+			    removed_name = (SELECT p.name FROM principals p WHERE p.id = m.principal_id)
 			WHERE m.root_id = $1 AND m.removed_at IS NULL
 			RETURNING m.id, m.member_type
 		`, rootID, now); err != nil {
@@ -419,7 +486,7 @@ func (s *Store) purgeTreeChunk(ctx context.Context, rootID string, now time.Time
 			return 0, op.Fail(err)
 		}
 	}
-	if rootPurged {
+	if rootDone {
 		if _, err := tx.Exec(ctx, `DELETE FROM groups WHERE root_id = $1`, rootID); err != nil {
 			return 0, op.Fail(err)
 		}
@@ -455,7 +522,7 @@ func (s *Store) purgeTreeChunk(ctx context.Context, rootID string, now time.Time
 	if err := tx.Commit(ctx); err != nil {
 		return 0, op.Fail(err)
 	}
-	s.notify(commitRes)
+	s.notify(ctx, commitRes)
 	metrics.RecordNodeOps("purged", len(purged))
 	op.OK("purged")
 	return len(purged), nil

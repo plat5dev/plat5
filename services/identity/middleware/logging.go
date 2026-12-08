@@ -40,15 +40,48 @@ func SecurityHeaders() fiber.Handler {
 	}
 }
 
+const maxRequestIDLen = 128
+
+func sanitizeRequestID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > maxRequestIDLen {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return ""
+		}
+	}
+	return s
+}
+
+// RequestID captures a sanitized inbound X-Request-ID header into the request
+// context so lifecycle events, logs, and outbound PDP calls correlate reliably
+// even when telemetry middleware is omitted.
+func RequestID() fiber.Handler {
+	return func(c fiber.Ctx) error {
+		if reqID := sanitizeRequestID(c.Get("X-Request-ID")); reqID != "" {
+			c.SetContext(httpx.WithRequestID(c.Context(), reqID))
+		}
+		return c.Next()
+	}
+}
+
 func RequestLogger(telem *svctelem.Telemetry) fiber.Handler {
 	return func(c fiber.Ctx) error {
 		start := time.Now()
 		ctx := c.Context()
 		reqLogger := telem.Logger()
-		if requestID := c.Get("X-Request-ID"); requestID != "" {
+		requestID := httpx.RequestID(ctx)
+		if requestID == "" {
+			requestID = sanitizeRequestID(c.Get("X-Request-ID"))
+			if requestID != "" {
+				ctx = httpx.WithRequestID(ctx, requestID)
+			}
+		}
+		if requestID != "" {
 			reqLogger = reqLogger.With("request_id", requestID)
 			trace.SpanFromContext(ctx).SetAttributes(attribute.String("request_id", requestID))
-			ctx = httpx.WithRequestID(ctx, requestID)
 		}
 		ctx = httpx.WithLogger(ctx, reqLogger)
 		ctx, spanErrRecorded := httpx.WithSpanErrorFlag(ctx)
@@ -112,9 +145,15 @@ func FailureLogger(telem *svctelem.Telemetry) fiber.Handler {
 	return func(c fiber.Ctx) error {
 		ctx := c.Context()
 		reqLogger := telem.Logger()
-		if requestID := c.Get("X-Request-ID"); requestID != "" {
+		requestID := httpx.RequestID(ctx)
+		if requestID == "" {
+			requestID = sanitizeRequestID(c.Get("X-Request-ID"))
+			if requestID != "" {
+				ctx = httpx.WithRequestID(ctx, requestID)
+			}
+		}
+		if requestID != "" {
 			reqLogger = reqLogger.With("request_id", requestID)
-			ctx = httpx.WithRequestID(ctx, requestID)
 		}
 		ctx = httpx.WithLogger(ctx, reqLogger)
 		c.SetContext(ctx)

@@ -196,16 +196,14 @@ func TestInvalidationHandlerLongPollAndReset(t *testing.T) {
 		t.Fatalf("config rev wake: %+v", got)
 	}
 
-	// Rewind (client has 6, server rewound to 4) also returns immediately.
+	// Lagging replica (client has 6, server still on 4) MUST NOT spin-loop with immediate 200:
+	// it long-polls until wait expires and returns 204.
 	cfgRev.Set(4)
+	lagStart := time.Now()
 	resp = get(InvalidationsPath + "?after=" + initCur.String() + "&config_revision=6")
-	if resp.StatusCode != 200 {
-		t.Fatalf("config rev rewind status=%d", resp.StatusCode)
-	}
-	_ = json.NewDecoder(resp.Body).Decode(&body)
 	_ = resp.Body.Close()
-	if body.ConfigRevision != 4 || body.Reset {
-		t.Fatalf("config rev rewind body=%+v", body)
+	if resp.StatusCode != 204 || time.Since(lagStart) < 150*time.Millisecond {
+		t.Fatalf("lagging replica must long-poll to 204 (not spin 200): status=%d elapsed=%v", resp.StatusCode, time.Since(lagStart))
 	}
 	cfgRev.Set(6)
 
@@ -271,5 +269,143 @@ func TestInvalidationHandlerLongPollAndReset(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != 200 || !body.Reset || body.Head != afterFirst {
 		t.Fatalf("post-prune stale cursor: status=%d body=%+v, want reset=true head=%q", resp.StatusCode, body, afterFirst)
+	}
+}
+
+type fakeInvStore struct {
+	head   feedhead.Cursor
+	pruned feedhead.Cursor
+}
+
+func (f *fakeInvStore) Head(context.Context) (feedhead.Cursor, error) {
+	return f.head, nil
+}
+func (f *fakeInvStore) State(context.Context) (feedhead.Cursor, feedhead.Cursor, error) {
+	return f.head, f.pruned, nil
+}
+func (f *fakeInvStore) Poll(context.Context, feedhead.Cursor, int) (feedhead.Cursor, feedhead.Cursor, []Invalidation, error) {
+	return f.head, f.pruned, nil, nil
+}
+
+func TestInvalidationHandlerLaggingReplicaNoSpinLoop(t *testing.T) {
+	cur := feedhead.Cursor{Timeline: "tl-unit", Xid: 10, Seq: 5}
+	cfgRev := newFakeConfigRev(4) // lagging behind client's config_revision=6
+	h := &InvalidationHandler{
+		store:  &fakeInvStore{head: cur},
+		config: cfgRev,
+		head:   feedhead.New(),
+		wait:   80 * time.Millisecond,
+	}
+	app := fiber.New(fiber.Config{ErrorHandler: apierrors.FiberErrorHandler})
+	app.Get(InvalidationsPath, h.List)
+
+	// 1. Server rev (4) < client rev (6): must wait full long-poll and return 204 (no spin loop!).
+	start := time.Now()
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, InvalidationsPath+"?after="+cur.String()+"&config_revision=6", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 204 || time.Since(start) < 60*time.Millisecond {
+		t.Fatalf("lagging replica: status=%d elapsed=%v, want 204 after wait", resp.StatusCode, time.Since(start))
+	}
+
+	// 2. Server catches up mid-poll: 4 -> 5 (still <= 6, keeps waiting) -> 7 (> 6, wakes with 200!).
+	done := make(chan InvalidationResponse, 1)
+	statusCh := make(chan int, 1)
+	go func() {
+		r, err := app.Test(httptest.NewRequest(http.MethodGet, InvalidationsPath+"?after="+cur.String()+"&config_revision=6", nil), fiber.TestConfig{Timeout: 5 * time.Second})
+		if err != nil {
+			statusCh <- 0
+			return
+		}
+		statusCh <- r.StatusCode
+		var out InvalidationResponse
+		_ = json.NewDecoder(r.Body).Decode(&out)
+		_ = r.Body.Close()
+		done <- out
+	}()
+	time.Sleep(15 * time.Millisecond)
+	cfgRev.Set(5) // still <= 6: must NOT wake with 200
+	time.Sleep(15 * time.Millisecond)
+	cfgRev.Set(7) // strictly > 6: wakes immediately with 200
+	if st := <-statusCh; st != 200 {
+		t.Fatalf("expected 200 when server rev advanced past client rev, got %d", st)
+	}
+	if out := <-done; out.ConfigRevision != 7 || out.Reset {
+		t.Fatalf("unexpected response on rev advance: %+v", out)
+	}
+}
+
+func TestInvalidationHandlerCrossReplicaPGListenWakeup(t *testing.T) {
+	pool := testdb.Pool(t, "identity_test_lifecycle")
+	ctx, cancel := context.WithCancel(context.Background())
+
+	store := NewInvalidationStore(pool)
+	head, _, err := store.State(ctx)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	cfgRev := newFakeConfigRev(1)
+	peerHandler := NewInvalidationHandler(store, cfgRev, 3*time.Second)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		// 10s poll interval proves PG LISTEN/NOTIFY wakes peerHandler in milliseconds.
+		peerHandler.Follow(ctx, 10*time.Second, nopLogger())
+	}()
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+
+	time.Sleep(100 * time.Millisecond) // allow LISTEN to subscribe
+	app := fiber.New(fiber.Config{ErrorHandler: apierrors.FiberErrorHandler})
+	app.Get(InvalidationsPath, peerHandler.List)
+
+	type pollRes struct {
+		status int
+		body   InvalidationResponse
+	}
+	resCh := make(chan pollRes, 1)
+	go func() {
+		r, err := app.Test(httptest.NewRequest(http.MethodGet, InvalidationsPath+"?after="+head.String()+"&config_revision=1", nil), fiber.TestConfig{Timeout: 5 * time.Second})
+		if err != nil {
+			resCh <- pollRes{}
+			return
+		}
+		var out InvalidationResponse
+		_ = json.NewDecoder(r.Body).Decode(&out)
+		_ = r.Body.Close()
+		resCh <- pollRes{status: r.StatusCode, body: out}
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	start := time.Now()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitRes, err := RecordCommit(ctx, tx, nil, []Invalidation{InvalidateRoot("01peerroot")})
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Announce solely via Postgres NOTIFY (NOT peerHandler.Notify()!).
+	NotifyCommit(ctx, pool, commitRes)
+
+	res := <-resCh
+	elapsed := time.Since(start)
+	if res.status != 200 || len(res.body.Events) != 1 || res.body.Events[0].Target != "01peerroot" {
+		t.Fatalf("peer wakeup: status=%d body=%+v", res.status, res.body)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("peer wakeup via PG LISTEN took too long: %v", elapsed)
 	}
 }

@@ -5,15 +5,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/plat5dev/plat5/internal/svc/feedhead"
 	"github.com/plat5dev/plat5/pkg/config"
 	"github.com/plat5dev/plat5/pkg/config/plan"
 )
+
+// ConfigHeadNotifyChannel is the Postgres LISTEN/NOTIFY channel announced after
+// ApplyRevision commits so peer control-plane replicas wake immediately.
+const ConfigHeadNotifyChannel = "plat5_config_head"
 
 // Reader identifies which internal feed is being read or reporting status.
 type Reader string
@@ -300,6 +306,8 @@ func (s *Store) ApplyRevision(
 
 	// Pre-warm immutable feed caches for the newly committed revision.
 	s.warmFeedCache(next, served)
+	// Best-effort cross-replica wakeup (non-fatal; peer replicas still poll every 1s).
+	_ = feedhead.PGNotify(ctx, s.pool, ConfigHeadNotifyChannel, strconv.FormatInt(next, 10))
 	return next, next, false, nil
 }
 

@@ -13,6 +13,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -26,13 +27,34 @@ import (
 )
 
 const (
-	clockSkew             = 60 * time.Second
-	maxSubjectLen         = 256
-	jwksRefreshInterval   = 5 * time.Minute
-	jwksUnknownKidBackoff = 30 * time.Second
-	jwksFetchTimeout      = 10 * time.Second
-	maxJWKSBytes          = 1 << 20
+	clockSkew              = 60 * time.Second
+	maxSubjectLen          = 256
+	jwksRefreshInterval    = 5 * time.Minute
+	jwksMinRefreshInterval = 30 * time.Second
+	jwksUnknownKidBackoff  = 30 * time.Second
+	jwksFetchTimeout       = 10 * time.Second
+	DefaultJWKSMaxStaleTTL = 24 * time.Hour
+	maxJWKSBytes           = 1 << 20
 )
+
+// ParseJWKSMaxStaleTTL parses JWKS_MAX_STALE_TTL (Go duration like "24h" or
+// Plat5 duration like "1d"). Empty raw returns DefaultJWKSMaxStaleTTL.
+func ParseJWKSMaxStaleTTL(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return DefaultJWKSMaxStaleTTL, nil
+	}
+	if d, err := time.ParseDuration(s); err == nil {
+		if d <= 0 {
+			return 0, fmt.Errorf("JWKS_MAX_STALE_TTL=%q must be positive", raw)
+		}
+		return d, nil
+	}
+	if secs, ok := config.ParseDurationSecs(s); ok && secs > 0 {
+		return time.Duration(secs) * time.Second, nil
+	}
+	return 0, fmt.Errorf("JWKS_MAX_STALE_TTL=%q: invalid duration", raw)
+}
 
 var allowedAlgs = []jose.SignatureAlgorithm{
 	jose.RS256, jose.RS384, jose.RS512,
@@ -69,24 +91,29 @@ type AuthFailure struct {
 func (f *AuthFailure) Error() string { return f.Reason }
 
 type issuerJWKS struct {
-	name      string
-	issuer    string
-	jwksURI   string
-	client    *http.Client
-	staticSet *jose.JSONWebKeySet
+	name        string
+	issuer      string
+	jwksURI     string
+	client      *http.Client
+	staticSet   *jose.JSONWebKeySet
+	now         func() time.Time
+	maxStaleTTL time.Duration
 
 	mu                 sync.RWMutex
 	discoveredURI      string
 	set                *jose.JSONWebKeySet
+	lastRefreshed      time.Time
 	lastUnknownRefresh time.Time
 	sf                 singleflight.Group
 }
 
 func newIssuerJWKS(name, issuer, jwksURI string) *issuerJWKS {
 	return &issuerJWKS{
-		name:    name,
-		issuer:  issuer,
-		jwksURI: jwksURI,
+		name:        name,
+		issuer:      issuer,
+		jwksURI:     jwksURI,
+		now:         time.Now,
+		maxStaleTTL: DefaultJWKSMaxStaleTTL,
 		client: &http.Client{
 			Timeout: jwksFetchTimeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -94,6 +121,37 @@ func newIssuerJWKS(name, issuer, jwksURI string) *issuerJWKS {
 			},
 		},
 	}
+}
+
+func (j *issuerJWKS) clock() time.Time {
+	if j.now != nil {
+		return j.now()
+	}
+	return time.Now()
+}
+
+func (j *issuerJWKS) isStaleLocked(now time.Time) bool {
+	if j.lastRefreshed.IsZero() {
+		return true
+	}
+	ttl := j.maxStaleTTL
+	if ttl <= 0 {
+		ttl = DefaultJWKSMaxStaleTTL
+	}
+	return now.Sub(j.lastRefreshed) > ttl
+}
+
+// refreshInterval returns the healthy background refresh sleep for this issuer,
+// clamped so a short JWKS_MAX_STALE_TTL refreshes before the cache goes stale
+// without hammering the IdP faster than jwksMinRefreshInterval.
+func (j *issuerJWKS) refreshInterval() time.Duration {
+	j.mu.RLock()
+	ttl := j.maxStaleTTL
+	j.mu.RUnlock()
+	if ttl <= 0 {
+		ttl = DefaultJWKSMaxStaleTTL
+	}
+	return min(jwksRefreshInterval, max(ttl/2, jwksMinRefreshInterval))
 }
 
 func newStaticIssuerJWKS(name, issuer string, set jose.JSONWebKeySet) *issuerJWKS {
@@ -110,19 +168,22 @@ func (j *issuerJWKS) isReady() bool {
 	if j.staticSet != nil {
 		return true
 	}
+	now := j.clock()
 	j.mu.RLock()
 	defer j.mu.RUnlock()
-	return j.set != nil && len(j.set.Keys) > 0
+	return j.set != nil && len(j.set.Keys) > 0 && !j.isStaleLocked(now)
 }
 
 func (j *issuerJWKS) get(ctx context.Context) (*jose.JSONWebKeySet, error) {
 	if j.staticSet != nil {
 		return j.staticSet, nil
 	}
+	now := j.clock()
 	j.mu.RLock()
 	s := j.set
+	fresh := s != nil && !j.isStaleLocked(now)
 	j.mu.RUnlock()
-	if s != nil {
+	if fresh {
 		return s, nil
 	}
 	return j.refreshCoalesced(ctx)
@@ -132,14 +193,15 @@ func (j *issuerJWKS) refreshForUnknownKID(ctx context.Context) (*jose.JSONWebKey
 	if j.staticSet != nil {
 		return j.staticSet, nil
 	}
+	now := j.clock()
 	j.mu.Lock()
-	if time.Since(j.lastUnknownRefresh) < jwksUnknownKidBackoff {
+	if !j.lastUnknownRefresh.IsZero() && now.Sub(j.lastUnknownRefresh) < jwksUnknownKidBackoff {
 		j.mu.Unlock()
 		return nil, nil
 	}
 	// Reserve the cooldown slot before starting singleflight so concurrent
 	// unknown-kid probes cannot stampede.
-	j.lastUnknownRefresh = time.Now()
+	j.lastUnknownRefresh = now
 	j.mu.Unlock()
 	return j.refreshCoalesced(ctx)
 }
@@ -228,8 +290,10 @@ func (j *issuerJWKS) fetchAndStore(ctx context.Context) (*jose.JSONWebKeySet, er
 		telemetry.RecordJWKSRefresh(j.name, "empty")
 		return nil, fmt.Errorf("jwks %s returned 0 keys", uri)
 	}
+	refreshedAt := j.clock()
 	j.mu.Lock()
 	j.set = &set
+	j.lastRefreshed = refreshedAt
 	j.mu.Unlock()
 	telemetry.RecordJWKSRefresh(j.name, "ok")
 	return &set, nil
@@ -330,11 +394,18 @@ func New(adminToken string, cfg *cfgauth.ControlPlaneAuthConfig) *Authenticator 
 		byIssuer:   map[string]*issuerVerifier{},
 		now:        time.Now,
 	}
+	maxStaleTTL := DefaultJWKSMaxStaleTTL
+	if parsed, err := ParseJWKSMaxStaleTTL(os.Getenv("JWKS_MAX_STALE_TTL")); err == nil {
+		maxStaleTTL = parsed
+	}
 	if cfg != nil {
 		for _, iss := range cfg.Issuers {
+			j := newIssuerJWKS(iss.Name, iss.Issuer, iss.JWKSURI)
+			j.maxStaleTTL = maxStaleTTL
+			j.now = func() time.Time { return a.now() }
 			v := &issuerVerifier{
 				cfg:  iss,
-				jwks: newIssuerJWKS(iss.Name, iss.Issuer, iss.JWKSURI),
+				jwks: j,
 			}
 			if iss.MaxTokenLifetime != "" {
 				if secs, ok := config.ParseDurationSecs(iss.MaxTokenLifetime); ok {
@@ -345,6 +416,20 @@ func New(adminToken string, cfg *cfgauth.ControlPlaneAuthConfig) *Authenticator 
 			a.issuers = append(a.issuers, v)
 			a.byIssuer[iss.Issuer] = v
 		}
+	}
+	return a
+}
+
+// WithJWKSMaxStaleTTL overrides the maximum duration cached JWKS remain usable
+// when background refresh keeps failing. Returns a for fluent wiring.
+func (a *Authenticator) WithJWKSMaxStaleTTL(ttl time.Duration) *Authenticator {
+	if ttl <= 0 {
+		return a
+	}
+	for _, v := range a.issuers {
+		v.jwks.mu.Lock()
+		v.jwks.maxStaleTTL = ttl
+		v.jwks.mu.Unlock()
 	}
 	return a
 }
@@ -382,7 +467,7 @@ func (a *Authenticator) StartRefresh(ctx context.Context, wg *sync.WaitGroup, lo
 					select {
 					case <-ctx.Done():
 						return
-					case <-time.After(jwksRefreshInterval):
+					case <-time.After(v.jwks.refreshInterval()):
 					}
 					continue
 				}
@@ -405,7 +490,8 @@ func (a *Authenticator) StartRefresh(ctx context.Context, wg *sync.WaitGroup, lo
 	}
 }
 
-// IsReady reports true if no OIDC issuers are configured, or all configured issuers have fetched JWKS.
+// IsReady reports true if no OIDC issuers are configured, or all configured
+// issuers have fetched non-stale JWKS within JWKS_MAX_STALE_TTL.
 func (a *Authenticator) IsReady() bool {
 	for _, v := range a.issuers {
 		if !v.jwks.isReady() {
@@ -413,6 +499,12 @@ func (a *Authenticator) IsReady() bool {
 		}
 	}
 	return true
+}
+
+// RequiresJWKSForReadiness reports true when OIDC issuers are configured and
+// no static ADMIN_TOKEN fallback is set, so /health/ready must gate on JWKS.
+func (a *Authenticator) RequiresJWKSForReadiness() bool {
+	return a.adminToken == "" && len(a.issuers) > 0
 }
 
 // AuthInfo returns non-secret metadata for `GET /auth/info`.

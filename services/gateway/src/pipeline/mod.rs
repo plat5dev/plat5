@@ -17,8 +17,8 @@ use crate::auth::admit::{
 };
 use crate::auth::{AuthError, AuthType, Presented};
 use crate::authorizer::{
-    Authorizer, AuthorizerCache, AuthorizerSpec, AuthzenAction, AuthzenRequest, AuthzenResource,
-    AuthzenSubject, NoAuthorizer,
+    Authorizer, AuthorizerCache, AuthorizerSpec, AuthzMode, AuthzenAction, AuthzenRequest,
+    AuthzenResource, AuthzenSubject, NoAuthorizer, DEFAULT_ROLES_PROPERTY,
 };
 use crate::error::{ApiError, ErrorKind};
 use crate::kinds::id_header;
@@ -26,12 +26,17 @@ use crate::metrics;
 use crate::rate_limit::{Bucket, RateLimitInfo, RateLimiter, Unavailable, Verdict};
 use crate::route_map::{BadParam, Matched, Required, Route, Scope, Values};
 
-pub use checks::{parse_checks, BadField, Check, Checked, MAX_CHECKS, MAX_CHECKS_BODY};
+pub use checks::{
+    parse_checks, BadField, Check, Checked, MAX_BATCH_EVALUATIONS, MAX_CHECKS, MAX_CHECKS_BODY,
+    MAX_UNCACHED_NOT_ADMITTED,
+};
 pub use permissions::permitted;
 
 pub const MEMBER_ID_HEADER: &str = "X-Plat5-Member-Id";
 pub const USER_ID_HEADER: &str = "X-Plat5-User-Id";
 pub const CREDENTIAL_PERMISSIONS_HEADER: &str = "X-Plat5-Credential-Permissions";
+pub const ALLOWED_ROOTS_HEADER: &str = "X-Plat5-Allowed-Roots";
+pub const IDENTITY_SERVICE: &str = "identity";
 
 /// The failed-auth limiter's bucket. `@` is in no policy name, so no policy shares it.
 const AUTH_FAILURE_BUCKET: &str = "@auth-failure";
@@ -61,7 +66,11 @@ pub struct Limit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CallerIdentity {
     /// Caller on a `user` route.
-    User { user_id: String },
+    User {
+        user_id: String,
+        /// Optional opaque rate-limit tier from the user's principal.
+        rate_limit_tier: Option<String>,
+    },
     /// Caller on a kind route: guaranteed member of the tree.
     Member {
         member_id: String,
@@ -90,6 +99,9 @@ pub struct Caller {
     pub jwt_authenticated: bool,
     /// Optional explicit credential permissions when a key or JWT is permission-narrowed.
     pub credential_permissions: Option<Vec<String>>,
+    /// Optional explicit root allowlist when a personal key restricts tree access
+    /// (`Some([])` when `allow_tree_scope` is false, `Some([...])` when `allowed_roots` is set).
+    pub allowed_roots: Option<Vec<String>>,
     pub identity: CallerIdentity,
 }
 
@@ -103,7 +115,7 @@ impl Caller {
 
     pub fn user_id(&self) -> Option<&str> {
         match &self.identity {
-            CallerIdentity::User { user_id } => Some(user_id.as_str()),
+            CallerIdentity::User { user_id, .. } => Some(user_id.as_str()),
             CallerIdentity::Member { .. } => None,
         }
     }
@@ -148,12 +160,18 @@ impl Caller {
         self.credential_permissions.as_deref()
     }
 
+    pub fn allowed_roots(&self) -> Option<&[String]> {
+        self.allowed_roots.as_deref()
+    }
+
     pub fn rate_limit_tier(&self) -> Option<&str> {
         match &self.identity {
             CallerIdentity::Member {
                 rate_limit_tier, ..
+            }
+            | CallerIdentity::User {
+                rate_limit_tier, ..
             } => rate_limit_tier.as_deref(),
-            CallerIdentity::User { .. } => None,
         }
     }
 
@@ -217,8 +235,9 @@ pub enum Rejection {
     NotFound,
     /// **403** at the permission check: no route permission held.
     Denied,
-    /// **403** before the rate limit: a credential that cannot call user routes
-    /// (service account, narrowed personal key, or scoped JWT).
+    /// **403** before the rate limit: a credential that cannot call this user route
+    /// (service account, member key, root-pinned personal key, or a narrowed credential
+    /// calling an un-permissioned user route).
     UserRouteForbidden,
     /// **429**. `info` is set on an admitted route, None on the failed-auth limiter.
     RateLimited {
@@ -227,6 +246,8 @@ pub enum Rejection {
     },
     /// **400**: a route param that would change the upstream's path or authorizer resource id.
     BadPathParam,
+    /// **422**: `POST /access/routes` batch exceeded expanded evaluation or uncached miss limits.
+    BatchLimitExceeded(&'static str),
     /// **503**: identity, JWKS, or external authorizer.
     Unavailable,
 }
@@ -238,6 +259,7 @@ impl Rejection {
             Rejection::NotFound | Rejection::Denied | Rejection::UserRouteForbidden => 403,
             Rejection::RateLimited { .. } => 429,
             Rejection::BadPathParam => 400,
+            Rejection::BatchLimitExceeded(_) => 422,
             Rejection::Unavailable => 503,
         }
     }
@@ -250,6 +272,9 @@ impl Rejection {
             Rejection::UserRouteForbidden => ApiError::user_route_forbidden(),
             Rejection::RateLimited { retry_after, .. } => ApiError::rate_limited(*retry_after),
             Rejection::BadPathParam => ApiError::invalid_request(),
+            Rejection::BatchLimitExceeded(msg) => {
+                ApiError::validation(&[("checks".to_string(), (*msg).to_string())])
+            }
             Rejection::Unavailable => ApiError::service_unavailable(),
         }
     }
@@ -276,6 +301,7 @@ pub(super) enum AdmitOutcome {
     /// Root IP allowlist, missing node, or caller not admitted to this tree (**403**).
     NotAdmitted {
         root_ip_rejected: bool,
+        cache_hit: bool,
     },
     /// Identity didn't answer (**503**).
     Unavailable,
@@ -330,18 +356,21 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         presented: Result<Presented, AuthError>,
         cred: &mut RequestCredential,
     ) -> Result<Passed, Refused> {
-        self.decide_with_authorizer(matched, ip, presented, cred, None, "")
+        self.decide_with_authorizer(matched, ip, presented, cred, AuthzMode::Rbac, None, "")
             .await
     }
 
-    /// Authenticate and admit, check permissions (built-in RBAC or deployment-wide
-    /// external authorizer), then rate limit. `cred` is filled as far as it gets.
+    /// Authenticate and admit, check permissions (`AuthzMode::Rbac`,
+    /// `AuthzMode::ExternalWithRoles`, or `AuthzMode::External`), then rate limit.
+    /// `cred` is filled as far as it gets.
+    #[allow(clippy::too_many_arguments)]
     pub async fn decide_with_authorizer(
         &self,
         matched: &Matched,
         ip: &str,
         presented: Result<Presented, AuthError>,
         cred: &mut RequestCredential,
+        authz_mode: AuthzMode,
         authorizer: Option<&AuthorizerSpec>,
         request_id: &str,
     ) -> Result<Passed, Refused> {
@@ -357,7 +386,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         // Before the rate limit, so only callers the route lets through spend
         // its budgets. Counted with admit's 403, so the two stay one answer.
         if let Err(err) = self
-            .authorize_route(matched, &admitted, authorizer, ip, request_id)
+            .authorize_route(matched, &admitted, authz_mode, authorizer, ip, request_id)
             .await
         {
             match err {
@@ -393,6 +422,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         &self,
         matched: &Matched,
         admitted: &Admitted,
+        authz_mode: AuthzMode,
         authorizer: Option<&AuthorizerSpec>,
         ip: &str,
         request_id: &str,
@@ -400,7 +430,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         let Admitted::Caller(caller) = admitted else {
             return Ok(());
         };
-        match prepare_authorization(matched, caller, authorizer, ip, request_id)? {
+        match prepare_authorization(matched, caller, authz_mode, authorizer, ip, request_id)? {
             AuthzDecision::Allow => Ok(()),
             AuthzDecision::Deny => Err(Rejection::Denied),
             AuthzDecision::External { requests } => {
@@ -432,7 +462,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
     ) -> (AuthType, Option<String>, AdmitOutcome) {
         let fallback_auth_type = credential.auth_type();
         let req = admit_request(matched, credential);
-        let Ok(answer) = self.admit.get(&req, request_id).await else {
+        let Ok((answer, cache_hit)) = self.admit.get_with_hit(&req, request_id).await else {
             return (fallback_auth_type, None, AdmitOutcome::Unavailable);
         };
         let auth_type = AuthType::from_key_type(answer.key_type.as_deref(), fallback_auth_type);
@@ -448,8 +478,12 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
                 },
             );
         }
-        if req.chain.is_empty() && answer.user_id.is_none() {
-            return (auth_type, key_id, AdmitOutcome::UserRouteForbidden);
+        if req.chain.is_empty() {
+            let narrowed = answer.credential_permissions.is_some();
+            let unpermissioned = matches!(matched.route.required, Required::Nothing);
+            if answer.user_id.is_none() || (narrowed && unpermissioned) {
+                return (auth_type, key_id, AdmitOutcome::UserRouteForbidden);
+            }
         }
         if !answer.allows_root_ip(ip) {
             return (
@@ -457,6 +491,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
                 key_id,
                 AdmitOutcome::NotAdmitted {
                     root_ip_rejected: true,
+                    cache_hit,
                 },
             );
         }
@@ -466,6 +501,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
                 key_id,
                 AdmitOutcome::NotAdmitted {
                     root_ip_rejected: false,
+                    cache_hit,
                 },
             );
         }
@@ -534,7 +570,9 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
                 Err(self.count_refusal(ip).await.unwrap_or(rejection))
             }
             AdmitOutcome::UserRouteForbidden => Err(Rejection::UserRouteForbidden),
-            AdmitOutcome::NotAdmitted { root_ip_rejected } => {
+            AdmitOutcome::NotAdmitted {
+                root_ip_rejected, ..
+            } => {
                 if root_ip_rejected {
                     info!(
                         client_ip = ip,
@@ -630,6 +668,7 @@ fn caller_from_answer(
     let identity = if req.chain.is_empty() {
         CallerIdentity::User {
             user_id: answer.user_id.clone().unwrap_or_default(),
+            rate_limit_tier: answer.rate_limit_tier.clone(),
         }
     } else {
         CallerIdentity::Member {
@@ -646,16 +685,24 @@ fn caller_from_answer(
         key_id: answer.key_id.clone(),
         kid,
         jwt_authenticated: answer.jwt_authenticated,
-        credential_permissions: answer.credential_permissions.clone(),
+        credential_permissions: answer.credential_permissions.as_ref().map(|perms| {
+            perms
+                .iter()
+                .filter(|p| p.as_str() != "*")
+                .cloned()
+                .collect()
+        }),
+        allowed_roots: answer.allowed_roots.clone(),
         identity,
     }
 }
 
-/// Evaluates authorization (built-in `roles`, or external AuthZEN `authorizer`
-/// with or without Plat5-managed `roles`), shared by request execution and `POST /access/routes`.
+/// Evaluates authorization (`AuthzMode::Rbac`, `AuthzMode::ExternalWithRoles`, or
+/// `AuthzMode::External`), shared by request execution and `POST /access/routes`.
 pub(super) fn prepare_authorization(
     matched: &Matched,
     caller: &Caller,
+    authz_mode: AuthzMode,
     authorizer: Option<&AuthorizerSpec>,
     ip: &str,
     request_id: &str,
@@ -664,20 +711,32 @@ pub(super) fn prepare_authorization(
     if route.require_jwt && !caller.is_unscoped_jwt() {
         return Ok(AuthzDecision::Deny);
     }
+    if route.scope == Scope::User {
+        return Ok(match caller.credential_permissions() {
+            None => AuthzDecision::Allow,
+            Some(scopes) => match &route.required {
+                Required::AnyOf(list)
+                    if list
+                        .iter()
+                        .any(|need| scopes.iter().any(|have| have == need)) =>
+                {
+                    AuthzDecision::Allow
+                }
+                _ => AuthzDecision::Deny,
+            },
+        });
+    }
     match &route.required {
         Required::Nothing => return Ok(AuthzDecision::Allow),
         Required::AnyMember => {
             if let Some(scopes) = caller.credential_permissions() {
-                // S-3: member-directory routes (`/members/lookup`, `/members/{member_id}`)
-                // require an unnarrowed credential or explicit read scope.
-                if let Some(ref read_perm) = route.member_directory_read_perm {
-                    if !scopes.iter().any(|s| s == read_perm) {
-                        return Ok(AuthzDecision::Deny);
-                    }
-                    return Ok(AuthzDecision::Allow);
-                }
-                // S-3: mutating `any_member` routes are refused for narrowed credentials.
-                if !matches!(route.method.as_str(), "GET" | "HEAD") {
+                // Narrowed credentials fail closed on all `any_member` routes
+                // (mirroring `scope: user`), except child-node listing which
+                // requires the child kind's declared `list_permission`.
+                let Some(ref list_perm) = route.child_list_perm else {
+                    return Ok(AuthzDecision::Deny);
+                };
+                if !scopes.iter().any(|s| s == list_perm) {
                     return Ok(AuthzDecision::Deny);
                 }
             }
@@ -689,24 +748,36 @@ pub(super) fn prepare_authorization(
     if actions.is_empty() {
         return Ok(AuthzDecision::Deny);
     }
-    let Some(spec) = authorizer else {
-        return Ok(
+    match authz_mode {
+        AuthzMode::Rbac => Ok(
             if permitted(&Required::AnyOf(actions), caller.permissions()) {
                 AuthzDecision::Allow
             } else {
                 AuthzDecision::Deny
             },
-        );
-    };
-    if spec.require_roles && caller.roles().is_empty() {
-        return Ok(AuthzDecision::Deny);
+        ),
+        AuthzMode::ExternalWithRoles => {
+            let spec = authorizer.ok_or(Rejection::Unavailable)?;
+            if spec.require_roles && caller.roles().is_empty() {
+                return Ok(AuthzDecision::Deny);
+            }
+            let requests = build_authzen_requests(
+                matched, caller, authz_mode, spec, &actions, ip, request_id,
+            )?;
+            Ok(AuthzDecision::External { requests })
+        }
+        AuthzMode::External => {
+            let spec = authorizer.ok_or(Rejection::Unavailable)?;
+            let requests = build_authzen_requests(
+                matched, caller, authz_mode, spec, &actions, ip, request_id,
+            )?;
+            Ok(AuthzDecision::External { requests })
+        }
     }
-    let requests = build_authzen_requests(matched, caller, spec, &actions, ip, request_id)?;
-    Ok(AuthzDecision::External { requests })
 }
 
 /// Admit's request for a matched route: the credential, the chain refs as
-/// written in the path, and the route's `allow_deleted`.
+/// written in the path, `allow_deleted`, and `allow_scoped_user` on user routes.
 fn admit_request(matched: &Matched, credential: AdmitCredential) -> AdmitRequest {
     let route = &matched.route;
     AdmitRequest {
@@ -721,6 +792,7 @@ fn admit_request(matched: &Matched, credential: AdmitCredential) -> AdmitRequest
             })
             .collect(),
         allow_deleted: route.allow_deleted,
+        allow_scoped_user: route.scope == Scope::User,
     }
 }
 
@@ -803,7 +875,7 @@ pub fn buckets(route: &Route, ip: &str, admitted: &Admitted) -> Vec<Bucket> {
                     CallerIdentity::Member { member_id, .. } => {
                         format!("{}:{member_id}", c.node_id().unwrap_or_default())
                     }
-                    CallerIdentity::User { user_id } => format!("user:{user_id}"),
+                    CallerIdentity::User { user_id, .. } => format!("user:{user_id}"),
                 },
             };
             let (requests, window_seconds) = policy.effective(tier);
@@ -846,8 +918,21 @@ pub fn forward(matched: &Matched, admitted: &Admitted) -> Result<Forward, Reject
         if let Some(user) = c.user_id() {
             headers.push((USER_ID_HEADER.to_string(), user.to_string()));
         }
-        if let Some(perms) = c.credential_permissions() {
-            headers.push((CREDENTIAL_PERMISSIONS_HEADER.to_string(), perms.join(",")));
+        if route.service == IDENTITY_SERVICE {
+            if let Some(perms) = c.credential_permissions() {
+                let filtered: Vec<&str> = perms
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|p| *p != "*")
+                    .collect();
+                headers.push((
+                    CREDENTIAL_PERMISSIONS_HEADER.to_string(),
+                    filtered.join(","),
+                ));
+            }
+            if let Some(roots) = c.allowed_roots() {
+                headers.push((ALLOWED_ROOTS_HEADER.to_string(), roots.join(",")));
+            }
         }
     }
     Ok(Forward { path, headers })
@@ -873,6 +958,7 @@ fn effective_actions(route: &Route, credential_scopes: Option<&[String]>) -> Vec
 fn build_authzen_requests(
     matched: &Matched,
     caller: &Caller,
+    authz_mode: AuthzMode,
     spec: &AuthorizerSpec,
     actions: &[String],
     ip: &str,
@@ -906,7 +992,11 @@ fn build_authzen_requests(
     if let Some(member_type) = caller.member_type() {
         subj_props.insert("member_type".into(), json!(member_type));
     }
-    if let Some(roles_prop) = spec.roles_property.as_deref() {
+    if authz_mode == AuthzMode::ExternalWithRoles {
+        let roles_prop = spec
+            .roles_property
+            .as_deref()
+            .unwrap_or(DEFAULT_ROLES_PROPERTY);
         subj_props.insert(roles_prop.to_string(), json!(caller.roles()));
     }
     let subject = AuthzenSubject {

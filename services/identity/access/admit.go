@@ -20,12 +20,18 @@ import (
 
 // AdmitInput is POST /internal/admit (docs/reference/api/internal.md#admit):
 // a credential or the IdP's issuer and subject, plus the route's node chain.
-// An empty chain is a user route.
+// An empty chain is a user route. AllowScopedUser opts into returning user_id
+// (and allowed_roots) for permission-narrowed or root-restricted personal keys
+// (including allow_tree_scope=false and allowed_roots) and scoped JWTs so
+// gateways that enforce user-route permissions and forward X-Plat5-Allowed-Roots
+// can check them locally while older gateways stay fail-closed during rolling
+// upgrades.
 type AdmitInput struct {
-	Credential   *string
-	IdP          *IdPClaims
-	Chain        []ChainRef
-	AllowDeleted bool
+	Credential      *string
+	IdP             *IdPClaims
+	Chain           []ChainRef
+	AllowDeleted    bool
+	AllowScopedUser bool
 }
 
 // IdPClaims is what the gateway read from a verified JWT. Name is the first
@@ -78,6 +84,7 @@ type Admitted struct {
 	Permissions           []string
 	Roles                 []string
 	CredentialPermissions *[]string
+	AllowedRoots          *[]string
 	RateLimitTier         *string
 	ExpiresAt             *time.Time
 	InvalidationCursor    feedhead.Cursor
@@ -118,16 +125,21 @@ type admitPrincipal struct {
 	allowedCIDRs                               []string
 	allowedPermissions                         []string
 	allowedRoots                               []string
+	allowUserScope                             bool
+	allowTreeScope                             bool
+	rateLimitTier                              *string
 	expiresAt                                  *time.Time
 	invalidationCursor                         feedhead.Cursor
 }
 
-func isUnnarrowedUserCredential(p *admitPrincipal, idp *IdPClaims) bool {
-	return p.kind == principalUser &&
-		p.memberID == "" &&
-		len(p.allowedPermissions) == 0 &&
-		len(p.allowedRoots) == 0 &&
-		(idp == nil || !idp.HasScopes)
+func isUserRouteCredential(p *admitPrincipal, idp *IdPClaims, allowScoped bool) bool {
+	if p.kind != principalUser || p.memberID != "" || !p.allowUserScope {
+		return false
+	}
+	if allowScoped {
+		return true
+	}
+	return p.allowTreeScope && len(p.allowedRoots) == 0 && len(p.allowedPermissions) == 0 && (idp == nil || !idp.HasScopes)
 }
 
 func earliestTime(a, b *time.Time) *time.Time {
@@ -194,13 +206,29 @@ func (s *Store) Admit(ctx context.Context, snap *feed.Snapshot, in AdmitInput) (
 		ConfigRevision:        configRev,
 	}
 	if userRoute {
-		// A user's user id. A service account, member key, a personal key narrowed
-		// by allowed_permissions or allowed_roots, or a JWT narrowed by the scope
-		// claim gets no user_id and is refused with 403.
-		if isUnnarrowedUserCredential(p, in.IdP) {
+		// A user's user id. Service accounts, member keys, and personal keys with
+		// allow_user_scope=false never get a user_id on user routes (403).
+		// Narrowed or root-restricted personal keys and scoped JWTs receive user_id
+		// only when AllowScopedUser is set, so older gateways that do not enforce
+		// user-route permissions or forward X-Plat5-Allowed-Roots remain fail-closed
+		// during rolling upgrades.
+		if isUserRouteCredential(p, in.IdP, in.AllowScopedUser) {
 			out.UserID = p.userID
+			out.RateLimitTier = p.rateLimitTier
+			if !p.allowTreeScope {
+				empty := []string{}
+				out.AllowedRoots = &empty
+			} else if len(p.allowedRoots) > 0 {
+				cp := append([]string(nil), p.allowedRoots...)
+				out.AllowedRoots = &cp
+			}
 		}
 		op.OK("admitted")
+		return out, nil
+	}
+
+	if !p.allowTreeScope {
+		op.OK("tree scope disallowed")
 		return out, nil
 	}
 
@@ -317,14 +345,16 @@ func (s *Store) userKeyPrincipalFor(ctx context.Context, key string) (*admitPrin
 	var status, invRaw string
 	var revoked bool
 	err := s.pool.QueryRow(ctx, `
-		SELECT p.id, p.kind, p.user_id, k.id, k.allowed_cidrs, k.allowed_permissions, k.allowed_roots, k.expires_at,
+		SELECT p.id, p.kind, p.user_id, p.rate_limit_tier, k.id, k.allowed_cidrs, k.allowed_permissions, k.allowed_roots,
+		       k.allow_user_scope, k.allow_tree_scope, k.expires_at,
 		       p.status, k.revoked_at IS NOT NULL,
 		       `+lifecycle.InvalidationHeadExpr+`
 		FROM user_api_keys k
 		JOIN principals p ON p.user_id = k.user_id
 		WHERE k.key_hash = $1
 	`, secret.Hash(key)).Scan(
-		&p.id, &p.kind, &p.userID, &p.keyID, &p.allowedCIDRs, &p.allowedPermissions, &p.allowedRoots, &p.expiresAt,
+		&p.id, &p.kind, &p.userID, &p.rateLimitTier, &p.keyID, &p.allowedCIDRs, &p.allowedPermissions, &p.allowedRoots,
+		&p.allowUserScope, &p.allowTreeScope, &p.expiresAt,
 		&status, &revoked, &invRaw,
 	)
 	if dbx.IsNoRows(err) {
@@ -378,6 +408,7 @@ func (s *Store) scopedKeyPrincipalFor(ctx context.Context, key, table, keyType, 
 		return nil, p.invalidationCursor, nil
 	}
 	p.keyType = keyType
+	p.allowTreeScope = true
 	return &p, p.invalidationCursor, nil
 }
 
@@ -392,14 +423,16 @@ func (s *Store) idpPrincipal(ctx context.Context, c IdPClaims) (*admitPrincipal,
 		email = claimEmail(*c.Email)
 	}
 	var principalID, userID, status, invRaw string
-	var currentName, currentEmail *string
+	var currentName, currentEmail, rateLimitTier *string
+	var hasOtherLinks bool
 	var cur feedhead.Cursor
 	err := s.pool.QueryRow(ctx, `
-		SELECT p.id, p.user_id, p.status, p.name, p.email,
+		SELECT p.id, p.user_id, p.status, p.name, p.email, p.rate_limit_tier,
+		       EXISTS (SELECT 1 FROM idp_links l2 WHERE l2.principal_id = p.id AND l2.id <> l.id),
 		       `+lifecycle.InvalidationHeadExpr+`
 		FROM idp_links l JOIN principals p ON p.id = l.principal_id
 		WHERE l.issuer = $1 AND l.subject = $2
-	`, issuer, subject).Scan(&principalID, &userID, &status, &currentName, &currentEmail, &invRaw)
+	`, issuer, subject).Scan(&principalID, &userID, &status, &currentName, &currentEmail, &rateLimitTier, &hasOtherLinks, &invRaw)
 	switch {
 	case dbx.IsNoRows(err):
 		if s.registrar == nil {
@@ -424,17 +457,19 @@ func (s *Store) idpPrincipal(ctx context.Context, c IdPClaims) (*admitPrincipal,
 		}
 		needName := name != "" && currentName == nil
 		needSetEmail := email != "" && (currentEmail == nil || *currentEmail != email)
-		needClearEmail := c.EmailSynced && email == "" && currentEmail != nil
+		// Guard against clearing a verified primary email when the user has
+		// multiple linked IdPs and signs in via a secondary IdP without an email claim.
+		needClearEmail := c.EmailSynced && email == "" && currentEmail != nil && !hasOtherLinks
 		if needName || needSetEmail || needClearEmail {
 			// Seed name only when empty (preserving user edits); sync verified
-			// IdP email when present, or clear it when email_synced is true and
-			// no verified email is present.
+			// IdP email when present, or clear it when email_synced is true,
+			// no verified email is present, and this is the principal's only IdP link.
 			if _, err := s.pool.Exec(ctx, `
 				UPDATE principals
 				SET name = CASE WHEN $2 = '' THEN name ELSE COALESCE(name, $2) END,
 				    email = CASE
 				        WHEN $3 <> '' THEN $3
-				        WHEN $4 THEN NULL
+				        WHEN $4 AND (SELECT count(*) FROM idp_links WHERE principal_id = $1) <= 1 THEN NULL
 				        ELSE email
 				    END,
 				    updated_at = $5
@@ -444,7 +479,15 @@ func (s *Store) idpPrincipal(ctx context.Context, c IdPClaims) (*admitPrincipal,
 			}
 		}
 	}
-	return &admitPrincipal{id: principalID, kind: principalUser, userID: userID, invalidationCursor: cur}, cur, nil
+	return &admitPrincipal{
+		id:                 principalID,
+		kind:               principalUser,
+		userID:             userID,
+		allowUserScope:     true,
+		allowTreeScope:     true,
+		rateLimitTier:      rateLimitTier,
+		invalidationCursor: cur,
+	}, cur, nil
 }
 
 // claimEmail normalizes a verified email claim from an IdP JWT.

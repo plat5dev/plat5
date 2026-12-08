@@ -78,7 +78,7 @@ func TestSearchResources(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Mark fDel deleted directly while leaving pUnderDeletedFolder active to test ancestor check.
-	e.exec(`UPDATE nodes SET status = 'deleted' WHERE id = $1`, fDel.ID)
+	e.exec(`UPDATE nodes SET status = 'deleted', deleted_at = now(), purge_after = now() + interval '30 days', deletion_id = '01testdel00000000000000002' WHERE id = $1`, fDel.ID)
 
 	reqOpts := func(member, kind, perm string, scope *nodes.Node, extra string, allowWildcard bool) string {
 		m := map[string]any{

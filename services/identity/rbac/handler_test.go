@@ -73,6 +73,12 @@ func TestExternalAuthorizerDisablesAllRBACRoutesWith404(t *testing.T) {
 		if resp.StatusCode != 404 || errObj["code"] != "NOT_FOUND" {
 			t.Errorf("%s %s: got %d %s, want 404 NOT_FOUND", tc.method, tc.path, resp.StatusCode, raw)
 		}
+		if tc.path == "/nodes/"+nodeID+"/memberships/"+memberID {
+			details, _ := errObj["details"].(map[string]any)
+			if details["resource"] != "rbac" || details["id"] != nil {
+				t.Errorf("Membership disabled 404 must report resource=rbac with nil id, got %s", raw)
+			}
+		}
 	}
 }
 
@@ -246,5 +252,92 @@ func TestAuthorizerWithRolesRBAC404Matrix(t *testing.T) {
 		if resp.StatusCode != tc.wantStatus {
 			t.Errorf("%s %s: got %d %s, want %d (route must stay enabled when authorizer + roles are configured)", tc.method, tc.path, resp.StatusCode, raw, tc.wantStatus)
 		}
+	}
+}
+
+func TestMultiRootRolePermissionAndCustomRoleScoping(t *testing.T) {
+	snap, err := feed.Parse([]byte(`{
+		"revision": 1,
+		"deletion_grace": "30d",
+		"kinds": {
+			"organization": { "list_permission": "organization:read", "creator_role": "org_admin" },
+			"project": { "parent": "organization", "list_permission": "project:read" },
+			"workspace": { "list_permission": "workspace:read", "creator_role": "ws_owner" },
+			"board": { "parent": "workspace", "list_permission": "board:read" }
+		},
+		"roles": {
+			"org_admin": { "bindable_at": ["organization", "project"], "permissions": ["*"] },
+			"ws_owner": { "bindable_at": ["workspace", "board"], "permissions": ["*"] },
+			"shared_viewer": { "bindable_at": ["project", "board"], "permissions": ["shared:read"] }
+		},
+		"custom_roles": { "permissions": {} },
+		"permission_catalog": {
+			"task:read": { "bindable_at": ["organization", "project"], "assignable": true },
+			"card:read": { "bindable_at": ["board", "workspace"], "assignable": true },
+			"shared:read": { "bindable_at": ["board", "project"], "assignable": true },
+			"audit:read": { "bindable_at": [], "assignable": true }
+		}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. listPredefinedRolesForNode with all=true on organization returns org_admin and shared_viewer (scoped to [project]), NOT ws_owner.
+	orgRoles := listPredefinedRolesForNode(snap, "organization", true)
+	if len(orgRoles) != 2 || orgRoles[0].ID != "org_admin" || orgRoles[1].ID != "shared_viewer" {
+		t.Fatalf("org all roles = %+v, want [org_admin shared_viewer]", orgRoles)
+	}
+	if len(orgRoles[1].BindableAt) != 1 || orgRoles[1].BindableAt[0] != "project" {
+		t.Fatalf("shared_viewer bindable_at under org = %v, want [project]", orgRoles[1].BindableAt)
+	}
+
+	// 2. getPredefinedRoleForRoot denies ws_owner under organization, accepts it under workspace.
+	if _, ok := getPredefinedRoleForRoot(snap, "organization", "ws_owner"); ok {
+		t.Fatal("ws_owner must not be visible under organization root")
+	}
+	if r, ok := getPredefinedRoleForRoot(snap, "organization", "shared_viewer"); !ok || len(r.BindableAt) != 1 || r.BindableAt[0] != "project" {
+		t.Fatalf("shared_viewer under organization = %+v (%v)", r, ok)
+	}
+	if r, ok := getPredefinedRoleForRoot(snap, "workspace", "ws_owner"); !ok || len(r.BindableAt) != 2 {
+		t.Fatalf("ws_owner under workspace = %+v (%v)", r, ok)
+	}
+
+	// 3. listPermissionsForRoot omits card:read under organization and scopes shared:read to [project].
+	orgPerms := listPermissionsForRoot(snap, "organization")
+	byName := map[string]PermissionView{}
+	for _, p := range orgPerms {
+		byName[p.Name] = p
+	}
+	if _, hasCard := byName["card:read"]; hasCard {
+		t.Fatalf("organization permissions must omit card:read: %+v", orgPerms)
+	}
+	if _, hasTask := byName["task:read"]; !hasTask {
+		t.Fatalf("organization permissions must include task:read: %+v", orgPerms)
+	}
+	if _, hasAudit := byName["audit:read"]; !hasAudit {
+		t.Fatalf("organization permissions must include unconstrained audit:read: %+v", orgPerms)
+	}
+	if sh, ok := byName["shared:read"]; !ok || len(sh.BindableAt) != 1 || sh.BindableAt[0] != "project" {
+		t.Fatalf("shared:read under organization = %+v (%v)", sh, ok)
+	}
+
+	// 4. validateCustomRoleFields rejects foreign-tree kinds and foreign-tree permissions.
+	if _, _, err := validateCustomRoleFields(snap, "organization", []string{"board"}, []string{"audit:read"}); err == nil {
+		t.Fatal("expected error when binding organization custom role at board")
+	}
+	if _, _, err := validateCustomRoleFields(snap, "organization", []string{"project"}, []string{"card:read"}); err == nil {
+		t.Fatal("expected error when assigning workspace-only card:read to organization custom role")
+	}
+	kinds, perms, err := validateCustomRoleFields(snap, "organization", []string{"project"}, []string{"task:read", "shared:read", "audit:read"})
+	if err != nil || len(kinds) != 1 || kinds[0] != "project" || len(perms) != 3 {
+		t.Fatalf("valid organization custom role failed: kinds=%v perms=%v err=%v", kinds, perms, err)
+	}
+
+	// 5. collidesWithPredefinedRole only checks predefined roles in the root's own subtree.
+	if collidesWithPredefinedRole(snap, "organization", "ws_owner") {
+		t.Fatal("ws_owner from another tree should not collide under organization")
+	}
+	if !collidesWithPredefinedRole(snap, "organization", "org_admin") {
+		t.Fatal("org_admin should collide under organization")
 	}
 }

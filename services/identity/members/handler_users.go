@@ -103,6 +103,40 @@ func (h *Handler) SetStatus(c fiber.Ctx) error {
 	return c.JSON(userResponse(u))
 }
 
+func (h *Handler) GetUserRateLimitTier(c fiber.Ctx) error {
+	userID := httpx.PathParam(c, "user_id")
+	tier, err := h.store.GetUserRateLimitTier(c.Context(), userID)
+	if err != nil {
+		return mapErr(c, err, "failed to get user rate limit tier", "user", userID)
+	}
+	return c.JSON(nodes.RateLimitTierResponse{RateLimitTier: tier})
+}
+
+func (h *Handler) SetUserRateLimitTier(c fiber.Ctx) error {
+	userID := httpx.PathParam(c, "user_id")
+	var req struct {
+		RateLimitTier httpx.PatchField `json:"rate_limit_tier"`
+	}
+	if err := httpx.Body(c, &req); err != nil {
+		return err
+	}
+	if !req.RateLimitTier.Set {
+		return errors.FieldError("rate_limit_tier", "Nothing to update.")
+	}
+	tier, err := httpx.DecodePatch[string](req.RateLimitTier, "rate_limit_tier")
+	if err != nil {
+		return err
+	}
+	before, after, err := h.store.SetUserRateLimitTier(c.Context(), h.src.Current(), userID, tier)
+	if err != nil {
+		return mapErr(c, err, "failed to set user rate limit tier", "user", userID)
+	}
+	d := auditx.Details{}
+	d.ChangedPtr("rate_limit_tier", before, after)
+	auditx.Set(c, d)
+	return c.JSON(nodes.RateLimitTierResponse{RateLimitTier: after})
+}
+
 func (h *Handler) UserNodes(c fiber.Ctx) error {
 	limit, after, err := httpx.ParseListParams(c)
 	if err != nil {
@@ -113,11 +147,45 @@ func (h *Handler) UserNodes(c fiber.Ctx) error {
 		return err
 	}
 	userID := httpx.PathParam(c, "user_id")
-	list, hasMore, err := h.store.ListUserNodes(c.Context(), h.src.Current(), userID, c.Query("kind"), deleted, limit, after)
+	ctx := access.WithCredentialScope(c.Context(), access.CredentialScopeFromFiber(c))
+	list, hasMore, err := h.store.ListUserNodes(ctx, h.src.Current(), userID, c.Query("kind"), deleted, limit, after)
 	if err != nil {
 		return mapErr(c, err, "failed to list nodes", "user", userID)
 	}
 	return nodes.RespondList(c, h.store.nodes, list, hasMore)
+}
+
+func (h *Handler) UserMemberships(c fiber.Ctx) error {
+	limit, after, err := httpx.ParseListParams(c)
+	if err != nil {
+		return err
+	}
+	userID := httpx.PathParam(c, "user_id")
+	filter := UserMembershipFilter{
+		Kind:       strings.TrimSpace(c.Query("kind")),
+		Status:     strings.TrimSpace(c.Query("status")),
+		RootStatus: strings.TrimSpace(c.Query("root_status")),
+	}
+	ctx := access.WithCredentialScope(c.Context(), access.CredentialScopeFromFiber(c))
+	list, hasMore, err := h.store.ListUserMemberships(ctx, h.src.Current(), userID, filter, limit, after)
+	if err != nil {
+		return mapErr(c, err, "failed to list memberships", "user", userID)
+	}
+	out := make([]UserMembershipResponse, 0, len(list))
+	for _, m := range list {
+		out = append(out, UserMembershipResponse{
+			MemberID: m.MemberID,
+			Status:   m.Status,
+			Root: UserMembershipRootResponse{
+				ID:          m.Root.ID,
+				Kind:        m.Root.Kind,
+				Slug:        m.Root.Slug,
+				DisplayName: m.Root.DisplayName,
+				Status:      m.Root.Status,
+			},
+		})
+	}
+	return c.JSON(fiber.Map{"memberships": out, "has_more": hasMore})
 }
 
 // --- IdP links (/users/{user_id}/idp-links) ---
@@ -194,7 +262,12 @@ func (h *Handler) CreateServiceAccount(c fiber.Ctx) error {
 	if err := httpx.Body(c, &req); err != nil {
 		return err
 	}
-	sa, b, err := h.store.CreateServiceAccount(access.WithFiberCaller(c), h.src.Current(), httpx.PathParam(c, "node_id"), req.Name, req.Role)
+	nodeID := httpx.PathParam(c, "node_id")
+	ctx, err := access.FiberCallerContext(c, nodeID)
+	if err != nil {
+		return err
+	}
+	sa, b, err := h.store.CreateServiceAccount(ctx, h.src.Current(), nodeID, req.Name, req.Role)
 	if err != nil {
 		return mapErr(c, err, "failed to create service account", "service_account", "")
 	}
@@ -275,6 +348,8 @@ func (h *Handler) CreateUserKey(c fiber.Ctx) error {
 		AllowedCIDRs       []string         `json:"allowed_cidrs"`
 		AllowedPermissions []string         `json:"allowed_permissions"`
 		AllowedRoots       []string         `json:"allowed_roots"`
+		AllowUserScope     *bool            `json:"allow_user_scope"`
+		AllowTreeScope     *bool            `json:"allow_tree_scope"`
 		ExpiresAt          httpx.PatchField `json:"expires_at"`
 		ExpiresIn          httpx.PatchField `json:"expires_in"`
 	}
@@ -290,6 +365,8 @@ func (h *Handler) CreateUserKey(c fiber.Ctx) error {
 		AllowedCIDRs:       req.AllowedCIDRs,
 		AllowedPermissions: req.AllowedPermissions,
 		AllowedRoots:       req.AllowedRoots,
+		AllowUserScope:     req.AllowUserScope,
+		AllowTreeScope:     req.AllowTreeScope,
 		ExpiresAt:          expiresAt,
 	})
 	if err != nil {
@@ -318,13 +395,15 @@ func (h *Handler) PatchUserKey(c fiber.Ctx) error {
 		AllowedCIDRs       httpx.PatchField `json:"allowed_cidrs"`
 		AllowedPermissions httpx.PatchField `json:"allowed_permissions"`
 		AllowedRoots       httpx.PatchField `json:"allowed_roots"`
+		AllowUserScope     httpx.PatchField `json:"allow_user_scope"`
+		AllowTreeScope     httpx.PatchField `json:"allow_tree_scope"`
 		ExpiresAt          httpx.PatchField `json:"expires_at"`
 		ExpiresIn          httpx.PatchField `json:"expires_in"`
 	}
 	if err := httpx.Body(c, &req); err != nil {
 		return err
 	}
-	if !req.Name.Set && !req.AllowedCIDRs.Set && !req.AllowedPermissions.Set && !req.AllowedRoots.Set && !req.ExpiresAt.Set && !req.ExpiresIn.Set {
+	if !req.Name.Set && !req.AllowedCIDRs.Set && !req.AllowedPermissions.Set && !req.AllowedRoots.Set && !req.AllowUserScope.Set && !req.AllowTreeScope.Set && !req.ExpiresAt.Set && !req.ExpiresIn.Set {
 		return errors.FieldError("", "Nothing to update.")
 	}
 	var patch UserKeyPatch
@@ -356,6 +435,20 @@ func (h *Handler) PatchUserKey(c fiber.Ctx) error {
 		}
 		patch.AllowedRoots = roots
 	}
+	if req.AllowUserScope.Set {
+		v, err := httpx.DecodeRequiredPatch[bool](req.AllowUserScope, "allow_user_scope")
+		if err != nil {
+			return err
+		}
+		patch.AllowUserScope = &v
+	}
+	if req.AllowTreeScope.Set {
+		v, err := httpx.DecodeRequiredPatch[bool](req.AllowTreeScope, "allow_tree_scope")
+		if err != nil {
+			return err
+		}
+		patch.AllowTreeScope = &v
+	}
 	expSet, expVal, err := httpx.ParseExpiry(req.ExpiresAt, req.ExpiresIn, h.store.now().UTC(), feed.ParseDuration)
 	if err != nil {
 		return err
@@ -378,6 +471,12 @@ func (h *Handler) PatchUserKey(c fiber.Ctx) error {
 	}
 	if !slices.Equal(before.AllowedRoots, after.AllowedRoots) {
 		d["allowed_roots"] = auditx.Change{From: before.AllowedRoots, To: after.AllowedRoots}
+	}
+	if before.AllowUserScope != after.AllowUserScope {
+		d["allow_user_scope"] = auditx.Change{From: before.AllowUserScope, To: after.AllowUserScope}
+	}
+	if before.AllowTreeScope != after.AllowTreeScope {
+		d["allow_tree_scope"] = auditx.Change{From: before.AllowTreeScope, To: after.AllowTreeScope}
 	}
 	d.ChangedPtr("expires_at", httpx.FormatTimePtr(before.ExpiresAt), httpx.FormatTimePtr(after.ExpiresAt))
 	auditx.Set(c, d)
@@ -514,7 +613,12 @@ func (h *Handler) CreateMemberKey(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	k, err := h.store.CreateMemberKey(access.WithFiberCaller(c), h.src.Current(), httpx.PathParam(c, "node_id"), httpx.PathParam(c, "member_id"), in)
+	nodeID := httpx.PathParam(c, "node_id")
+	ctx, err := access.FiberCallerContext(c, nodeID)
+	if err != nil {
+		return err
+	}
+	k, err := h.store.CreateMemberKey(ctx, h.src.Current(), nodeID, httpx.PathParam(c, "member_id"), in)
 	if err != nil {
 		return mapErr(c, err, "failed to create key", "key", "")
 	}
@@ -528,8 +632,13 @@ func (h *Handler) PatchMemberKey(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
+	nodeID := httpx.PathParam(c, "node_id")
+	ctx, err := access.FiberCallerContext(c, nodeID)
+	if err != nil {
+		return err
+	}
 	keyID := httpx.PathParam(c, "key_id")
-	before, after, err := h.store.UpdateMemberKey(access.WithFiberCaller(c), h.src.Current(), httpx.PathParam(c, "node_id"), httpx.PathParam(c, "member_id"), keyID, patch)
+	before, after, err := h.store.UpdateMemberKey(ctx, h.src.Current(), nodeID, httpx.PathParam(c, "member_id"), keyID, patch)
 	if err != nil {
 		return mapErr(c, err, "failed to update key", "key", keyID)
 	}
@@ -568,7 +677,12 @@ func (h *Handler) CreateServiceAccountKey(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	k, err := h.store.CreateServiceAccountKey(access.WithFiberCaller(c), h.src.Current(), httpx.PathParam(c, "node_id"), httpx.PathParam(c, "service_account_id"), in)
+	nodeID := httpx.PathParam(c, "node_id")
+	ctx, err := access.FiberCallerContext(c, nodeID)
+	if err != nil {
+		return err
+	}
+	k, err := h.store.CreateServiceAccountKey(ctx, h.src.Current(), nodeID, httpx.PathParam(c, "service_account_id"), in)
 	if err != nil {
 		return mapErr(c, err, "failed to create key", "key", "")
 	}
@@ -582,8 +696,13 @@ func (h *Handler) PatchServiceAccountKey(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
+	nodeID := httpx.PathParam(c, "node_id")
+	ctx, err := access.FiberCallerContext(c, nodeID)
+	if err != nil {
+		return err
+	}
 	keyID := httpx.PathParam(c, "key_id")
-	before, after, err := h.store.UpdateServiceAccountKey(access.WithFiberCaller(c), h.src.Current(), httpx.PathParam(c, "node_id"), httpx.PathParam(c, "service_account_id"), keyID, patch)
+	before, after, err := h.store.UpdateServiceAccountKey(ctx, h.src.Current(), nodeID, httpx.PathParam(c, "service_account_id"), keyID, patch)
 	if err != nil {
 		return mapErr(c, err, "failed to update key", "key", keyID)
 	}

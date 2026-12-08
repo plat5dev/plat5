@@ -65,7 +65,8 @@ type AdmitRequest struct {
 		Kind string `json:"kind"`
 		Ref  string `json:"ref"`
 	} `json:"chain"`
-	AllowDeleted bool `json:"allow_deleted"`
+	AllowDeleted    bool `json:"allow_deleted"`
+	AllowScopedUser bool `json:"allow_scoped_user"`
 }
 
 type AdmitNode struct {
@@ -89,6 +90,7 @@ type AdmitResponse struct {
 	Permissions           []string    `json:"permissions"`
 	Roles                 []string    `json:"roles"`
 	CredentialPermissions *[]string   `json:"credential_permissions"`
+	AllowedRoots          *[]string   `json:"allowed_roots"`
 	RateLimitTier         *string     `json:"rate_limit_tier"`
 	ExpiresAt             *string     `json:"expires_at"`
 	InvalidationCursor    string      `json:"invalidation_cursor"`
@@ -101,8 +103,9 @@ func (h *Handler) Admit(c fiber.Ctx) error {
 		return err
 	}
 	in := AdmitInput{
-		Credential:   req.Credential,
-		AllowDeleted: req.AllowDeleted,
+		Credential:      req.Credential,
+		AllowDeleted:    req.AllowDeleted,
+		AllowScopedUser: req.AllowScopedUser,
 	}
 	if req.IdP != nil {
 		claims := &IdPClaims{
@@ -144,6 +147,7 @@ func admitResponse(a *Admitted) AdmitResponse {
 		Permissions:           a.Permissions,
 		Roles:                 a.Roles,
 		CredentialPermissions: a.CredentialPermissions,
+		AllowedRoots:          a.AllowedRoots,
 		RateLimitTier:         a.RateLimitTier,
 		ExpiresAt:             httpx.FormatTimePtr(a.ExpiresAt),
 		InvalidationCursor:    a.InvalidationCursor.String(),

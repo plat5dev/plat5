@@ -32,11 +32,20 @@ impl AuthCallTimer {
     pub fn finish_transport(self, err: InternalHttpError, op: &str) -> String {
         metrics::record_auth_validation(self.auth_type, "error", self.elapsed());
         match err {
-            InternalHttpError::Network(msg) => {
+            InternalHttpError::Connect(msg) | InternalHttpError::Network(msg) => {
                 warn!(
                     error_type = ErrorKind::Network.as_str(),
                     error_message = %msg,
                     "{op} failed"
+                );
+                msg
+            }
+            InternalHttpError::CircuitOpen => {
+                let msg = format!("{op} circuit breaker open");
+                warn!(
+                    error_type = ErrorKind::Network.as_str(),
+                    error_message = %msg,
+                    "{op} failed fast"
                 );
                 msg
             }

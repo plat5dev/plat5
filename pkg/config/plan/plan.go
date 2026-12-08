@@ -58,13 +58,22 @@ func whatOrder(w PlanWhat) int {
 // Change is one top-level change line in a Plan. Before and After hold only the
 // fields that differ as canonical JSON.
 type Change struct {
-	Op      PlanOp          `json:"op"`
-	What    PlanWhat        `json:"what"`
-	Name    string          `json:"name"`
-	Before  json.RawMessage `json:"before,omitempty"`
-	After   json.RawMessage `json:"after,omitempty"`
-	Routes  []RouteChange   `json:"routes,omitempty"`
-	Blocked *Blocked        `json:"blocked,omitempty"`
+	Op          PlanOp          `json:"op"`
+	What        PlanWhat        `json:"what"`
+	Name        string          `json:"name"`
+	Before      json.RawMessage `json:"before,omitempty"`
+	After       json.RawMessage `json:"after,omitempty"`
+	Routes      []RouteChange   `json:"routes,omitempty"`
+	Blocked     *Blocked        `json:"blocked,omitempty"`
+	Destructive bool            `json:"destructive,omitempty"`
+	Warning     string          `json:"warning,omitempty"`
+}
+
+// Warning is a high-severity operational notice attached to a Plan.
+type Warning struct {
+	Code    string `json:"code"`
+	Path    string `json:"path"`
+	Message string `json:"message"`
 }
 
 // RouteChange is one expanded route diff inside a service Change.
@@ -102,6 +111,7 @@ type Plan struct {
 	Revision int64                             `json:"revision"`
 	Summary  Summary                           `json:"summary"`
 	Changes  []Change                          `json:"changes"`
+	Warnings []Warning                         `json:"warnings,omitempty"`
 	Services map[string]config.ExpandedService `json:"services,omitempty"`
 }
 
@@ -158,14 +168,17 @@ type KindCount struct {
 	Sample []string `json:"sample"`
 }
 
-// CountsRequest lists kinds whose node counts must be checked before applying.
+// CountsRequest lists kinds and removed policy_claims whose live references
+// must be checked before applying.
 type CountsRequest struct {
-	Kinds []string `json:"kinds"`
+	Kinds        []string `json:"kinds,omitempty"`
+	PolicyClaims []string `json:"policy_claims,omitempty"`
 }
 
-// CountsResponse maps kind name -> KindCount.
+// CountsResponse maps kind name -> KindCount and removed policy_claim -> KindCount.
 type CountsResponse struct {
-	Kinds map[string]KindCount `json:"kinds"`
+	Kinds        map[string]KindCount `json:"kinds"`
+	PolicyClaims map[string]KindCount `json:"policy_claims,omitempty"`
 }
 
 // CountsProvider queries identity for node counts blocking kind removals/moves.
@@ -212,7 +225,19 @@ func (e *RefusedError) Error() string {
 	}
 }
 
-const kindNotEmpty = "kind_not_empty"
+const (
+	// ReasonKindNotEmpty blocks removing or reparenting a kind with live/deleted nodes.
+	ReasonKindNotEmpty = "kind_not_empty"
+	// ReasonPolicyClaimInUse blocks removing policy_claims still referenced by root security policies.
+	ReasonPolicyClaimInUse = "policy_claim_in_use"
+
+	// WarningPolicyClaimsRemoved warns when logical claims are removed from policy_claims.
+	WarningPolicyClaimsRemoved = "policy_claims_removed"
+	// WarningPermissionSeparatorChange warns when permission_separator changes between revisions.
+	WarningPermissionSeparatorChange = "permission_separator_change"
+	// WarningAuthzModeSwitch warns when authz_mode changes between revisions.
+	WarningAuthzModeSwitch = "authz_mode_switch"
+)
 
 // MissingExpectError returns the canonical 422 error when `expect` is omitted on apply.
 func MissingExpectError() config.FieldError {
@@ -256,9 +281,27 @@ func MakePlan(ctx context.Context, revision int64, current, next *config.Served,
 		}
 	}
 
+	var removedPolicyClaims []string
+	if current != nil {
+		oldClaims := extractStringSlice(current.Identity, "policy_claims")
+		newClaimSet := make(map[string]bool)
+		for _, cl := range extractStringSlice(next.Identity, "policy_claims") {
+			newClaimSet[cl] = true
+		}
+		for _, cl := range oldClaims {
+			if !newClaimSet[cl] {
+				removedPolicyClaims = append(removedPolicyClaims, cl)
+			}
+		}
+		sort.Strings(removedPolicyClaims)
+	}
+
 	var countResp CountsResponse
-	if len(needCountsSet) > 0 {
-		req := CountsRequest{Kinds: sortedKeys(needCountsSet)}
+	if len(needCountsSet) > 0 || len(removedPolicyClaims) > 0 {
+		req := CountsRequest{
+			Kinds:        sortedKeys(needCountsSet),
+			PolicyClaims: removedPolicyClaims,
+		}
 		resp, err := counts.PlanCounts(ctx, req, requestID)
 		if err != nil {
 			return nil, &RefusedError{
@@ -270,6 +313,7 @@ func MakePlan(ctx context.Context, revision int64, current, next *config.Served,
 	}
 
 	var changes []Change
+	var warnings []Warning
 	for _, c := range diffMap(WhatKind, oldKinds, newKinds) {
 		needsEmpty := c.Op == OpRemove || (c.Op == OpChange && moved[c.Name])
 		if needsEmpty {
@@ -280,7 +324,7 @@ func MakePlan(ctx context.Context, revision int64, current, next *config.Served,
 					sample = []string{}
 				}
 				c.Blocked = &Blocked{
-					Reason: kindNotEmpty,
+					Reason: ReasonKindNotEmpty,
 					InTheWay: InTheWay{
 						Nodes:  kc.Nodes,
 						Sample: sample,
@@ -305,7 +349,80 @@ func MakePlan(ctx context.Context, revision int64, current, next *config.Served,
 		switch {
 		case exists && jsonEqual(oldVal, val):
 		case exists && current != nil:
-			changes = append(changes, makeLine(OpChange, WhatSetting, name, oldVal, val))
+			c := makeLine(OpChange, WhatSetting, name, oldVal, val)
+			switch name {
+			case "policy_claims":
+				if len(removedPolicyClaims) > 0 {
+					var blockedClaims []string
+					var blockedNodes uint64
+					sampleSeen := map[string]bool{}
+					var blockedSample []string
+					for _, cl := range removedPolicyClaims {
+						kc := countResp.PolicyClaims[cl]
+						if kc.Nodes > 0 {
+							blockedClaims = append(blockedClaims, cl)
+							blockedNodes += kc.Nodes
+							for _, id := range kc.Sample {
+								if !sampleSeen[id] && len(blockedSample) < 5 {
+									sampleSeen[id] = true
+									blockedSample = append(blockedSample, id)
+								}
+							}
+						}
+					}
+					c.Destructive = true
+					if len(blockedClaims) > 0 {
+						if blockedSample == nil {
+							blockedSample = []string{}
+						}
+						c.Blocked = &Blocked{
+							Reason: ReasonPolicyClaimInUse,
+							InTheWay: InTheWay{
+								Nodes:  blockedNodes,
+								Sample: blockedSample,
+							},
+						}
+						c.Warning = fmt.Sprintf(
+							"removing policy_claims %s is blocked: %d root security policy reference(s) still require them; clear required_idp_claims on those roots first",
+							strings.Join(blockedClaims, ", "), blockedNodes,
+						)
+					} else {
+						c.Warning = fmt.Sprintf(
+							"removing policy_claims %s stops gateway from forwarding those JWT claims and prevents roots from enforcing them in required_idp_claims",
+							strings.Join(removedPolicyClaims, ", "),
+						)
+					}
+					warnings = append(warnings, Warning{
+						Code:    WarningPolicyClaimsRemoved,
+						Path:    "policy_claims",
+						Message: c.Warning,
+					})
+				}
+			case "permission_separator":
+				oldSep, _ := oldVal.(string)
+				newSep, _ := val.(string)
+				c.Destructive = true
+				c.Warning = fmt.Sprintf(
+					"changing permission_separator from %q to %q rewrites built-in route permissions and breaks existing role definitions, custom roles, scoped API keys, and external authorizer policies that still use %q",
+					oldSep, newSep, oldSep,
+				)
+				warnings = append(warnings, Warning{
+					Code:    WarningPermissionSeparatorChange,
+					Path:    "permission_separator",
+					Message: c.Warning,
+				})
+			case "authz_mode":
+				oldMode, _ := oldVal.(string)
+				newMode, _ := val.(string)
+				c.Destructive = true
+				c.Warning = authzModeSwitchWarning(oldMode, newMode)
+				warnings = append(warnings, Warning{
+					Code:    WarningAuthzModeSwitch,
+					Path:    "authz_mode",
+					Message: c.Warning,
+				})
+			}
+			changes = append(changes, c)
 		default:
 			changes = append(changes, makeLine(OpAdd, WhatSetting, name, nil, val))
 		}
@@ -401,10 +518,19 @@ func MakePlan(ctx context.Context, revision int64, current, next *config.Served,
 	if changes == nil {
 		changes = []Change{}
 	}
+	if len(warnings) > 0 {
+		sort.Slice(warnings, func(i, j int) bool {
+			if warnings[i].Path != warnings[j].Path {
+				return warnings[i].Path < warnings[j].Path
+			}
+			return warnings[i].Code < warnings[j].Code
+		})
+	}
 	return &Plan{
 		Revision: revision,
 		Summary:  summarizeChanges(changes),
 		Changes:  changes,
+		Warnings: warnings,
 	}, nil
 }
 
@@ -434,22 +560,38 @@ func ApplyPlan(ctx context.Context, revision int64, current, next *config.Served
 		if c.Blocked == nil {
 			continue
 		}
-		var path, what string
-		if c.Op == OpRemove {
-			path = fmt.Sprintf("kinds.%s", c.Name)
-			what = "nodes, live or deleted; delete them first and wait for the purge"
-		} else {
-			path = fmt.Sprintf("kinds.%s.parent", c.Name)
-			what = "nodes, live or deleted; a kind changes parent only while it has none"
+		switch c.Blocked.Reason {
+		case ReasonPolicyClaimInUse:
+			msg := fmt.Sprintf(
+				"blocked (%s): removed policy_claims are still referenced by %d root security policy reference(s)",
+				c.Blocked.Reason, c.Blocked.InTheWay.Nodes,
+			)
+			if len(c.Blocked.InTheWay.Sample) > 0 {
+				msg += ", such as " + strings.Join(c.Blocked.InTheWay.Sample, ", ")
+			}
+			msg += "; remove those claim rules from root security policies first"
+			blocked = append(blocked, config.FieldError{
+				Path:    "policy_claims",
+				Message: msg,
+			})
+		default:
+			var path, what string
+			if c.Op == OpRemove {
+				path = fmt.Sprintf("kinds.%s", c.Name)
+				what = "nodes, live or deleted; delete them first and wait for the purge"
+			} else {
+				path = fmt.Sprintf("kinds.%s.parent", c.Name)
+				what = "nodes, live or deleted; a kind changes parent only while it has none"
+			}
+			msg := fmt.Sprintf("blocked (%s): %s has %d %s", c.Blocked.Reason, c.Name, c.Blocked.InTheWay.Nodes, what)
+			if len(c.Blocked.InTheWay.Sample) > 0 {
+				msg += ", such as " + strings.Join(c.Blocked.InTheWay.Sample, ", ")
+			}
+			blocked = append(blocked, config.FieldError{
+				Path:    path,
+				Message: msg,
+			})
 		}
-		blocked = append(blocked, config.FieldError{
-			Path: path,
-			Message: fmt.Sprintf(
-				"blocked (%s): %s has %d %s, such as %s",
-				c.Blocked.Reason, c.Name, c.Blocked.InTheWay.Nodes, what,
-				strings.Join(c.Blocked.InTheWay.Sample, ", "),
-			),
-		})
 	}
 	if len(blocked) > 0 {
 		return nil, &RefusedError{
@@ -471,7 +613,10 @@ func namedMap(body map[string]any, key string) map[string]any {
 	return m
 }
 
-func sortedStringSliceAny(body map[string]any, key string) []any {
+func extractStringSlice(body map[string]any, key string) []string {
+	if body == nil {
+		return nil
+	}
 	raw, _ := body[key].([]any)
 	strs := make([]string, 0, len(raw))
 	for _, item := range raw {
@@ -480,11 +625,54 @@ func sortedStringSliceAny(body map[string]any, key string) []any {
 		}
 	}
 	sort.Strings(strs)
+	return strs
+}
+
+func sortedStringSliceAny(body map[string]any, key string) []any {
+	strs := extractStringSlice(body, key)
 	out := make([]any, len(strs))
 	for i, s := range strs {
 		out[i] = s
 	}
 	return out
+}
+
+func authzModeOf(s *config.Served) string {
+	if s == nil {
+		return config.AuthzModeRBAC
+	}
+	if m, ok := s.Gateway["authz_mode"].(string); ok && m != "" {
+		return m
+	}
+	if m, ok := s.Identity["authz_mode"].(string); ok && m != "" {
+		return m
+	}
+	if s.Gateway["authorizer"] == nil && s.Identity["authorizer"] == nil {
+		return config.AuthzModeRBAC
+	}
+	if len(namedMap(s.Identity, "roles")) > 0 {
+		return config.AuthzModeExternalWithRoles
+	}
+	return config.AuthzModeExternal
+}
+
+func authzModeSwitchWarning(oldMode, newMode string) string {
+	switch oldMode + "->" + newMode {
+	case config.AuthzModeRBAC + "->" + config.AuthzModeExternalWithRoles:
+		return `switching authz_mode from "rbac" to "external_with_roles" delegates authorization decisions to the external AuthZEN PDP (requiring AUTHORIZER_URL on gateway and identity); predefined role bindings are preserved and forwarded as subject roles, while built-in RBAC permission checks and custom roles/permissions endpoints are disabled`
+	case config.AuthzModeRBAC + "->" + config.AuthzModeExternal:
+		return `switching authz_mode from "rbac" to "external" delegates all authorization decisions to the external AuthZEN PDP (requiring AUTHORIZER_URL on gateway and identity) and disables Plat5-managed roles, bindings, groups, and custom roles endpoints; existing bindings and custom roles in Postgres are no longer evaluated`
+	case config.AuthzModeExternalWithRoles + "->" + config.AuthzModeRBAC:
+		return `switching authz_mode from "external_with_roles" to "rbac" disables external AuthZEN PDP enforcement and evaluates authorization locally using Plat5 RBAC role permissions; ensure every existing role binding maps to a role with the intended permissions`
+	case config.AuthzModeExternalWithRoles + "->" + config.AuthzModeExternal:
+		return `switching authz_mode from "external_with_roles" to "external" stops forwarding Plat5 role bindings to the external AuthZEN PDP and disables Plat5-managed roles, bindings, and groups endpoints; ensure the external PDP no longer relies on Plat5 role properties`
+	case config.AuthzModeExternal + "->" + config.AuthzModeExternalWithRoles:
+		return `switching authz_mode from "external" to "external_with_roles" enables Plat5-managed roles, bindings, and groups forwarded to the external AuthZEN PDP; existing nodes without bindings will have empty role sets until bindings are created`
+	case config.AuthzModeExternal + "->" + config.AuthzModeRBAC:
+		return `switching authz_mode from "external" to "rbac" disables external AuthZEN PDP enforcement and switches to local Plat5 RBAC; existing nodes and members without Plat5 role bindings will lose access until bindings are created`
+	default:
+		return fmt.Sprintf("switching authz_mode from %q to %q changes deployment authorization enforcement semantics", oldMode, newMode)
+	}
 }
 
 func normalizeDefaults(raw any) map[string]any {
@@ -521,6 +709,7 @@ func extractSettings(s *config.Served) map[string]any {
 		permSep = config.DefaultPermissionSeparator
 	}
 	out := map[string]any{
+		"authz_mode":           authzModeOf(s),
 		"deletion_grace":       s.Identity["deletion_grace"],
 		"permission_separator": permSep,
 		"reserved_slugs":       sortedStringSliceAny(s.Identity, "reserved_slugs"),
@@ -536,6 +725,7 @@ func extractSettings(s *config.Served) map[string]any {
 
 func defaultSettings() map[string]any {
 	return map[string]any{
+		"authz_mode":           config.AuthzModeRBAC,
 		"deletion_grace":       config.DefaultDeletionGrace,
 		"permission_separator": config.DefaultPermissionSeparator,
 		"reserved_slugs":       []any{},

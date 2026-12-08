@@ -5,6 +5,8 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 
+	"github.com/plat5dev/plat5/identity/access"
+	"github.com/plat5dev/plat5/identity/errors"
 	"github.com/plat5dev/plat5/identity/internal/auditx"
 	"github.com/plat5dev/plat5/identity/internal/httpx"
 	"github.com/plat5dev/plat5/identity/nodes"
@@ -45,7 +47,8 @@ func (h *Handler) CreateRoot(c fiber.Ctx) error {
 		return err
 	}
 	in := nodes.CreateInput{Kind: httpx.PathParam(c, "kind"), DisplayName: req.DisplayName, Slug: req.Slug}
-	n, memberID, err := h.store.CreateRoot(c.Context(), h.src.Current(), in, header(c, UserHeader))
+	ctx := access.WithCredentialScope(c.Context(), access.CredentialScopeFromFiber(c))
+	n, memberID, err := h.store.CreateRoot(ctx, h.src.Current(), in, header(c, UserHeader))
 	if err != nil {
 		return mapErr(c, err, "failed to create root", "node", "")
 	}
@@ -77,8 +80,13 @@ func (h *Handler) ListChildren(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	list, hasMore, err := h.store.ListChildren(c.Context(), h.src.Current(), httpx.PathParam(c, "node_id"),
-		httpx.PathParam(c, "kind"), header(c, MemberHeader), deleted, limit, after)
+	nodeID := httpx.PathParam(c, "node_id")
+	caller := access.CallerFromFiber(c)
+	if caller.FailClosed {
+		return errors.ForbiddenError("member_identity_required", "node", nodeID)
+	}
+	list, hasMore, err := h.store.ListChildren(access.WithCaller(c.Context(), caller), h.src.Current(), nodeID,
+		httpx.PathParam(c, "kind"), caller.MemberID, deleted, limit, after)
 	if err != nil {
 		return mapErr(c, err, "failed to list nodes", "node", "")
 	}

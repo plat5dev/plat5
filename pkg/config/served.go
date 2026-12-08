@@ -8,9 +8,28 @@ import (
 	"sort"
 )
 
-// FeatureAuthorizerRequireRoles marks feed snapshots that rely on
-// `authorizer.require_roles: true` enforcement.
-const FeatureAuthorizerRequireRoles = "authorizer_require_roles"
+const (
+	// FeatureAuthorizerRequireRoles marks feed snapshots that rely on
+	// `authorizer.require_roles: true` enforcement.
+	FeatureAuthorizerRequireRoles = "authorizer_require_roles"
+
+	// FeatureRouteRequireJWT marks gateway feed snapshots containing one or more
+	// routes that enforce `require_jwt: true`.
+	FeatureRouteRequireJWT = "route_require_jwt"
+
+	// FeaturePolicyClaims marks feed snapshots that declare top-level `policy_claims`
+	// (forwarded by gateway and enforced by identity).
+	FeaturePolicyClaims = "policy_claims"
+
+	// FeatureUserRoutePermissions marks feed snapshots containing one or more
+	// `user`-scoped routes that declare `permissions` (enforced by gateway and
+	// admitted by identity via `allow_scoped_user`).
+	FeatureUserRoutePermissions = "user_route_permissions"
+
+	// FeaturePerRootCreatorRole marks identity feed snapshots where one or more
+	// root kinds declare a per-root `creator_role` override.
+	FeaturePerRootCreatorRole = "per_root_creator_role"
+)
 
 // CheckRequiredFeatures returns any sorted feature names from required that are
 // absent from supported. Consumers (gateway, identity, operator) use this to
@@ -42,10 +61,11 @@ type ServicesFeed struct {
 	Services         map[string]ServiceCatalogEntry `json:"services"`
 }
 
-// ParseServicesFeed strictly decodes and validates a `GET /internal/services` JSON body.
+// ParseServicesFeed decodes and validates a `GET /internal/services` JSON body.
+// Unknown fields are ignored for forward-compatible rolling upgrades; breaking
+// semantic requirements are gated explicitly via `required_features`.
 func ParseServicesFeed(raw []byte) (*ServicesFeed, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
 	var feed ServicesFeed
 	if err := dec.Decode(&feed); err != nil {
 		return nil, fmt.Errorf("decode services feed: %w", err)
@@ -106,7 +126,7 @@ func ServedOf(checked *Checked) (*Served, error) {
 	if err != nil {
 		return nil, err
 	}
-	id, err := toJSONMap(identityBody(checked.Config, checked.RoutePermissions))
+	id, err := toJSONMap(identityBody(checked.Config, checked.Services, checked.RoutePermissions, checked.RoutePermissionRoots))
 	if err != nil {
 		return nil, err
 	}
@@ -150,19 +170,68 @@ func servedAuthorizer(c *Config, authz *Authorizer) map[string]any {
 	return out
 }
 
-func gatewayRequiredFeatures(c *Config) []string {
+func hasRequireJWTRoute(services map[string]ExpandedService) bool {
+	for _, svc := range services {
+		for _, r := range svc.Routes {
+			if r.RequireJWT {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasUserRoutePermissions(services map[string]ExpandedService) bool {
+	for _, svc := range services {
+		for _, r := range svc.Routes {
+			if r.Scope == UserScope && r.Permissions != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func gatewayRequiredFeatures(c *Config, services map[string]ExpandedService) []string {
 	var out []string
 	if c.Authorizer != nil && c.Authorizer.RequireRolesEnabled() {
 		out = append(out, FeatureAuthorizerRequireRoles)
+	}
+	if hasRequireJWTRoute(services) {
+		out = append(out, FeatureRouteRequireJWT)
+	}
+	if len(c.PolicyClaims) > 0 {
+		out = append(out, FeaturePolicyClaims)
+	}
+	if hasUserRoutePermissions(services) {
+		out = append(out, FeatureUserRoutePermissions)
 	}
 	sort.Strings(out)
 	return out
 }
 
-func identityRequiredFeatures(c *Config) []string {
+func hasPerRootCreatorRole(c *Config) bool {
+	for _, k := range c.Kinds {
+		if k.Root() && k.CreatorRole != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func identityRequiredFeatures(c *Config, services map[string]ExpandedService) []string {
 	var out []string
 	if c.Authorizer != nil && c.Authorizer.RequireRolesEnabled() {
 		out = append(out, FeatureAuthorizerRequireRoles)
+	}
+	if len(c.PolicyClaims) > 0 {
+		out = append(out, FeaturePolicyClaims)
+	}
+	if hasUserRoutePermissions(services) {
+		out = append(out, FeatureUserRoutePermissions)
+	}
+	if hasPerRootCreatorRole(c) {
+		out = append(out, FeaturePerRootCreatorRole)
 	}
 	sort.Strings(out)
 	return out
@@ -183,6 +252,7 @@ func gatewayBody(c *Config, services map[string]ExpandedService) map[string]any 
 	}
 	filled := c.Defaults.Filled()
 	out := map[string]any{
+		"authz_mode":  c.AuthzMode(),
 		"kinds":       c.Kinds,
 		"services":    svcs,
 		"rate_limits": rl,
@@ -200,7 +270,7 @@ func gatewayBody(c *Config, services map[string]ExpandedService) map[string]any 
 	if c.Authorizer != nil {
 		out["authorizer"] = servedAuthorizer(c, c.Authorizer)
 	}
-	if feats := gatewayRequiredFeatures(c); len(feats) > 0 {
+	if feats := gatewayRequiredFeatures(c, svcs); len(feats) > 0 {
 		out["required_features"] = feats
 	}
 	return out
@@ -243,32 +313,72 @@ func declaredCustomPermissions(c *Config) map[string]servedPermission {
 	return out
 }
 
-func permissionCatalog(c *Config, routePermissions map[string]bool) map[string]servedPermission {
+func permissionCatalog(c *Config, routePermissions map[string]bool, routePermRoots map[string]map[string]bool) map[string]servedPermission {
 	allKeys := map[string]bool{}
+	usedRoots := map[string]map[string]bool{}
+	addUsedRoot := func(perm, rootKind string) {
+		if perm == "" || perm == "*" || rootKind == "" {
+			return
+		}
+		if usedRoots[perm] == nil {
+			usedRoots[perm] = map[string]bool{}
+		}
+		usedRoots[perm][rootKind] = true
+	}
+
 	for p := range c.CustomRoles.Permissions {
 		allKeys[p] = true
 	}
-	for _, k := range c.Kinds {
+	for kName, k := range c.Kinds {
 		allKeys[k.ListPermission] = true
+		addUsedRoot(k.ListPermission, c.RootKindOf(kName))
 	}
 	for p := range routePermissions {
 		allKeys[p] = true
+	}
+	for p, roots := range routePermRoots {
+		for r := range roots {
+			addUsedRoot(p, r)
+		}
 	}
 	for _, r := range c.Roles {
 		for _, p := range r.Permissions {
 			if p != "*" {
 				allKeys[p] = true
+				for _, bk := range r.BindableAt {
+					addUsedRoot(p, c.RootKindOf(bk))
+				}
 			}
 		}
 	}
+
+	rootKinds := c.RootKinds()
+	inferredBindable := func(perm string) []string {
+		if len(rootKinds) <= 1 {
+			return []string{}
+		}
+		roots := usedRoots[perm]
+		if len(roots) == 0 || len(roots) >= len(rootKinds) {
+			return []string{}
+		}
+		var out []string
+		for _, rk := range sortedMapKeys(roots) {
+			out = append(out, c.SubtreeKinds(rk)...)
+		}
+		sort.Strings(out)
+		return out
+	}
+
 	out := make(map[string]servedPermission, len(allKeys))
 	for perm := range allKeys {
 		if meta, ok := c.CustomRoles.Permissions[perm]; ok {
-			bindable := append([]string(nil), meta.BindableAt...)
-			if bindable == nil {
-				bindable = []string{}
+			var bindable []string
+			if len(meta.BindableAt) > 0 {
+				bindable = append([]string(nil), meta.BindableAt...)
+				sort.Strings(bindable)
+			} else {
+				bindable = inferredBindable(perm)
 			}
-			sort.Strings(bindable)
 			out[perm] = servedPermission{
 				Description: meta.Description,
 				BindableAt:  bindable,
@@ -276,7 +386,7 @@ func permissionCatalog(c *Config, routePermissions map[string]bool) map[string]s
 			}
 		} else {
 			out[perm] = servedPermission{
-				BindableAt: []string{},
+				BindableAt: inferredBindable(perm),
 				Assignable: true,
 			}
 		}
@@ -284,12 +394,13 @@ func permissionCatalog(c *Config, routePermissions map[string]bool) map[string]s
 	return out
 }
 
-func identityBody(c *Config, routePermissions map[string]bool) map[string]any {
+func identityBody(c *Config, services map[string]ExpandedService, routePermissions map[string]bool, routePermRoots map[string]map[string]bool) map[string]any {
 	reserved := c.ReservedSlugs
 	if reserved == nil {
 		reserved = []string{}
 	}
 	out := map[string]any{
+		"authz_mode":           c.AuthzMode(),
 		"deletion_grace":       c.EffectiveDeletionGrace(),
 		"permission_separator": c.EffectivePermissionSeparator(),
 		"reserved_slugs":       reserved,
@@ -317,10 +428,10 @@ func identityBody(c *Config, routePermissions map[string]bool) map[string]any {
 					Permissions: declaredCustomPermissions(c),
 				}
 			}
-			out["permission_catalog"] = permissionCatalog(c, routePermissions)
+			out["permission_catalog"] = permissionCatalog(c, routePermissions, routePermRoots)
 		}
 	}
-	if feats := identityRequiredFeatures(c); len(feats) > 0 {
+	if feats := identityRequiredFeatures(c, services); len(feats) > 0 {
 		out["required_features"] = feats
 	}
 	return out
@@ -357,6 +468,13 @@ func mergeRequired(a, b *Required) *Required {
 	return &Required{Permissions: sortedMapKeys(set)}
 }
 
+func servicesRequiredFeatures(_ *Config) []string {
+	// Future breaking /internal/services features register here so older
+	// consumers (such as operator) deterministically refuse snapshots via
+	// CheckRequiredFeatures while ignoring additive fields.
+	return nil
+}
+
 // servicesBody builds `GET /internal/services` — a structured service catalog
 // for consumers such as `operator`, eliminating regex-inversion of gateway paths.
 func servicesBody(c *Config, services map[string]ExpandedService) map[string]any {
@@ -376,14 +494,18 @@ func servicesBody(c *Config, services map[string]ExpandedService) map[string]any
 			}
 			seenIdx[dk] = len(routes)
 			nodeParam := ""
+			userParam := ""
 			if _, isKind := c.Kinds[r.Scope]; isKind {
 				nodeParam = r.Scope + ".id"
+			} else if r.Scope == UserScope && hasPathSegment(r.Upstream, "{user.id}") {
+				userParam = "user.id"
 			}
 			routes = append(routes, ServiceCatalogRoute{
 				Method:      r.Method,
 				Upstream:    r.Upstream,
 				Scope:       r.Scope,
 				NodeParam:   nodeParam,
+				UserParam:   userParam,
 				Permissions: cloneRequired(r.Permissions),
 			})
 		}
@@ -400,9 +522,13 @@ func servicesBody(c *Config, services map[string]ExpandedService) map[string]any
 			Routes:   routes,
 		}
 	}
-	return map[string]any{
+	out := map[string]any{
 		"services": entries,
 	}
+	if feats := servicesRequiredFeatures(c); len(feats) > 0 {
+		out["required_features"] = feats
+	}
+	return out
 }
 
 // UnmarshalServed decodes stored gateway, identity, and optional services JSON

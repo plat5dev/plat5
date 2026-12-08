@@ -96,6 +96,11 @@
       "additionalProperties": false,
       "required": ["routes"],
       "properties": {
+        "path_prefix": {
+          "title": "path_prefix",
+          "description": "Optional literal public path prefix prepended to each route's path in this scope (must be canonical with no `{params}`; not prepended to upstream).",
+          "$ref": "#/$defs/path"
+        },
         "upstream_prefix": {
           "title": "upstream_prefix",
           "description": "Prepended to each route's path to make its default upstream. Placeholders with a dot only ([below](#upstream)).",
@@ -116,9 +121,17 @@
       "additionalProperties": false,
       "required": ["path", "methods"],
       "properties": {
+        "path_prefix": {
+          "title": "path_prefix",
+          "description": "Optional literal public path prefix override for this route, replacing the scope's `path_prefix` (`\"\"` opts out of the scope's prefix; must be canonical with no `{params}` when non-empty; not prepended to upstream).",
+          "oneOf": [
+            { "const": "" },
+            { "$ref": "#/$defs/path" }
+          ]
+        },
         "path": {
           "title": "path",
-          "description": "In a kind scope, relative to the node: `/` is the node itself. In `user` and `public`, absolute.",
+          "description": "In a kind scope, relative to the node (and optional `path_prefix`): `/` is the node (or `path_prefix`) itself. In `user` and `public`, absolute unless `path_prefix` is set on the scope or route.",
           "$ref": "#/$defs/path"
         },
         "upstream": {
@@ -143,7 +156,7 @@
         },
         "permissions": {
           "title": "permissions",
-          "description": "Any one of these permissions admits (single permission string or list), or `any_member` for any active member of the tree (tenancy check; authorizer not consulted). Required for every verb in a kind scope, from the route or the verb. Not in `user` or `public`.",
+          "description": "Any one of these permissions admits (single permission string or list), or `any_member` for any active member of the tree (kind scopes only; authorizer not consulted). Required for every verb in a kind scope, from the route or the verb. Optional in `user` scope (permission string or list only, never `any_member`, and cannot be combined with `require_jwt: true`) to allow permission-narrowed personal keys (with `allow_user_scope: true`) and scoped JWTs carrying a matching permission; un-narrowed user credentials pass regardless, while un-permissioned `user` routes refuse narrowed credentials. Not in `public`.",
           "$ref": "#/$defs/permissions"
         },
         "rate_limit": {

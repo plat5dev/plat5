@@ -11,12 +11,15 @@ pub struct KindDoc {
     #[serde(default)]
     pub parent: Option<String>,
     #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
     pub list_permission: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Kinds {
     parents: HashMap<String, Option<String>>,
+    paths: HashMap<String, Option<String>>,
     list_permissions: HashMap<String, Option<String>>,
 }
 
@@ -26,6 +29,10 @@ impl Kinds {
             parents: kinds
                 .iter()
                 .map(|(name, kind)| (name.clone(), kind.parent.clone()))
+                .collect(),
+            paths: kinds
+                .iter()
+                .map(|(name, kind)| (name.clone(), kind.path.clone()))
                 .collect(),
             list_permissions: kinds
                 .iter()
@@ -38,6 +45,45 @@ impl Kinds {
         self.list_permissions
             .get(kind)
             .and_then(|opt| opt.as_deref())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Full public node path for `kind` (ancestor paths joined root-first),
+    /// or `None` when any kind in the chain omitted `path`.
+    pub fn node_path(&self, kind: &str) -> Option<String> {
+        let chain = self.chain(kind).ok()?;
+        let mut full = String::new();
+        for k in &chain {
+            let seg = self.paths.get(k)?.as_deref()?;
+            if seg.is_empty() {
+                return None;
+            }
+            full.push_str(seg);
+        }
+        Some(full)
+    }
+
+    /// If `route_path` is the direct child collection route of some child kind
+    /// under `parent_kind` (e.g. `/orgs/{organization}/projects`), returns that
+    /// child kind's declared `list_permission`.
+    pub fn child_list_permission(&self, parent_kind: &str, route_path: &str) -> Option<&str> {
+        let parent_path = self.node_path(parent_kind)?;
+        for (child_kind, parent) in &self.parents {
+            if parent.as_deref() != Some(parent_kind) {
+                continue;
+            }
+            let Some(child_path) = self.paths.get(child_kind).and_then(|opt| opt.as_deref()) else {
+                continue;
+            };
+            let suffix = format!("/{{{child_kind}}}");
+            let Some(collection) = child_path.strip_suffix(&suffix) else {
+                continue;
+            };
+            if route_path == format!("{parent_path}{collection}") {
+                return self.list_permission(child_kind);
+            }
+        }
+        None
     }
 
     /// `kind` and its ancestors, root first. Err when the parents don't lead to a root.
@@ -115,5 +161,30 @@ mod tests {
         }));
         assert!(k.chain("a").is_err());
         assert!(k.chain("c").is_err());
+    }
+
+    #[test]
+    fn child_list_permission_matches_child_collection_paths() {
+        let k = kinds(json!({
+            "organization": { "path": "/orgs/{organization}", "list_permission": "organization:read" },
+            "project": { "parent": "organization", "path": "/projects/{project}", "list_permission": "project:read" },
+            "environment": { "parent": "project", "path": "/envs/{environment}", "list_permission": "env:read" }
+        }));
+        assert_eq!(
+            k.child_list_permission("organization", "/orgs/{organization}/projects"),
+            Some("project:read")
+        );
+        assert_eq!(
+            k.child_list_permission("project", "/orgs/{organization}/projects/{project}/envs"),
+            Some("env:read")
+        );
+        assert_eq!(
+            k.child_list_permission("organization", "/orgs/{organization}/roles"),
+            None
+        );
+        assert_eq!(
+            k.child_list_permission("organization", "/orgs/{organization}/members/lookup"),
+            None
+        );
     }
 }

@@ -11,12 +11,19 @@ use super::{
 };
 use crate::auth::admit::{credential_hash, Admit, AdmitCredential};
 use crate::auth::{AuthError, AuthType, Presented};
-use crate::authorizer::{Authorizer, AuthorizerSpec, AuthzenRequest};
+use crate::authorizer::{Authorizer, AuthorizerSpec, AuthzMode, AuthzenRequest};
 use crate::rate_limit::{Bucket, RateLimitInfo};
 use crate::route_map::{Policy, RouteMap, Scope};
 
 /// The most checks one call takes.
 pub const MAX_CHECKS: usize = 100;
+/// Maximum total expanded AuthZEN evaluations allowed per `POST /access/routes`
+/// call (prevents multi-action routes from amplifying 100 checks into many PDP
+/// round trips).
+pub const MAX_BATCH_EVALUATIONS: usize = crate::authorizer::MAX_BATCH_EVALUATIONS;
+/// Maximum distinct uncached `NotAdmitted` lookups allowed in one
+/// `POST /access/routes` call before counting refusals and failing closed.
+pub const MAX_UNCACHED_NOT_ADMITTED: usize = 10;
 /// The longest `path` a check takes, in bytes.
 pub const MAX_CHECK_PATH: usize = 2048;
 /// The largest body the call reads.
@@ -131,6 +138,7 @@ enum CheckRefused {
 
 enum CheckOutcome {
     Decided(bool),
+    UncachedNotAdmitted,
     External(Vec<AuthzenRequest>),
 }
 
@@ -170,7 +178,15 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
     ) -> Result<Checked, Rejection> {
         let mut cred = RequestCredential::default();
         self.check_routes_with_authorizer(
-            routes, defaults, None, credential, checks, ip, "", &mut cred,
+            routes,
+            defaults,
+            AuthzMode::Rbac,
+            None,
+            credential,
+            checks,
+            ip,
+            "",
+            &mut cred,
         )
         .await
     }
@@ -190,6 +206,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         &self,
         routes: &RouteMap,
         defaults: &[Policy],
+        authz_mode: AuthzMode,
         authorizer: Option<&AuthorizerSpec>,
         credential: &AdmitCredential,
         checks: &[Check],
@@ -205,6 +222,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         let mut credential_verified = matches!(credential, AdmitCredential::Idp { .. });
         let mut rate_limit = None;
         let mut rate_limited = false;
+        let mut uncached_not_admitted = 0usize;
 
         // A JWT is already cryptographically verified, so rate-limit it before
         // touching identity at all.
@@ -219,6 +237,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
                     routes,
                     check,
                     credential,
+                    authz_mode,
                     authorizer,
                     ip,
                     request_id,
@@ -228,7 +247,22 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
                 .await
             {
                 Ok(CheckOutcome::Decided(ans)) => allowed[idx] = ans,
+                Ok(CheckOutcome::UncachedNotAdmitted) => {
+                    allowed[idx] = false;
+                    uncached_not_admitted += 1;
+                    if uncached_not_admitted > MAX_UNCACHED_NOT_ADMITTED {
+                        let rejection = Rejection::BatchLimitExceeded(
+                            "checks exceed maximum uncached denials per request.",
+                        );
+                        return Err(self.count_refusal(ip).await.unwrap_or(rejection));
+                    }
+                }
                 Ok(CheckOutcome::External(reqs)) => {
+                    if pending.len().saturating_add(reqs.len()) > MAX_BATCH_EVALUATIONS {
+                        return Err(Rejection::BatchLimitExceeded(
+                            "checks exceed maximum authorizer evaluations per request.",
+                        ));
+                    }
                     for req in reqs {
                         pending.push((idx, req));
                     }
@@ -286,6 +320,7 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         routes: &RouteMap,
         check: &Check,
         credential: &AdmitCredential,
+        authz_mode: AuthzMode,
         authorizer: Option<&AuthorizerSpec>,
         ip: &str,
         request_id: &str,
@@ -316,15 +351,27 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
                 return Err(CheckRefused::Credential(auth_type));
             }
             AdmitOutcome::Unavailable => return Err(CheckRefused::Unavailable),
-            AdmitOutcome::UserRouteForbidden | AdmitOutcome::NotAdmitted { .. } => {
+            AdmitOutcome::UserRouteForbidden => {
                 *credential_verified = true;
                 return Ok(CheckOutcome::Decided(false));
             }
+            AdmitOutcome::NotAdmitted { cache_hit, .. } => {
+                *credential_verified = true;
+                return Ok(if cache_hit {
+                    CheckOutcome::Decided(false)
+                } else {
+                    CheckOutcome::UncachedNotAdmitted
+                });
+            }
         };
-        match prepare_authorization(&matched, &caller, authorizer, ip, request_id) {
+        match prepare_authorization(&matched, &caller, authz_mode, authorizer, ip, request_id) {
             Ok(AuthzDecision::Allow) => Ok(CheckOutcome::Decided(true)),
-            Ok(AuthzDecision::Deny) | Err(_) => Ok(CheckOutcome::Decided(false)),
+            Ok(AuthzDecision::Deny) | Err(Rejection::BadPathParam) => {
+                Ok(CheckOutcome::Decided(false))
+            }
             Ok(AuthzDecision::External { requests }) => Ok(CheckOutcome::External(requests)),
+            Err(Rejection::Unavailable) => Err(CheckRefused::Unavailable),
+            Err(_) => Ok(CheckOutcome::Decided(false)),
         }
     }
 

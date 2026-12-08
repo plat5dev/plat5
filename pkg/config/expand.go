@@ -13,17 +13,19 @@ type atValue[T any] struct {
 }
 
 type routeSpec struct {
-	service        string
-	scope          string
-	path           string
-	pathAt         string
-	upstream       *atValue[string]
-	prefix         *atValue[string]
-	verbs          []verbSpec
-	allowDeleted   *atValue[bool]
-	routeRateLimit *atValue[RateLimit]
-	routeResource  *atValue[Resource]
-	routeReqJWT    *atValue[bool]
+	service         string
+	scope           string
+	path            string
+	pathAt          string
+	scopePathPrefix *atValue[string]
+	pathPrefix      *atValue[string]
+	upstream        *atValue[string]
+	prefix          *atValue[string]
+	verbs           []verbSpec
+	allowDeleted    *atValue[bool]
+	routeRateLimit  *atValue[RateLimit]
+	routeResource   *atValue[Resource]
+	routeReqJWT     *atValue[bool]
 }
 
 type verbSpec struct {
@@ -55,6 +57,10 @@ func extractSpecs(c *Config) []routeSpec {
 		for _, scopeName := range scopeNames {
 			sc := svc.Scopes[scopeName]
 			scopeAt := fmt.Sprintf("services.%s.scopes.%s", svcName, scopeName)
+			var pathPrefix *atValue[string]
+			if sc.PathPrefix != "" {
+				pathPrefix = &atValue[string]{value: sc.PathPrefix, at: scopeAt + ".path_prefix"}
+			}
 			var prefix *atValue[string]
 			if sc.UpstreamPrefix != "" {
 				prefix = &atValue[string]{value: sc.UpstreamPrefix, at: scopeAt + ".upstream_prefix"}
@@ -76,13 +82,23 @@ func extractSpecs(c *Config) []routeSpec {
 					return VerbOrder(verbs[a].method) < VerbOrder(verbs[b].method)
 				})
 
+				effPathPrefix := pathPrefix
+				if route.PathPrefix != nil {
+					if *route.PathPrefix == "" {
+						effPathPrefix = nil
+					} else {
+						effPathPrefix = &atValue[string]{value: *route.PathPrefix, at: routeAt + ".path_prefix"}
+					}
+				}
 				spec := routeSpec{
-					service: svcName,
-					scope:   scopeName,
-					path:    route.Path,
-					pathAt:  routeAt + ".path",
-					prefix:  prefix,
-					verbs:   verbs,
+					service:         svcName,
+					scope:           scopeName,
+					path:            route.Path,
+					pathAt:          routeAt + ".path",
+					scopePathPrefix: pathPrefix,
+					pathPrefix:      effPathPrefix,
+					prefix:          prefix,
+					verbs:           verbs,
 				}
 				if route.Upstream != "" {
 					spec.upstream = &atValue[string]{value: route.Upstream, at: routeAt + ".upstream"}
@@ -140,15 +156,23 @@ func buildVerbSpec(method, routeAt string, route Route, verb *MethodConfig, verb
 	}
 }
 
-func computePublicPath(c *Config, scope, routePath string) string {
-	if _, ok := c.Kinds[scope]; !ok {
+func joinSubpath(prefix, routePath string) string {
+	switch {
+	case prefix == "" || prefix == "/":
 		return routePath
+	case routePath == "/":
+		return prefix
+	default:
+		return prefix + routePath
 	}
-	node := c.NodePath(scope)
-	if routePath == "/" {
-		return node
+}
+
+func computePublicPath(c *Config, scope, pathPrefix, routePath string) string {
+	rel := joinSubpath(pathPrefix, routePath)
+	if _, ok := c.Kinds[scope]; !ok {
+		return rel
 	}
-	return node + routePath
+	return joinSubpath(c.NodePath(scope), rel)
 }
 
 func resolvedUpstream(spec routeSpec) string {
@@ -159,25 +183,22 @@ func resolvedUpstream(spec routeSpec) string {
 	if spec.prefix != nil {
 		prefix = spec.prefix.value
 	}
-	switch {
-	case prefix == "":
-		return spec.path
-	case spec.path == "/":
-		return prefix
-	default:
-		return prefix + spec.path
-	}
+	return joinSubpath(prefix, spec.path)
 }
 
 func expandSpec(c *Config, spec routeSpec) []ExpandedRoute {
 	_, isKind := c.Kinds[spec.scope]
-	pub := computePublicPath(c, spec.scope, spec.path)
+	pathPrefix := ""
+	if spec.pathPrefix != nil {
+		pathPrefix = spec.pathPrefix.value
+	}
+	pub := computePublicPath(c, spec.scope, pathPrefix, spec.path)
 	upstream := resolvedUpstream(spec)
 
 	out := make([]ExpandedRoute, 0, len(spec.verbs))
 	for _, v := range spec.verbs {
 		var perms *Required
-		if isKind && v.permissions != nil {
+		if (isKind || spec.scope == UserScope) && v.permissions != nil {
 			pCopy := v.permissions.value
 			perms = &pCopy
 		}
@@ -255,6 +276,9 @@ func assembleServices(
 			read = defaults.Timeouts.Read
 		}
 		mb := defaults.MaxBodyBytes
+		if isBuiltin {
+			mb = DefaultBuiltinMaxBodyBytes
+		}
 		if maxBody != nil {
 			mb = *maxBody
 		}

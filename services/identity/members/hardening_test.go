@@ -185,6 +185,76 @@ func TestLayerBPermissionCeilingEnforcement(t *testing.T) {
 	if r.status != 403 || r.code() != "FORBIDDEN" {
 		t.Fatalf("CreateMemberKey escape from narrowed credential: got %d %v, want 403", r.status, r.body)
 	}
+
+	// 8. Project-only member (no binding on org.ID, writer on proj.ID) CAN create a
+	// narrowed member key without tripping an inversion at root.ID.
+	projOnlyU := e.person("projonly")
+	projOnlyResp := e.call(http.MethodPost, "/nodes/"+org.ID+"/members", "",
+		fmt.Sprintf(`{"idp":{"issuer":"https://idp.test","subject":%q}}`, "projonly-"+projOnlyU))
+	e.expect(projOnlyResp, 201, "add member with no org role")
+	projOnlyM := projOnlyResp.str("id")
+	e.bind(proj, projOnlyM, "writer")
+	e.expect(e.callAs(http.MethodPost, "/nodes/"+org.ID+"/members/"+projOnlyM+"/keys", projOnlyM, nil,
+		`{"name":"proj-narrow","allowed_permissions":["project:read"]}`), 201, "project-only member narrowed self-key")
+	// Same project-only member calling with a narrowed credential still cannot mint a wider key.
+	r = e.callAs(http.MethodPost, "/nodes/"+org.ID+"/members/"+projOnlyM+"/keys", projOnlyM, &narrowed,
+		`{"name":"proj-wide","allowed_permissions":["project:write"]}`)
+	if r.status != 403 || r.code() != "FORBIDDEN" {
+		t.Fatalf("project-only narrowed credential escalation: got %d %v, want 403", r.status, r.body)
+	}
+
+	// 9. Soft-deleted node escalation bypass: group bound to a soft-deleted project
+	// still enforces ceiling for non-owners while allowing a legitimate project owner.
+	delProj := e.child(org, "project", "SoftDel")
+	delGrpResp := e.callAs(http.MethodPost, "/nodes/"+org.ID+"/groups", ownerM, nil, `{"name":"DeletedProjOwners"}`)
+	e.expect(delGrpResp, 201, "create group for deleted project")
+	delGroupID := delGrpResp.str("id")
+	e.expect(e.callAs(http.MethodPost, "/nodes/"+delProj.ID+"/bindings", ownerM, nil,
+		fmt.Sprintf(`{"group_id":%q,"role":"owner"}`, delGroupID)), 201, "bind owner to group on project")
+	delOwnerU := e.person("delowner")
+	delOwnerResp := e.call(http.MethodPost, "/nodes/"+org.ID+"/members", "",
+		fmt.Sprintf(`{"idp":{"issuer":"https://idp.test","subject":%q}}`, "delowner-"+delOwnerU))
+	e.expect(delOwnerResp, 201, "add delowner member")
+	delOwnerM := delOwnerResp.str("id")
+	e.bind(delProj, delOwnerM, "owner")
+	if _, err := e.nodes.Delete(e.ctx, e.snap(), delProj.ID); err != nil {
+		t.Fatal(err)
+	}
+	// adminM does NOT hold owner on delProj -> MUST be blocked from joining delGroupID!
+	r = e.callAs(http.MethodPost, "/nodes/"+org.ID+"/groups/"+delGroupID+"/members", adminM, nil,
+		fmt.Sprintf(`{"member_id":%q}`, targetM))
+	if r.status != 403 || r.code() != "FORBIDDEN" {
+		t.Fatalf("soft-deleted node group escalation: got %d %v, want 403", r.status, r.body)
+	}
+	// delOwnerM DOES hold owner directly on delProj -> MUST still pass!
+	e.expect(e.callAs(http.MethodPost, "/nodes/"+org.ID+"/groups/"+delGroupID+"/members", delOwnerM, nil,
+		fmt.Sprintf(`{"member_id":%q}`, targetM)), 201, "deleted project direct owner adds group member")
+
+	// 10. ListChildren enforces X-Plat5-Credential-Permissions (no "*" wildcard) and
+	// bypasses filtering for operator-plane calls even with X-Plat5-Member-Id.
+	orgOnly := "organization:read"
+	starOnly := "*"
+	r = e.callAs(http.MethodGet, "/nodes/"+org.ID+"/children/project", ownerM, &orgOnly, "")
+	e.expect(r, 200, "list children narrowed without list_permission")
+	if got := r.list("nodes"); len(got) != 0 {
+		t.Fatalf("narrowed credential without project:read must see 0 projects, got %d", len(got))
+	}
+	r = e.callAs(http.MethodGet, "/nodes/"+org.ID+"/children/project", ownerM, &starOnly, "")
+	e.expect(r, 200, "list children narrowed to *")
+	if got := r.list("nodes"); len(got) != 0 {
+		t.Fatalf("narrowed credential with [*] must NOT act as wildcard, got %d", len(got))
+	}
+	r = e.callAs(http.MethodGet, "/nodes/"+org.ID+"/children/project", ownerM, &narrowed, "")
+	e.expect(r, 200, "list children narrowed with project:read")
+	if got := r.list("nodes"); len(got) != 1 {
+		t.Fatalf("narrowed credential with project:read should see 1 active project, got %d", len(got))
+	}
+	// Operator header bypasses ceiling AND ListChildren filtering even when X-Plat5-Member-Id is set.
+	opResp := e.send(e.app, http.MethodPost, "/nodes/"+proj.ID+"/bindings", map[string]string{
+		access.HeaderOperatorID: "op-1",
+		access.HeaderMemberID:   adminM,
+	}, fmt.Sprintf(`{"member_id":%q,"role":"owner"}`, targetM))
+	e.expect(opResp, 201, "operator with as-member bypasses Layer B ceiling")
 }
 
 func TestDeleteLastIdPLinkRefusedAndInvalidatesMembers(t *testing.T) {
@@ -265,10 +335,10 @@ func TestInviteGrantCapAndRedeemRoleRevalidation(t *testing.T) {
 	org, _ := e.org(owner, "Acme")
 	proj := e.child(org, "project", "Alpha")
 
-	// Over 50 grants must be rejected with 422.
+	// Over 31 grants must be rejected with 422 (aligned with gateway MAX_NAMED_NODES = 32).
 	var sb strings.Builder
 	sb.WriteString(`{"role":"org_admin","grants":[`)
-	for i := range 51 {
+	for i := range 32 {
 		if i > 0 {
 			sb.WriteByte(',')
 		}
@@ -276,8 +346,8 @@ func TestInviteGrantCapAndRedeemRoleRevalidation(t *testing.T) {
 	}
 	sb.WriteString(`]}`)
 	r := e.call(http.MethodPost, "/nodes/"+org.ID+"/invites", "", sb.String())
-	if r.status != 422 || r.code() != "VALIDATION_ERROR" {
-		t.Fatalf("51 grants: got %d %v, want 422", r.status, r.body)
+	if r.status != 422 || r.code() != "VALIDATION_ERROR" || !strings.Contains(r.message(), "31") {
+		t.Fatalf("32 grants: got %d %v, want 422 mentioning 31", r.status, r.body)
 	}
 
 	// Create invite with a custom role, then delete the custom role before redemption.

@@ -20,6 +20,12 @@ func Connect(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	return ConnectSchema(ctx, databaseURL, Schema)
 }
 
+// ConnectForMigration opens a connection pool for schema migrations with no
+// statement_timeout or idle_in_transaction_session_timeout.
+func ConnectForMigration(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
+	return dbmigrate.ConnectForMigration(ctx, databaseURL, "identity-migrate", Schema)
+}
+
 func ConnectSchema(ctx context.Context, databaseURL, schema string) (*pgxpool.Pool, error) {
 	if databaseURL == "" {
 		return nil, fmt.Errorf("database URL is required")

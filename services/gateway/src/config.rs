@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::auth::jwt::DEFAULT_JWKS_MAX_STALE_TTL;
 use crate::auth::{is_valid_claim_key, IssuerConfig};
-use crate::authorizer::AuthorizerSpec;
+use crate::authorizer::{AuthorizerSpec, DEFAULT_AUTHORIZER_AUTH_SCHEME};
 use crate::client_ip::TrustedProxies;
 use crate::duration::parse_duration;
 use crate::gateway::signing::UpstreamSigner;
@@ -54,6 +55,8 @@ pub struct GatewayConfig {
 
     /// Trusted OIDC/JWT issuers (from `IDP_CONFIG_FILE` or single-issuer `AUTH_*` shorthand).
     pub issuers: Vec<IssuerConfig>,
+    /// Maximum time cached JWKS stay trusted when the IdP JWKS endpoint is unreachable (`JWKS_MAX_STALE_TTL`).
+    pub jwks_max_stale_ttl: Duration,
 
     /// Identity's internal base URL (`IDENTITY_INTERNAL_URL`); admit is at `/internal/admit`.
     pub identity_internal_url: String,
@@ -108,6 +111,8 @@ impl std::error::Error for GatewayConfigError {}
 impl GatewayConfig {
     pub fn from_env() -> Result<Self, GatewayConfigError> {
         let issuers = load_issuers_from_env()?;
+        let jwks_max_stale_ttl =
+            parse_jwks_max_stale_ttl(env::var("JWKS_MAX_STALE_TTL").ok().as_deref())?;
         let identity_internal_url = base_url(require_env("IDENTITY_INTERNAL_URL")?);
         let control_plane_url = base_url(require_env("CONTROL_PLANE_URL")?);
         let valkey_url = optional_module_url(
@@ -149,6 +154,7 @@ impl GatewayConfig {
         let authorizer = parse_authorizer_env(
             env::var("AUTHORIZER_URL").ok().as_deref(),
             env::var("AUTHORIZER_TOKEN").ok().as_deref(),
+            env::var("AUTHORIZER_AUTH_SCHEME").ok().as_deref(),
             env::var("AUTHORIZER_TIMEOUT").ok().as_deref(),
             env::var("AUTHORIZER_CACHE_TTL").ok().as_deref(),
             env::var("AUTHORIZER_NEGATIVE_CACHE_TTL").ok().as_deref(),
@@ -172,6 +178,7 @@ impl GatewayConfig {
             valkey_key_prefix,
 
             issuers,
+            jwks_max_stale_ttl,
 
             identity_internal_url,
 
@@ -232,10 +239,10 @@ fn load_issuers_from_env() -> Result<Vec<IssuerConfig>, GatewayConfigError> {
     }
 
     let issuer = require_env("AUTH_ISSUER")?;
-    if !is_http_url(&issuer) {
+    if let Err(message) = validate_strict_http_url(&issuer, false) {
         return Err(GatewayConfigError::Invalid {
             key: "AUTH_ISSUER",
-            message: "must be an http:// or https:// URL without whitespace".to_string(),
+            message,
         });
     }
     let jwks_uri = env::var("AUTH_JWKS_URI")
@@ -243,10 +250,10 @@ fn load_issuers_from_env() -> Result<Vec<IssuerConfig>, GatewayConfigError> {
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
     if let Some(ref uri) = jwks_uri {
-        if !is_http_url(uri) {
+        if let Err(message) = validate_strict_http_url(uri, true) {
             return Err(GatewayConfigError::Invalid {
                 key: "AUTH_JWKS_URI",
-                message: "must be an http:// or https:// URL without whitespace".to_string(),
+                message,
             });
         }
     }
@@ -338,6 +345,41 @@ fn load_issuers_from_env() -> Result<Vec<IssuerConfig>, GatewayConfigError> {
     }])
 }
 
+/// Rejects any `null` value in a parsed YAML/JSON `IDP_CONFIG_FILE` tree so
+/// `email_claim: null` and other explicit `null` fields fail deterministically
+/// (matching `schema/idp_auth.json`, where no property is nullable).
+fn reject_yaml_nulls(val: &serde_yaml::Value, path: &str) -> Result<(), String> {
+    match val {
+        serde_yaml::Value::Null => {
+            if path.is_empty() {
+                Err("idp config must be a YAML/JSON object".to_string())
+            } else {
+                Err(format!("{path} must not be null"))
+            }
+        }
+        serde_yaml::Value::Sequence(items) => {
+            for (i, item) in items.iter().enumerate() {
+                reject_yaml_nulls(item, &format!("{path}[{i}]"))?;
+            }
+            Ok(())
+        }
+        serde_yaml::Value::Mapping(map) => {
+            for (k, v) in map {
+                let key = k.as_str().unwrap_or("<key>");
+                let child = if path.is_empty() {
+                    key.to_string()
+                } else {
+                    format!("{path}.{key}")
+                };
+                reject_yaml_nulls(v, &child)?;
+            }
+            Ok(())
+        }
+        serde_yaml::Value::Tagged(tagged) => reject_yaml_nulls(&tagged.value, path),
+        _ => Ok(()),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IdpConfigDoc {
@@ -376,7 +418,9 @@ pub fn parse_idp_config(raw: &str) -> Result<Vec<IssuerConfig>, GatewayConfigErr
         key: "IDP_CONFIG_FILE",
         message: msg,
     };
-    let doc: IdpConfigDoc = serde_yaml::from_str(raw).map_err(|e| err(e.to_string()))?;
+    let val: serde_yaml::Value = serde_yaml::from_str(raw).map_err(|e| err(e.to_string()))?;
+    reject_yaml_nulls(&val, "").map_err(err)?;
+    let doc: IdpConfigDoc = serde_yaml::from_value(val).map_err(|e| err(e.to_string()))?;
     if doc.issuers.is_empty() || doc.issuers.len() > 32 {
         return Err(err("issuers must contain between 1 and 32 entries".into()));
     }
@@ -395,11 +439,8 @@ pub fn parse_idp_config(raw: &str) -> Result<Vec<IssuerConfig>, GatewayConfigErr
         if !seen_names.insert(item.name.clone()) {
             return Err(err(format!("{prefix}.name {:?} is duplicated", item.name)));
         }
-        if !is_http_url(&item.issuer) {
-            return Err(err(format!(
-                "{prefix}.issuer {:?} must be an http:// or https:// URL without whitespace",
-                item.issuer
-            )));
+        if let Err(msg) = validate_strict_http_url(&item.issuer, false) {
+            return Err(err(format!("{prefix}.issuer {:?}: {msg}", item.issuer)));
         }
         if !seen_issuers.insert(item.issuer.clone()) {
             return Err(err(format!(
@@ -408,10 +449,8 @@ pub fn parse_idp_config(raw: &str) -> Result<Vec<IssuerConfig>, GatewayConfigErr
             )));
         }
         if let Some(ref uri) = item.jwks_uri {
-            if !is_http_url(uri) {
-                return Err(err(format!(
-                    "{prefix}.jwks_uri {uri:?} must be an http:// or https:// URL without whitespace"
-                )));
+            if let Err(msg) = validate_strict_http_url(uri, true) {
+                return Err(err(format!("{prefix}.jwks_uri {uri:?}: {msg}")));
             }
         }
         if item.audiences.is_empty() || item.audiences.len() > 16 {
@@ -423,9 +462,9 @@ pub fn parse_idp_config(raw: &str) -> Result<Vec<IssuerConfig>, GatewayConfigErr
         let mut audiences = Vec::with_capacity(item.audiences.len());
         for aud in item.audiences {
             let trimmed = aud.trim().to_string();
-            if trimmed.is_empty() || trimmed.len() > 256 {
+            if aud.len() > 256 || trimmed.is_empty() {
                 return Err(err(format!(
-                    "{prefix}.audiences entries must be 1..256 characters"
+                    "{prefix}.audiences entries must be 1..256 non-whitespace characters"
                 )));
             }
             if trimmed == "*" {
@@ -554,10 +593,53 @@ fn is_valid_issuer_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
 }
 
-fn is_http_url(raw: &str) -> bool {
-    (raw.starts_with("https://") || raw.starts_with("http://"))
-        && !raw.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20)
-        && raw.len() > "http://".len()
+fn validate_strict_http_url(raw: &str, allow_query: bool) -> Result<(), String> {
+    let rest = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+        .ok_or_else(|| "must be an http:// or https:// URL".to_string())?;
+    if raw
+        .chars()
+        .any(|c| c <= '\x20' || c == '\x7f' || c.is_whitespace() || c.is_control())
+    {
+        return Err("must not contain whitespace or control characters".to_string());
+    }
+    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#') {
+        return Err("must include a non-empty host".to_string());
+    }
+    if raw.contains('\\') {
+        return Err("must not contain backslashes".to_string());
+    }
+    if raw.contains('#') {
+        return Err("must not contain a fragment".to_string());
+    }
+    if !allow_query && raw.contains('?') {
+        return Err("must not contain a query string".to_string());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if authority.contains('@') {
+        return Err("must not contain userinfo".to_string());
+    }
+    if authority.ends_with(':') {
+        return Err("must not contain an empty port".to_string());
+    }
+    let parsed = reqwest::Url::parse(raw).map_err(|e| format!("invalid URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none_or(str::is_empty) {
+        return Err("must be an http:// or https:// URL with a non-empty host".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("must not contain userinfo".to_string());
+    }
+    if parsed.fragment().is_some() {
+        return Err("must not contain a fragment".to_string());
+    }
+    if !allow_query && parsed.query().is_some() {
+        return Err("must not contain a query string".to_string());
+    }
+    if parsed.port() == Some(0) {
+        return Err("invalid port \"0\"".to_string());
+    }
+    Ok(())
 }
 
 /// Comma-separated non-empty audiences; wildcard `*` is forbidden (Level 3.3).
@@ -652,8 +734,8 @@ fn validate_allowed_typ(items: Vec<String>, label: &str) -> Result<Vec<String>, 
     let mut out = Vec::with_capacity(items.len());
     for raw in items {
         let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > 64
+        if raw.len() > 64
+            || trimmed.is_empty()
             || !trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b))
         {
             return Err(format!(
@@ -661,6 +743,11 @@ fn validate_allowed_typ(items: Vec<String>, label: &str) -> Result<Vec<String>, 
             ));
         }
         let norm = crate::auth::jwt::normalize_typ(trimmed);
+        if norm.is_empty() {
+            return Err(format!(
+                "{label} entries must not be empty after stripping application/ prefix"
+            ));
+        }
         if !seen.insert(norm.clone()) {
             return Err(format!("{label} contains duplicate {trimmed:?}"));
         }
@@ -722,6 +809,53 @@ fn positive_duration_env(
     }
 }
 
+const MAX_TIMEOUT_DURATION_MS: u64 = 36_500 * 86_400 * 1_000;
+
+/// Parses a positive timeout duration supporting `ms`, `s`, `m`, `h`, and `d`
+/// (matching identity and operator `AUTHORIZER_TIMEOUT` parsing), rejecting zero,
+/// negative, leading zeros, invalid units, and values exceeding `36500d`.
+fn parse_positive_timeout_duration(
+    key: &'static str,
+    raw: &str,
+) -> Result<Duration, GatewayConfigError> {
+    let s = raw.trim();
+    let (num_part, mult_ms): (&str, u64) = if let Some(n) = s.strip_suffix("ms") {
+        (n, 1)
+    } else if let Some(n) = s.strip_suffix('s') {
+        (n, 1_000)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 60_000)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3_600_000)
+    } else if let Some(n) = s.strip_suffix('d') {
+        (n, 86_400_000)
+    } else {
+        return Err(GatewayConfigError::Invalid {
+            key,
+            message: format!("{raw:?} is not a positive duration such as 500ms, 2s, 1m, 1h, or 1d"),
+        });
+    };
+    let bytes = num_part.as_bytes();
+    if bytes.is_empty()
+        || !(b'1'..=b'9').contains(&bytes[0])
+        || !bytes[1..].iter().all(u8::is_ascii_digit)
+    {
+        return Err(GatewayConfigError::Invalid {
+            key,
+            message: format!("{raw:?} is not a positive duration such as 500ms, 2s, 1m, 1h, or 1d"),
+        });
+    }
+    let n = num_part
+        .parse::<u64>()
+        .ok()
+        .filter(|&v| v > 0 && v <= MAX_TIMEOUT_DURATION_MS / mult_ms)
+        .ok_or_else(|| GatewayConfigError::Invalid {
+            key,
+            message: format!("{raw:?} exceeds maximum duration (36500d)"),
+        })?;
+    Ok(Duration::from_millis(n * mult_ms))
+}
+
 fn parse_positive_duration(key: &'static str, raw: &str) -> Result<Duration, GatewayConfigError> {
     let duration = parse_duration(raw).ok_or_else(|| GatewayConfigError::Invalid {
         key,
@@ -734,6 +868,13 @@ fn parse_positive_duration(key: &'static str, raw: &str) -> Result<Duration, Gat
         });
     }
     Ok(duration)
+}
+
+fn parse_jwks_max_stale_ttl(raw: Option<&str>) -> Result<Duration, GatewayConfigError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(DEFAULT_JWKS_MAX_STALE_TTL),
+        Some(v) => parse_positive_duration("JWKS_MAX_STALE_TTL", v),
+    }
 }
 
 /// Fail-closed module switch (`RATE_LIMIT_ENABLED`): on unless
@@ -767,13 +908,13 @@ fn optional_module_url(
 }
 
 fn parse_key_prefix(raw: Option<&str>) -> Result<String, GatewayConfigError> {
-    let Some(raw) = raw else {
+    let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(DEFAULT_KEY_PREFIX.to_string());
     };
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_graphic()) {
+    if !raw.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(GatewayConfigError::Invalid {
             key: "VALKEY_KEY_PREFIX",
-            message: "must be non-empty visible ASCII without whitespace".to_string(),
+            message: "must be visible ASCII without whitespace".to_string(),
         });
     }
     Ok(raw.to_string())
@@ -974,16 +1115,64 @@ fn parse_upstream_signer(
         })
 }
 
+/// RFC 7235 / RFC 9110 `auth-scheme = token` (`1*tchar`), bounded to 64 bytes.
+fn is_valid_auth_scheme(scheme: &str) -> bool {
+    !scheme.is_empty() && scheme.len() <= 64 && scheme.bytes().all(is_http_tchar)
+}
+
+fn is_http_tchar(b: u8) -> bool {
+    matches!(
+        b,
+        b'!' | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'\''
+            | b'*'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~'
+            | b'0'..=b'9'
+            | b'A'..=b'Z'
+            | b'a'..=b'z'
+    )
+}
+
+fn parse_authorizer_auth_scheme(raw: Option<&str>) -> Result<String, GatewayConfigError> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_AUTHORIZER_AUTH_SCHEME.to_string());
+    };
+    if raw.is_empty() {
+        return Ok(DEFAULT_AUTHORIZER_AUTH_SCHEME.to_string());
+    }
+    if !is_valid_auth_scheme(raw) {
+        return Err(GatewayConfigError::Invalid {
+            key: "AUTHORIZER_AUTH_SCHEME",
+            message: format!(
+                "{raw:?} must be a valid RFC 7235 auth-scheme token (1..64 HTTP token characters, no whitespace or control characters)"
+            ),
+        });
+    }
+    Ok(raw.to_string())
+}
+
 fn parse_authorizer_env(
     url_raw: Option<&str>,
     token_raw: Option<&str>,
+    auth_scheme_raw: Option<&str>,
     timeout_raw: Option<&str>,
     cache_ttl_raw: Option<&str>,
     neg_cache_ttl_raw: Option<&str>,
 ) -> Result<Option<AuthorizerSpec>, GatewayConfigError> {
+    let auth_scheme = parse_authorizer_auth_scheme(auth_scheme_raw)?;
     let timeout = match timeout_raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => DEFAULT_AUTHORIZER_TIMEOUT,
-        Some(raw) => parse_positive_duration("AUTHORIZER_TIMEOUT", raw)?,
+        Some(raw) => parse_positive_timeout_duration("AUTHORIZER_TIMEOUT", raw)?,
     };
     let cache_ttl = match cache_ttl_raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => DEFAULT_AUTHORIZER_CACHE_TTL,
@@ -1081,7 +1270,7 @@ fn parse_authorizer_env(
         None => None,
         Some(tok) => {
             if tok.bytes().any(|b| !(0x20..0x7f).contains(&b))
-                || reqwest::header::HeaderValue::from_str(&format!("Bearer {tok}")).is_err()
+                || reqwest::header::HeaderValue::from_str(&format!("{auth_scheme} {tok}")).is_err()
             {
                 return Err(GatewayConfigError::Invalid {
                     key: "AUTHORIZER_TOKEN",
@@ -1099,6 +1288,7 @@ fn parse_authorizer_env(
         cache_ttl,
         negative_cache_ttl,
         token,
+        auth_scheme,
         roles_property: None,
         require_roles: false,
     }))
@@ -1265,6 +1455,168 @@ issuers:
     }
 
     #[test]
+    fn idp_config_validation_parity_edge_cases() {
+        let valid = r#"
+issuers:
+  - name: okta
+    issuer: https://okta.example.com/oauth2/default
+    jwks_uri: https://okta.example.com/oauth2/default/v1/keys?v=1
+    audiences: ["  api  ", "console"]
+    allowed_typ: ["  application/AT+JWT  ", "JWT"]
+  - name: local
+    issuer: http://[::1]:5556/dex
+    audiences: [plat5]
+    email_claim: ""
+"#;
+        let issuers = parse_idp_config(valid).unwrap();
+        assert_eq!(issuers[0].email_claim.as_deref(), Some("email"));
+        assert_eq!(issuers[1].email_claim, None);
+        assert_eq!(issuers[0].audiences, vec!["api", "console"]);
+        assert_eq!(
+            issuers[0].allowed_typ.as_deref(),
+            Some(&["at+jwt".to_string(), "jwt".to_string()][..])
+        );
+
+        let reject_cases: &[(&str, &str)] = &[
+            (
+                "email_claim_null_yaml",
+                "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [api]\n    email_claim: null\n",
+            ),
+            (
+                "email_claim_null_json",
+                r#"{"issuers":[{"name":"a","issuer":"https://idp.example.com","audiences":["api"],"email_claim":null}]}"#,
+            ),
+            (
+                "jwks_uri_null",
+                "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    jwks_uri: null\n    audiences: [api]\n",
+            ),
+            (
+                "allowed_typ_null",
+                "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [api]\n    allowed_typ: null\n",
+            ),
+            (
+                "policy_claims_null",
+                "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [api]\n    policy_claims: null\n",
+            ),
+            (
+                "allowed_typ_application_dup",
+                "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [api]\n    allowed_typ: [at+jwt, application/AT+JWT]\n",
+            ),
+            (
+                "allowed_typ_empty_after_prefix",
+                "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [api]\n    allowed_typ: [\"application/\"]\n",
+            ),
+            (
+                "allowed_typ_space",
+                "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [api]\n    allowed_typ: [\"bad typ\"]\n",
+            ),
+            (
+                "allowed_typ_non_ascii",
+                "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [api]\n    allowed_typ: [\"at+j\u{1e85}t\"]\n",
+            ),
+            (
+                "allowed_typ_empty_list",
+                "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [api]\n    allowed_typ: []\n",
+            ),
+            (
+                "issuer_empty_host_https",
+                "issuers:\n  - name: a\n    issuer: \"https://\"\n    audiences: [api]\n",
+            ),
+            (
+                "issuer_empty_host_with_jwks",
+                "issuers:\n  - name: a\n    issuer: \"https://\"\n    jwks_uri: https://idp.example.com/jwks\n    audiences: [api]\n",
+            ),
+            (
+                "issuer_triple_slash",
+                "issuers:\n  - name: a\n    issuer: \"http:///\"\n    audiences: [api]\n",
+            ),
+            (
+                "issuer_missing_host_port_only",
+                "issuers:\n  - name: a\n    issuer: \"http://:8080\"\n    audiences: [api]\n",
+            ),
+            (
+                "issuer_empty_port",
+                "issuers:\n  - name: a\n    issuer: \"https://idp.example.com:\"\n    audiences: [api]\n",
+            ),
+            (
+                "issuer_port_zero",
+                "issuers:\n  - name: a\n    issuer: \"https://idp.example.com:0\"\n    audiences: [api]\n",
+            ),
+            (
+                "issuer_userinfo",
+                "issuers:\n  - name: a\n    issuer: \"https://user:pass@idp.example.com\"\n    audiences: [api]\n",
+            ),
+            (
+                "issuer_empty_userinfo",
+                "issuers:\n  - name: a\n    issuer: \"https://@idp.example.com\"\n    audiences: [api]\n",
+            ),
+            (
+                "issuer_fragment",
+                "issuers:\n  - name: a\n    issuer: \"https://idp.example.com#frag\"\n    audiences: [api]\n",
+            ),
+            (
+                "issuer_trailing_fragment",
+                "issuers:\n  - name: a\n    issuer: \"https://idp.example.com#\"\n    audiences: [api]\n",
+            ),
+            (
+                "issuer_query",
+                "issuers:\n  - name: a\n    issuer: \"https://idp.example.com?a=1\"\n    audiences: [api]\n",
+            ),
+            (
+                "issuer_trailing_query",
+                "issuers:\n  - name: a\n    issuer: \"https://idp.example.com?\"\n    audiences: [api]\n",
+            ),
+            (
+                "jwks_empty_host",
+                "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    jwks_uri: \"https://\"\n    audiences: [api]\n",
+            ),
+            (
+                "jwks_triple_slash",
+                "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    jwks_uri: \"http:///\"\n    audiences: [api]\n",
+            ),
+            (
+                "jwks_userinfo",
+                "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    jwks_uri: \"https://user:pass@idp.example.com/jwks\"\n    audiences: [api]\n",
+            ),
+            (
+                "jwks_fragment",
+                "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    jwks_uri: \"https://idp.example.com/jwks#frag\"\n    audiences: [api]\n",
+            ),
+            (
+                "audience_whitespace_only",
+                "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [\"   \"]\n",
+            ),
+            (
+                "audience_trimmed_wildcard",
+                "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [\" * \"]\n",
+            ),
+            (
+                "audience_duplicate_after_trim",
+                "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [\"api\", \" api \"]\n",
+            ),
+            (
+                "subject_claim_space",
+                "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [api]\n    subject_claim: \"bad claim\"\n",
+            ),
+            (
+                "email_verified_claim_space",
+                "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [api]\n    email_verified_claim: \"bad claim\"\n",
+            ),
+            (
+                "policy_claims_invalid_value",
+                "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [api]\n    policy_claims:\n      roles: \"bad claim\"\n",
+            ),
+        ];
+
+        for (name, raw) in reject_cases {
+            assert!(
+                parse_idp_config(raw).is_err(),
+                "{name}: expected rejection for {raw:?}"
+            );
+        }
+    }
+
+    #[test]
     fn require_non_empty_rejects_missing_empty_and_whitespace() {
         assert!(matches!(
             require_non_empty("AUTH_ISSUER", Err(env::VarError::NotPresent)),
@@ -1311,10 +1663,13 @@ issuers:
     #[test]
     fn valkey_key_prefix_defaults_and_validates() {
         assert_eq!(parse_key_prefix(None).unwrap(), DEFAULT_KEY_PREFIX);
+        assert_eq!(parse_key_prefix(Some("")).unwrap(), DEFAULT_KEY_PREFIX);
+        assert_eq!(parse_key_prefix(Some("   ")).unwrap(), DEFAULT_KEY_PREFIX);
+        assert_eq!(parse_key_prefix(Some("\t\n")).unwrap(), DEFAULT_KEY_PREFIX);
         assert_eq!(parse_key_prefix(Some("dep-1:rl:")).unwrap(), "dep-1:rl:");
-        assert!(parse_key_prefix(Some("")).is_err());
         assert!(parse_key_prefix(Some("bad prefix")).is_err());
         assert!(parse_key_prefix(Some("bad\t")).is_err());
+        assert!(parse_key_prefix(Some(" dep-1:rl:")).is_err());
     }
 
     #[test]
@@ -1402,19 +1757,25 @@ issuers:
     #[test]
     fn authorizer_env_parses_and_validates() {
         // Unset / blank returns None.
-        assert!(parse_authorizer_env(None, None, None, None, None)
+        assert!(parse_authorizer_env(None, None, None, None, None, None)
             .unwrap()
             .is_none());
-        assert!(
-            parse_authorizer_env(Some("   "), Some("  "), Some(""), Some(""), Some(""))
-                .unwrap()
-                .is_none()
-        );
+        assert!(parse_authorizer_env(
+            Some("   "),
+            Some("  "),
+            Some(""),
+            Some(""),
+            Some(""),
+            Some("")
+        )
+        .unwrap()
+        .is_none());
 
-        // Valid URL, token, and durations.
+        // Valid URL, token, auth_scheme, and durations.
         let spec = parse_authorizer_env(
             Some("  https://pdp.example.com:8443/authzen/  "),
             Some("  tok-abc_123  "),
+            Some("basic"),
             Some("5s"),
             Some("30s"),
             Some("0s"),
@@ -1423,23 +1784,87 @@ issuers:
         .unwrap();
         assert_eq!(spec.url, "https://pdp.example.com:8443/authzen");
         assert_eq!(spec.token.as_deref(), Some("tok-abc_123"));
+        assert_eq!(spec.auth_scheme, "basic");
         assert_eq!(spec.timeout, Duration::from_secs(5));
         assert_eq!(spec.cache_ttl, Duration::from_secs(30));
         assert_eq!(spec.negative_cache_ttl, Duration::ZERO);
 
-        // Defaults when optional fields are omitted.
-        let defaults = parse_authorizer_env(Some("http://topaz:8383/"), None, None, None, None)
-            .unwrap()
-            .unwrap();
+        // Defaults when optional fields are omitted (including default "Bearer" scheme).
+        let defaults =
+            parse_authorizer_env(Some("http://topaz:8383/"), None, None, None, None, None)
+                .unwrap()
+                .unwrap();
         assert_eq!(defaults.url, "http://topaz:8383");
         assert_eq!(defaults.token, None);
+        assert_eq!(defaults.auth_scheme, DEFAULT_AUTHORIZER_AUTH_SCHEME);
         assert_eq!(defaults.timeout, DEFAULT_AUTHORIZER_TIMEOUT);
         assert_eq!(defaults.cache_ttl, DEFAULT_AUTHORIZER_CACHE_TTL);
         assert_eq!(defaults.negative_cache_ttl, DEFAULT_AUTHORIZER_CACHE_TTL);
 
+        // Empty AUTHORIZER_AUTH_SCHEME (e.g. Compose `${AUTHORIZER_AUTH_SCHEME:-}`) defaults to Bearer.
+        let empty_scheme = parse_authorizer_env(
+            Some("http://cerbos:3592"),
+            Some("tok"),
+            Some(""),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(empty_scheme.auth_scheme, "Bearer");
+
+        // Case-insensitive Bearer/Basic and clean RFC 7235 auth-scheme tokens are accepted.
+        for valid_scheme in [
+            "Bearer", "bearer", "BEARER", "basic", "Basic", "ApiKey", "Token-v2",
+        ] {
+            let parsed = parse_authorizer_env(
+                Some("http://topaz:8383"),
+                Some("tok"),
+                Some(valid_scheme),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(parsed.auth_scheme, valid_scheme);
+        }
+
+        // Invalid AUTHORIZER_AUTH_SCHEME (whitespace, control chars, non-tchar, overly long) fails
+        // even when AUTHORIZER_URL is unset.
+        let too_long = "a".repeat(65);
+        for bad_scheme in [
+            " ",
+            "   ",
+            " Bearer",
+            "Bearer ",
+            "Bearer extra",
+            "basic\t",
+            "basic\r\nX-Injected: 1",
+            "basic\n",
+            "basic\x00",
+            "basic\x7f",
+            "Basic:",
+            "Basic/1",
+            "bäsic",
+            too_long.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    parse_authorizer_env(None, None, Some(bad_scheme), None, None, None),
+                    Err(GatewayConfigError::Invalid {
+                        key: "AUTHORIZER_AUTH_SCHEME",
+                        ..
+                    })
+                ),
+                "expected AUTHORIZER_AUTH_SCHEME error for {bad_scheme:?}"
+            );
+        }
+
         // Token without URL is rejected.
         assert!(matches!(
-            parse_authorizer_env(None, Some("tok"), None, None, None),
+            parse_authorizer_env(None, Some("tok"), None, None, None, None),
             Err(GatewayConfigError::Invalid {
                 key: "AUTHORIZER_TOKEN",
                 ..
@@ -1447,29 +1872,64 @@ issuers:
         ));
 
         // Invalid durations fail even when AUTHORIZER_URL is unset.
+        for (raw, want) in [
+            ("500ms", Duration::from_millis(500)),
+            ("1ms", Duration::from_millis(1)),
+            ("2s", Duration::from_secs(2)),
+            ("1m", Duration::from_secs(60)),
+            ("1h", Duration::from_secs(3600)),
+            ("1d", Duration::from_secs(86_400)),
+            ("36500d", Duration::from_secs(36_500 * 86_400)),
+        ] {
+            let spec =
+                parse_authorizer_env(Some("http://topaz:8383"), None, None, Some(raw), None, None)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(spec.timeout, want, "AUTHORIZER_TIMEOUT={raw:?}");
+        }
+        for bad_timeout in [
+            "0ms",
+            "0s",
+            "0m",
+            "0h",
+            "0d",
+            "05s",
+            "-500ms",
+            "-1s",
+            "+2s",
+            "1.5s",
+            "500 ms",
+            "1m30s",
+            "100us",
+            "100ns",
+            "1w",
+            "10",
+            "ms",
+            "nope",
+            "36501d",
+            "3153600000001ms",
+            "99999999999999999999s",
+        ] {
+            assert!(
+                matches!(
+                    parse_authorizer_env(None, None, None, Some(bad_timeout), None, None),
+                    Err(GatewayConfigError::Invalid {
+                        key: "AUTHORIZER_TIMEOUT",
+                        ..
+                    })
+                ),
+                "expected AUTHORIZER_TIMEOUT error for {bad_timeout:?}"
+            );
+        }
         assert!(matches!(
-            parse_authorizer_env(None, None, Some("0s"), None, None),
-            Err(GatewayConfigError::Invalid {
-                key: "AUTHORIZER_TIMEOUT",
-                ..
-            })
-        ));
-        assert!(matches!(
-            parse_authorizer_env(None, None, Some("nope"), None, None),
-            Err(GatewayConfigError::Invalid {
-                key: "AUTHORIZER_TIMEOUT",
-                ..
-            })
-        ));
-        assert!(matches!(
-            parse_authorizer_env(None, None, None, Some("bad"), None),
+            parse_authorizer_env(None, None, None, None, Some("bad"), None),
             Err(GatewayConfigError::Invalid {
                 key: "AUTHORIZER_CACHE_TTL",
                 ..
             })
         ));
         assert!(matches!(
-            parse_authorizer_env(None, None, None, None, Some("bad")),
+            parse_authorizer_env(None, None, None, None, None, Some("bad")),
             Err(GatewayConfigError::Invalid {
                 key: "AUTHORIZER_NEGATIVE_CACHE_TTL",
                 ..
@@ -1499,7 +1959,7 @@ issuers:
         ] {
             assert!(
                 matches!(
-                    parse_authorizer_env(Some(bad_url), None, None, None, None),
+                    parse_authorizer_env(Some(bad_url), None, None, None, None, None),
                     Err(GatewayConfigError::Invalid {
                         key: "AUTHORIZER_URL",
                         ..
@@ -1526,6 +1986,7 @@ issuers:
                         Some(bad_tok),
                         None,
                         None,
+                        None,
                         None
                     ),
                     Err(GatewayConfigError::Invalid {
@@ -1534,6 +1995,42 @@ issuers:
                     })
                 ),
                 "expected AUTHORIZER_TOKEN error for {bad_tok:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn jwks_max_stale_ttl_defaults_and_validates() {
+        assert_eq!(
+            parse_jwks_max_stale_ttl(None).unwrap(),
+            Duration::from_secs(24 * 60 * 60)
+        );
+        assert_eq!(
+            parse_jwks_max_stale_ttl(Some("")).unwrap(),
+            Duration::from_secs(24 * 60 * 60)
+        );
+        assert_eq!(
+            parse_jwks_max_stale_ttl(Some("   ")).unwrap(),
+            Duration::from_secs(24 * 60 * 60)
+        );
+        assert_eq!(
+            parse_jwks_max_stale_ttl(Some("12h")).unwrap(),
+            Duration::from_secs(12 * 60 * 60)
+        );
+        assert_eq!(
+            parse_jwks_max_stale_ttl(Some("2d")).unwrap(),
+            Duration::from_secs(2 * 86_400)
+        );
+        for bad in ["0s", "0h", "nope", "-1h", "500ms"] {
+            assert!(
+                matches!(
+                    parse_jwks_max_stale_ttl(Some(bad)),
+                    Err(GatewayConfigError::Invalid {
+                        key: "JWKS_MAX_STALE_TTL",
+                        ..
+                    })
+                ),
+                "expected JWKS_MAX_STALE_TTL error for {bad:?}"
             );
         }
     }

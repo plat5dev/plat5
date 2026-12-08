@@ -98,6 +98,26 @@ func TestNormalizeAllowedPermissionsAndAllowedRootsAndExpiry(t *testing.T) {
 		t.Fatal("invalid ULID must be rejected")
 	}
 
+	// User key scope combinations.
+	if err := validateUserKeyScopes(true, true, nil); err != nil {
+		t.Fatalf("default scopes should be valid: %v", err)
+	}
+	if err := validateUserKeyScopes(true, true, []string{r1}); err != nil {
+		t.Fatalf("user + specific roots should be valid: %v", err)
+	}
+	if err := validateUserKeyScopes(true, false, nil); err != nil {
+		t.Fatalf("personal-only key should be valid: %v", err)
+	}
+	if err := validateUserKeyScopes(false, true, []string{r1}); err != nil {
+		t.Fatalf("roots-only key should be valid: %v", err)
+	}
+	if err := validateUserKeyScopes(false, false, nil); err == nil {
+		t.Fatal("both allow_user_scope and allow_tree_scope false must be rejected")
+	}
+	if err := validateUserKeyScopes(true, false, []string{r1}); err == nil {
+		t.Fatal("allow_tree_scope=false with non-empty allowed_roots must be rejected")
+	}
+
 	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
 	pf := func(raw string) httpx.PatchField { return httpx.PatchField{Set: true, Raw: json.RawMessage(raw)} }
 	var unset httpx.PatchField

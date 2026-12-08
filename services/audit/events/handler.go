@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/plat5dev/plat5/audit/internal/dbx"
 	"github.com/plat5dev/plat5/audit/internal/httpx"
@@ -40,8 +41,7 @@ type store interface {
 	ApplyOutcome(ctx context.Context, requestID string, out *Outcome) (string, error)
 	List(ctx context.Context, f Filter) ([]*Event, bool, error)
 	ExportHead(ctx context.Context) (feedhead.Cursor, error)
-	ExportStatus(ctx context.Context) (ExportStatus, error)
-	Export(ctx context.Context, after feedhead.Cursor, limit int) ([]*Event, bool, error)
+	ExportPage(ctx context.Context, after feedhead.Cursor, limit int) (ExportPageResult, error)
 }
 
 type Handler struct {
@@ -51,10 +51,20 @@ type Handler struct {
 }
 
 func NewHandler(s *Store, wait time.Duration) *Handler {
-	h := &Handler{store: s, head: feedhead.New(), wait: wait}
+	head := feedhead.New()
+	if s != nil && s.Pool() != nil {
+		head.WithListen(s.Pool(), ExportNotifyChannel)
+	}
+	h := &Handler{store: s, head: head, wait: wait}
 	if s != nil {
 		s.WithExportNotifier(h.Notify)
 	}
+	return h
+}
+
+// WithListen overrides the Postgres pool and LISTEN channel used by Follow.
+func (h *Handler) WithListen(pool *pgxpool.Pool, channel string) *Handler {
+	h.head.WithListen(pool, channel)
 	return h
 }
 
@@ -244,22 +254,30 @@ func toResponse(e *Event) eventResponse {
 // ListNode is one page of a node's log, newest first: the events on it and
 // below it, those that named it, and the one that created it.
 func (h *Handler) ListNode(c fiber.Ctx) error {
+	nodeID := httpx.PathParam(c, "node_id")
+	if !id.Valid(nodeID) {
+		return apierr.FieldError("node_id", "node_id must be a valid canonical lowercase ULID")
+	}
 	f, err := parseFilter(c)
 	if err != nil {
 		return err
 	}
-	f.Log, f.NodeRead = httpx.PathParam(c, "node_id"), true
+	f.Log, f.NodeRead = NodeLogKey(nodeID), true
 	return h.list(c, f)
 }
 
 // ListUser is one page of a person's own log, their user routes' events,
 // newest first.
 func (h *Handler) ListUser(c fiber.Ctx) error {
+	userID := httpx.PathParam(c, "user_id")
+	if userID == "" || len(userID) > maxNodeFieldLen || strings.ContainsRune(userID, ':') || !visibleASCII(userID) {
+		return apierr.FieldError("user_id", "user_id must be a valid user identifier")
+	}
 	f, err := parseFilter(c)
 	if err != nil {
 		return err
 	}
-	f.Log = UserLog(httpx.PathParam(c, "user_id"))
+	f.Log = UserLogKey(userID)
 	return h.list(c, f)
 }
 
@@ -288,10 +306,11 @@ func (h *Handler) Export(c fiber.Ctx) error {
 	defer cancel()
 	for {
 		epoch := h.head.AdvanceEpoch()
-		st, err := h.store.ExportStatus(ctx)
+		page, err := h.store.ExportPage(ctx, after, limit)
 		if err != nil {
-			return dbError(ctx, "read audit export status", err)
+			return dbError(ctx, "export audit events", err)
 		}
+		st := page.Status
 		h.head.SyncIfEpoch(st.Head, epoch)
 		if !after.IsZero() {
 			if after.Timeline != st.Head.Timeline {
@@ -318,16 +337,12 @@ func (h *Handler) Export(c fiber.Ctx) error {
 			}
 		}
 
-		list, hasMore, err := h.store.Export(ctx, after, limit)
-		if err != nil {
-			return dbError(ctx, "export audit events", err)
-		}
-		if len(list) > 0 {
+		if len(page.Events) > 0 {
 			resp := exportResponse{
-				AuditEvents: make([]exportEventResponse, 0, len(list)),
-				HasMore:     hasMore,
+				AuditEvents: make([]exportEventResponse, 0, len(page.Events)),
+				HasMore:     page.HasMore,
 			}
-			for _, e := range list {
+			for _, e := range page.Events {
 				resp.AuditEvents = append(resp.AuditEvents, exportEventResponse{
 					Seq:           e.ExportCursor.String(),
 					eventResponse: toResponse(e),
@@ -445,14 +460,17 @@ func parseFilter(c fiber.Ctx) (Filter, error) {
 		case "route":
 			f.Route = filterText(&bad, key, value)
 		case "outcome":
-			f.Outcome = filterText(&bad, key, value)
-		case "status":
-			n64, err := strconv.ParseInt(value, 10, 32)
-			if err != nil {
-				bad.add(key, "status must be a 32-bit integer")
+			if !validOutcome(value) {
+				bad.add(key, "outcome must be one of pending, rejected, responded, no_response, or recorded")
 				continue
 			}
-			n := int(n64)
+			f.Outcome = value
+		case "status":
+			n, err := strconv.Atoi(value)
+			if err != nil || n < 100 || n > 599 {
+				bad.add(key, "status must be an HTTP status code between 100 and 599")
+				continue
+			}
 			f.Status = &n
 		case "request_id":
 			f.RequestID = filterText(&bad, key, value)

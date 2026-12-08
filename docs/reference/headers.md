@@ -13,14 +13,23 @@ The same values the upstream placeholders use, so a service can read them either
 | `X-Plat5-User-Id` | User routes | The caller's user id |
 | `X-Request-ID` | Every route | Correlation id, gateway-generated; also on the response |
 | `traceparent` | Every route | W3C trace context (parent extracted from inbound `traceparent` only when the TCP peer is in `TRUSTED_PROXIES`; otherwise a fresh root trace) |
-| `Content-Digest` | Every route (when signing enabled) | RFC 9530 SHA-256 body digest (`sha-256=:<base64>:`); omitted unless `UPSTREAM_SIGNING_KEY` is set ([signing](#upstream-request-signing)) |
+| `Content-Digest` | Non-empty bodies ≤ 64 KiB (when signing enabled) | RFC 9530 SHA-256 body digest (`sha-256=:<base64>:`) when `UPSTREAM_SIGNING_KEY` is set and the body fits within the 64 KiB (`65536` byte) buffering cap ([signing](#upstream-request-signing)) |
 | `X-Plat5-Signature` | Every route (when signing enabled) | Ed25519 **v2** request signature; omitted unless `UPSTREAM_SIGNING_KEY` is set ([signing](#upstream-request-signing)) |
 
 `<Kind>` is the kind name in title case, with `_` becoming `-`: `project` → `Project`, `cost_center` → `Cost-Center`.
 
-Never sent: the caller's permissions or role, or a user id on a kind route.
+Never sent to domain services: the caller's permissions, role, or allowed roots, or a user id on a kind route.
 
-**Recommended use:** store the member id as an owner or author when a feature needs one, and key per-user data by the user id on user routes; never decide access by the caller ([`concepts/model.md`](../concepts/model.md#where-a-field-goes)). Access is Plat5's, and the one place Plat5 reads the caller to decide it is identity's child list, filtered to what `X-Plat5-Member-Id` can see: without the header the list is unfiltered, so a front door serving a member sends it ([identity's API](api/identity.md)).
+**Recommended use:** store the member id as an owner or author when a feature needs one, and key per-user data by the user id on user routes; never decide access by the caller ([`concepts/model.md`](../concepts/model.md#where-a-field-goes)). Access is Plat5's, and the one place Plat5 reads the caller to decide it is built-in `identity` (for permission ceilings and filtered node/membership lists).
+
+### Gateway to built-in `identity` only
+
+When forwarding a request to built-in `identity` (`service: "identity"`), the gateway may additionally include internal credential-narrowing headers — never sent to custom services, always stripped from untrusted clients at the edge, and covered by `X-Plat5-Signature` v2:
+
+| Header | When sent | Value |
+|--------|-----------|-------|
+| `X-Plat5-Credential-Permissions` | Caller uses a permission-narrowed key or scoped JWT | Comma-separated credential permission allowlist (empty string when narrowed to zero permissions) for `identity`'s Layer B grant ceiling and filtered node lists |
+| `X-Plat5-Allowed-Roots` | Caller uses a personal `user_key` with `allow_tree_scope: false` or non-empty `allowed_roots` | Comma-separated allowed root ULIDs (empty string when `allow_tree_scope: false`) so `GET /user/nodes` and `GET /user/memberships` hide roots outside the key's scope |
 
 ## Stripped
 
@@ -71,7 +80,11 @@ X-Plat5-Signature: v2,plane=customer,kid=<kid>,t=<unix_seconds>,sig=<base64url_n
 
 ### Body binding (`Content-Digest`)
 
-When signing is enabled, the gateway strips any client-supplied `Content-Digest`, computes `SHA-256` over the forwarded request body (bounded by `max_body_bytes`), and attaches RFC 9530 `Content-Digest: sha-256=:<standard_base64>:` (for example, an empty body hashes to `sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:`). Verifiers recompute `SHA-256(body)`, compare `Content-Digest` in constant time, and require `Content-Digest` whenever the request body is non-empty.
+When signing is enabled, the gateway strips any client-supplied `Content-Digest`, attaches the constant empty-body digest `sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:` on empty bodies, and pre-buffers request bodies up to **`64 KiB` (`65536` bytes)** (Pingora's replay buffer cap) to compute `SHA-256` over the forwarded body and attach RFC 9530 `Content-Digest: sha-256=:<standard_base64>:`:
+
+- **Empty & fixed-length bodies (`Content-Length`):** Digested whenever `0 <= Content-Length <= 65536` (and `<= max_body_bytes`), including 0-byte requests. Bodies larger than `64 KiB` (`65536` bytes) are streamed through without `Content-Digest` (the `<Content-Digest>` line in the canonical payload is empty).
+- **Chunked bodies (`Transfer-Encoding`):** Pre-buffered and digested only when the route's service has `max_body_bytes <= 65536` (`64 KiB`). Routes on services with `max_body_bytes > 65536` stream chunked bodies through without `Content-Digest`.
+- **Built-in services & verifier requirements:** Built-in `identity` and `audit` services default `max_body_bytes` to `64 KiB` (`65536` bytes), so both empty, fixed-length, and chunked bodies forwarded to `identity` and `audit` are always digested. Verifiers require `Content-Digest` whenever `0 <= len(body) <= 65536` (closing empty-body-to-streamed-body injection), and whenever `Content-Digest` is present (for any body size) recompute `SHA-256(body)` and compare in constant time — so custom services that require `Content-Digest` on chunked requests should keep `max_body_bytes <= 65536`.
 
 ### Canonical payload
 

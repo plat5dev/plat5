@@ -1,0 +1,414 @@
+{
+  "description": "Cross-language golden vectors for IDP_CONFIG_FILE validation and normalization parity across Rust gateway, Go plat5/pkg/config/auth, and Go operator/internal/auth.",
+  "valid_cases": [
+    {
+      "name": "basic_defaults_and_audience_trimming",
+      "input": {
+        "issuers": [
+          {
+            "name": "primary",
+            "issuer": "https://idp.example.com",
+            "audiences": [" api ", "web"]
+          }
+        ]
+      },
+      "expected": [
+        {
+          "name": "primary",
+          "issuer": "https://idp.example.com",
+          "jwks_uri": null,
+          "audiences": ["api", "web"],
+          "effective_subject_claim": "sub",
+          "effective_email_claim": "email",
+          "effective_email_verified_claim": "email_verified",
+          "effective_name_claims": ["name", "preferred_username"],
+          "trust_email_claim": false,
+          "allowed_typ": null,
+          "policy_claims": {}
+        }
+      ]
+    },
+    {
+      "name": "explicit_empty_email_claim_disables_email_extraction",
+      "input": {
+        "issuers": [
+          {
+            "name": "no-email",
+            "issuer": "https://idp.example.com/tenant-1",
+            "audiences": ["https://api.example.com"],
+            "email_claim": "",
+            "trust_email_claim": true
+          }
+        ]
+      },
+      "expected": [
+        {
+          "name": "no-email",
+          "issuer": "https://idp.example.com/tenant-1",
+          "jwks_uri": null,
+          "audiences": ["https://api.example.com"],
+          "effective_subject_claim": "sub",
+          "effective_email_claim": "",
+          "effective_email_verified_claim": "email_verified",
+          "effective_name_claims": ["name", "preferred_username"],
+          "trust_email_claim": true,
+          "allowed_typ": null,
+          "policy_claims": {}
+        }
+      ]
+    },
+    {
+      "name": "explicit_jwks_uri_with_query_string",
+      "input": {
+        "issuers": [
+          {
+            "name": "custom-jwks",
+            "issuer": "https://idp.example.com",
+            "jwks_uri": "https://idp.example.com/keys?v=2",
+            "audiences": ["api"]
+          }
+        ]
+      },
+      "expected": [
+        {
+          "name": "custom-jwks",
+          "issuer": "https://idp.example.com",
+          "jwks_uri": "https://idp.example.com/keys?v=2",
+          "audiences": ["api"],
+          "effective_subject_claim": "sub",
+          "effective_email_claim": "email",
+          "effective_email_verified_claim": "email_verified",
+          "effective_name_claims": ["name", "preferred_username"],
+          "trust_email_claim": false,
+          "allowed_typ": null,
+          "policy_claims": {}
+        }
+      ]
+    },
+    {
+      "name": "allowed_typ_normalization",
+      "input": {
+        "issuers": [
+          {
+            "name": "strict-typ",
+            "issuer": "https://idp.example.com",
+            "audiences": ["api"],
+            "allowed_typ": ["application/AT+JWT", "JWT"]
+          }
+        ]
+      },
+      "expected": [
+        {
+          "name": "strict-typ",
+          "issuer": "https://idp.example.com",
+          "jwks_uri": null,
+          "audiences": ["api"],
+          "effective_subject_claim": "sub",
+          "effective_email_claim": "email",
+          "effective_email_verified_claim": "email_verified",
+          "effective_name_claims": ["name", "preferred_username"],
+          "trust_email_claim": false,
+          "allowed_typ": ["at+jwt", "jwt"],
+          "policy_claims": {}
+        }
+      ]
+    },
+    {
+      "name": "policy_claims_valid_mapping",
+      "input": {
+        "issuers": [
+          {
+            "name": "auth0",
+            "issuer": "https://tenant.auth0.com/",
+            "audiences": ["https://api.example.com"],
+            "subject_claim": "https://app.example/sub",
+            "name_claims": ["nickname"],
+            "email_verified_claim": "https://app.example/email_verified",
+            "policy_claims": {
+              "roles": "https://app.example/roles",
+              "groups": "cognito:groups"
+            }
+          }
+        ]
+      },
+      "expected": [
+        {
+          "name": "auth0",
+          "issuer": "https://tenant.auth0.com/",
+          "jwks_uri": null,
+          "audiences": ["https://api.example.com"],
+          "effective_subject_claim": "https://app.example/sub",
+          "effective_email_claim": "email",
+          "effective_email_verified_claim": "https://app.example/email_verified",
+          "effective_name_claims": ["nickname"],
+          "trust_email_claim": false,
+          "allowed_typ": null,
+          "policy_claims": {
+            "roles": "https://app.example/roles",
+            "groups": "cognito:groups"
+          }
+        }
+      ]
+    }
+  ],
+  "invalid_cases": [
+    {
+      "name": "email_claim_null",
+      "reason": "email_claim must not be null (use empty string to disable)",
+      "input": {
+        "issuers": [
+          {
+            "name": "primary",
+            "issuer": "https://idp.example.com",
+            "audiences": ["api"],
+            "email_claim": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "allowed_typ_empty_array",
+      "reason": "allowed_typ must contain at least 1 entry when present",
+      "input": {
+        "issuers": [
+          {
+            "name": "primary",
+            "issuer": "https://idp.example.com",
+            "audiences": ["api"],
+            "allowed_typ": []
+          }
+        ]
+      }
+    },
+    {
+      "name": "allowed_typ_null",
+      "reason": "allowed_typ must not be null",
+      "input": {
+        "issuers": [
+          {
+            "name": "primary",
+            "issuer": "https://idp.example.com",
+            "audiences": ["api"],
+            "allowed_typ": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "allowed_typ_duplicate_after_normalization",
+      "reason": "allowed_typ entries must be unique after lowercase and application/ stripping",
+      "input": {
+        "issuers": [
+          {
+            "name": "primary",
+            "issuer": "https://idp.example.com",
+            "audiences": ["api"],
+            "allowed_typ": ["at+jwt", "application/AT+JWT"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "allowed_typ_empty_after_stripping_application_prefix",
+      "reason": "allowed_typ must not be empty after stripping application/",
+      "input": {
+        "issuers": [
+          {
+            "name": "primary",
+            "issuer": "https://idp.example.com",
+            "audiences": ["api"],
+            "allowed_typ": ["application/"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "allowed_typ_non_ascii",
+      "reason": "allowed_typ entries must be visible printable ASCII",
+      "input": {
+        "issuers": [
+          {
+            "name": "primary",
+            "issuer": "https://idp.example.com",
+            "audiences": ["api"],
+            "allowed_typ": ["at+jwt\u00e9"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "allowed_typ_contains_space",
+      "reason": "allowed_typ entries must not contain spaces",
+      "input": {
+        "issuers": [
+          {
+            "name": "primary",
+            "issuer": "https://idp.example.com",
+            "audiences": ["api"],
+            "allowed_typ": ["at jwt"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "issuer_missing_host",
+      "reason": "issuer URL must include a non-empty host",
+      "input": {
+        "issuers": [
+          {
+            "name": "primary",
+            "issuer": "https://",
+            "audiences": ["api"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "issuer_with_userinfo",
+      "reason": "issuer URL must not contain userinfo",
+      "input": {
+        "issuers": [
+          {
+            "name": "primary",
+            "issuer": "https://user:pass@idp.example.com",
+            "audiences": ["api"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "issuer_with_fragment",
+      "reason": "issuer URL must not contain a fragment",
+      "input": {
+        "issuers": [
+          {
+            "name": "primary",
+            "issuer": "https://idp.example.com#frag",
+            "audiences": ["api"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "issuer_with_query",
+      "reason": "issuer URL must not contain a query string",
+      "input": {
+        "issuers": [
+          {
+            "name": "primary",
+            "issuer": "https://idp.example.com?foo=bar",
+            "audiences": ["api"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "jwks_uri_with_userinfo",
+      "reason": "jwks_uri must not contain userinfo",
+      "input": {
+        "issuers": [
+          {
+            "name": "primary",
+            "issuer": "https://idp.example.com",
+            "jwks_uri": "https://user@idp.example.com/jwks",
+            "audiences": ["api"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "jwks_uri_with_fragment",
+      "reason": "jwks_uri must not contain a fragment",
+      "input": {
+        "issuers": [
+          {
+            "name": "primary",
+            "issuer": "https://idp.example.com",
+            "jwks_uri": "https://idp.example.com/jwks#frag",
+            "audiences": ["api"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "jwks_uri_port_zero",
+      "reason": "jwks_uri port 0 is invalid",
+      "input": {
+        "issuers": [
+          {
+            "name": "primary",
+            "issuer": "https://idp.example.com",
+            "jwks_uri": "https://idp.example.com:0/jwks",
+            "audiences": ["api"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "jwks_uri_empty_port",
+      "reason": "jwks_uri must not contain an empty port",
+      "input": {
+        "issuers": [
+          {
+            "name": "primary",
+            "issuer": "https://idp.example.com",
+            "jwks_uri": "https://idp.example.com:/jwks",
+            "audiences": ["api"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "audiences_wildcard",
+      "reason": "wildcard audience '*' is forbidden",
+      "input": {
+        "issuers": [
+          {
+            "name": "primary",
+            "issuer": "https://idp.example.com",
+            "audiences": ["*"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "audiences_wildcard_padded",
+      "reason": "wildcard audience '*' is forbidden even with surrounding whitespace",
+      "input": {
+        "issuers": [
+          {
+            "name": "primary",
+            "issuer": "https://idp.example.com",
+            "audiences": [" * "]
+          }
+        ]
+      }
+    },
+    {
+      "name": "audiences_whitespace_only",
+      "reason": "audience entries must contain non-whitespace characters",
+      "input": {
+        "issuers": [
+          {
+            "name": "primary",
+            "issuer": "https://idp.example.com",
+            "audiences": ["   "]
+          }
+        ]
+      }
+    },
+    {
+      "name": "audiences_duplicate_after_trim",
+      "reason": "audience entries must be unique after whitespace trimming",
+      "input": {
+        "issuers": [
+          {
+            "name": "primary",
+            "issuer": "https://idp.example.com",
+            "audiences": ["api", " api "]
+          }
+        ]
+      }
+    }
+  ]
+}

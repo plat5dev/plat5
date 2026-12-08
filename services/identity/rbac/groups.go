@@ -370,6 +370,9 @@ func checkGroupBindingsCeilingTx(
 	caller access.CallerCeiling,
 	now time.Time,
 ) error {
+	if caller.FailClosed {
+		return errors.ForbiddenError("member_identity_required", "group", groupID)
+	}
 	kinds, roles := snap.BindablePairs()
 	rows, err := q.Query(ctx, `
 		SELECT b.node_id, b.role, COALESCE(cr.permissions, '{}')
@@ -378,7 +381,7 @@ func checkGroupBindingsCeilingTx(
 		LEFT JOIN custom_roles cr
 		  ON $5 AND cr.id = b.role AND cr.root_id = bn.root_id AND bn.kind = ANY(cr.bindable_at)
 		WHERE b.group_id = $1
-		  AND bn.status = 'active'
+		  AND bn.status <> 'purged'
 		  AND (b.expires_at IS NULL OR b.expires_at > $4)
 		  AND `+access.CountsWithCustomSQL("$2", "$3", "cr"),
 		groupID, kinds, roles, now, snap.CustomRoles)

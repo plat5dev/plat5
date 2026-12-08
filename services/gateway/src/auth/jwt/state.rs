@@ -16,8 +16,16 @@ const RETRY_INTERVAL_SECS: u64 = 2;
 const REFRESH_INTERVAL_SECS: u64 = 15 * 60;
 const UNKNOWN_KID_REFRESH_COOLDOWN_SECS: u64 = 30;
 const MAX_JWKS_BYTES: usize = 1024 * 1024;
+/// Maximum duration cached JWKS remain trusted when the IdP JWKS endpoint is
+/// unreachable (`JWKS_MAX_STALE_TTL`, default `24h`).
+pub const DEFAULT_JWKS_MAX_STALE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 type JwksFetchTx = broadcast::Sender<Result<Arc<JwkSet>, String>>;
+
+struct LoadedJwks {
+    set: Arc<JwkSet>,
+    last_refreshed: Instant,
+}
 
 struct FetchState {
     in_flight: Option<JwksFetchTx>,
@@ -43,13 +51,14 @@ pub struct JwtValidatorState {
     jwks_uri: Option<Arc<str>>,
     discovered_jwks_uri: Arc<RwLock<Option<String>>>,
     allowed_audiences: Vec<String>,
-    jwks: Arc<ArcSwapOption<JwkSet>>,
+    jwks: Arc<ArcSwapOption<LoadedJwks>>,
     client: reqwest::Client,
     /// In-flight fetch & unknown-kid refresh cooldown. Waiters subscribe; the
     /// actual fetch runs in a detached task so cancelling a caller future never
     /// leaves `in_flight` wedged.
     fetch_state: Arc<Mutex<FetchState>>,
     refresh_cooldown: Duration,
+    max_stale_ttl: Duration,
     refresh_started: Arc<AtomicBool>,
 }
 
@@ -60,12 +69,30 @@ impl JwtValidatorState {
         jwks_uri: Option<String>,
         allowed_audiences: Vec<String>,
     ) -> Self {
-        Self::with_refresh_cooldown(
+        Self::with_options(
             issuer_name,
             issuer,
             jwks_uri,
             allowed_audiences,
             Duration::from_secs(UNKNOWN_KID_REFRESH_COOLDOWN_SECS),
+            DEFAULT_JWKS_MAX_STALE_TTL,
+        )
+    }
+
+    pub fn with_max_stale_ttl(
+        issuer_name: String,
+        issuer: String,
+        jwks_uri: Option<String>,
+        allowed_audiences: Vec<String>,
+        max_stale_ttl: Duration,
+    ) -> Self {
+        Self::with_options(
+            issuer_name,
+            issuer,
+            jwks_uri,
+            allowed_audiences,
+            Duration::from_secs(UNKNOWN_KID_REFRESH_COOLDOWN_SECS),
+            max_stale_ttl,
         )
     }
 
@@ -75,6 +102,24 @@ impl JwtValidatorState {
         jwks_uri: Option<String>,
         allowed_audiences: Vec<String>,
         refresh_cooldown: Duration,
+    ) -> Self {
+        Self::with_options(
+            issuer_name,
+            issuer,
+            jwks_uri,
+            allowed_audiences,
+            refresh_cooldown,
+            DEFAULT_JWKS_MAX_STALE_TTL,
+        )
+    }
+
+    pub fn with_options(
+        issuer_name: String,
+        issuer: String,
+        jwks_uri: Option<String>,
+        allowed_audiences: Vec<String>,
+        refresh_cooldown: Duration,
+        max_stale_ttl: Duration,
     ) -> Self {
         crate::net::install_rustls_provider();
         let client = reqwest::Client::builder()
@@ -96,20 +141,38 @@ impl JwtValidatorState {
                 last_on_demand_refresh: None,
             })),
             refresh_cooldown,
+            max_stale_ttl,
             refresh_started: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// Returns the currently cached JWKS, or joins/starts a cancel-safe
-    /// singleflight cold-path fetch.
+    /// Returns the cached JWKS only if it was refreshed within `max_stale_ttl`.
+    pub fn fresh_jwks(&self) -> Option<Arc<JwkSet>> {
+        let loaded = self.jwks.load_full()?;
+        if loaded.last_refreshed.elapsed() >= self.max_stale_ttl {
+            return None;
+        }
+        Some(Arc::clone(&loaded.set))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_jwks_for_test(&self, set: JwkSet, last_refreshed: Instant) {
+        self.jwks.store(Some(Arc::new(LoadedJwks {
+            set: Arc::new(set),
+            last_refreshed,
+        })));
+    }
+
+    /// Returns the currently cached JWKS (if within `max_stale_ttl`), or
+    /// joins/starts a cancel-safe singleflight cold-path fetch.
     pub async fn get_jwks(&self) -> Result<Arc<JwkSet>, JwksUnavailable> {
-        if let Some(jwks) = self.jwks.load_full() {
+        if let Some(jwks) = self.fresh_jwks() {
             return Ok(jwks);
         }
 
         let mut rx = {
             let mut state = self.fetch_state.lock().await;
-            if let Some(jwks) = self.jwks.load_full() {
+            if let Some(jwks) = self.fresh_jwks() {
                 return Ok(jwks);
             }
             if let Some(tx) = state.in_flight.as_ref() {
@@ -122,7 +185,7 @@ impl JwtValidatorState {
         match rx.recv().await {
             Ok(Ok(jwks)) => Ok(jwks),
             Ok(Err(msg)) => Err(JwksUnavailable(msg)),
-            Err(_) => match self.jwks.load_full() {
+            Err(_) => match self.fresh_jwks() {
                 Some(jwks) => Ok(jwks),
                 None => Err(JwksUnavailable("in-flight jwks fetch ended".to_string())),
             },
@@ -135,7 +198,7 @@ impl JwtValidatorState {
     pub async fn refresh_for_unknown_kid(&self, kid: &str) -> Option<Arc<JwkSet>> {
         let mut rx = {
             let mut state = self.fetch_state.lock().await;
-            if let Some(jwks) = self.jwks.load_full() {
+            if let Some(jwks) = self.fresh_jwks() {
                 if jwks.find(kid).is_some() {
                     return Some(jwks);
                 }
@@ -172,7 +235,7 @@ impl JwtValidatorState {
                 );
                 None
             }
-            Err(_) => self.jwks.load_full(),
+            Err(_) => self.fresh_jwks(),
         }
     }
 
@@ -197,10 +260,9 @@ impl JwtValidatorState {
         rx
     }
 
-    /// Returns whether `kid` is present in the currently loaded JWKS.
+    /// Returns whether `kid` is present in the currently loaded fresh JWKS.
     pub fn has_kid(&self, kid: &str) -> bool {
-        self.jwks
-            .load_full()
+        self.fresh_jwks()
             .is_some_and(|jwks| jwks.find(kid).is_some())
     }
 
@@ -238,7 +300,10 @@ impl JwtValidatorState {
                 }
                 Ok(set) => {
                     let arc = Arc::new(set);
-                    self.jwks.store(Some(Arc::clone(&arc)));
+                    self.jwks.store(Some(Arc::new(LoadedJwks {
+                        set: Arc::clone(&arc),
+                        last_refreshed: Instant::now(),
+                    })));
                     Ok(arc)
                 }
                 Err(err) => {
@@ -268,14 +333,23 @@ impl JwtValidatorState {
         &self.allowed_audiences
     }
 
-    /// Check if JWKS is loaded (non-blocking).
+    /// Returns `true` when JWKS was previously loaded but has exceeded
+    /// `max_stale_ttl` without a successful refresh.
+    pub fn is_stale(&self) -> bool {
+        self.jwks
+            .load_full()
+            .is_some_and(|loaded| loaded.last_refreshed.elapsed() >= self.max_stale_ttl)
+    }
+
+    /// Check if JWKS is loaded and within `max_stale_ttl` (non-blocking).
     pub fn is_ready(&self) -> bool {
-        self.jwks.load_full().is_some()
+        self.fresh_jwks().is_some()
     }
 
     /// Starts fetching JWKS immediately in the background on `runtime` and
-    /// refreshes every 15m (or retries every 2s until loaded), stopping when
-    /// `shutdown` becomes `true`.
+    /// refreshes every 15m (clamped to `max_stale_ttl / 2`, floor 2s, so short
+    /// `JWKS_MAX_STALE_TTL` values never self-expire while healthy; or retries
+    /// every 2s until loaded), stopping when `shutdown` becomes `true`.
     pub fn spawn_refresh_loop(
         &self,
         runtime: &tokio::runtime::Handle,
@@ -294,7 +368,7 @@ impl JwtValidatorState {
             loop {
                 if !first {
                     let delay = if state.is_ready() {
-                        Duration::from_secs(REFRESH_INTERVAL_SECS)
+                        healthy_refresh_sleep(state.max_stale_ttl)
                     } else {
                         Duration::from_secs(RETRY_INTERVAL_SECS)
                     };
@@ -344,7 +418,7 @@ impl JwtValidatorState {
     }
 
     async fn refresh_jwks(&self, trigger: &'static str) -> Result<(), String> {
-        let was_empty = self.jwks.load_full().is_none();
+        let was_empty = self.fresh_jwks().is_none();
         self.fetch_and_store(trigger).await?;
         if was_empty {
             info!(issuer = %self.issuer, "jwks loaded successfully");
@@ -353,6 +427,15 @@ impl JwtValidatorState {
         }
         Ok(())
     }
+}
+
+/// Healthy background refresh sleep: 15m by default, clamped to `max_stale_ttl / 2`
+/// (with a floor of `RETRY_INTERVAL_SECS` = 2s) so short `JWKS_MAX_STALE_TTL`
+/// configurations refresh before keys expire.
+fn healthy_refresh_sleep(max_stale_ttl: Duration) -> Duration {
+    Duration::from_secs(REFRESH_INTERVAL_SECS)
+        .min(max_stale_ttl / 2)
+        .max(Duration::from_secs(RETRY_INTERVAL_SECS))
 }
 
 #[derive(Deserialize)]
@@ -676,5 +759,127 @@ mod tests {
         *empty_body.lock().unwrap() = r#"{"keys":[]}"#.into();
         assert!(state.fetch_and_store("background").await.is_err());
         assert!(state.has_kid("k1"), "existing cache must remain intact");
+    }
+
+    #[tokio::test]
+    async fn jwks_expires_after_max_stale_ttl_and_recovers_on_refresh() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let healthy = Arc::new(AtomicBool::new(true));
+        let healthy_srv = Arc::clone(&healthy);
+        let jwks_payload = ed25519_jwks_json(&["k1"]);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let ok = healthy_srv.load(Ordering::SeqCst);
+                let payload = jwks_payload.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = if ok {
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        )
+                    } else {
+                        "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = JwtValidatorState::with_max_stale_ttl(
+            "test".into(),
+            "https://auth".into(),
+            Some(format!("http://{addr}/jwks")),
+            vec!["api".into()],
+            Duration::from_millis(120),
+        );
+
+        assert!(state.get_jwks().await.unwrap().find("k1").is_some());
+        assert!(state.is_ready());
+        assert!(state.has_kid("k1"));
+
+        // IdP goes down: within max_stale_ttl cached keys remain trusted.
+        healthy.store(false, Ordering::SeqCst);
+        assert!(state.get_jwks().await.is_ok());
+
+        // Past max_stale_ttl: stale keys MUST NOT be trusted indefinitely.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!state.is_ready());
+        assert!(!state.has_kid("k1"));
+        assert!(
+            state.get_jwks().await.is_err(),
+            "expired JWKS with unreachable IdP must fail closed with JwksUnavailable"
+        );
+
+        // Once IdP returns, get_jwks refreshes cleanly and restores readiness.
+        healthy.store(true, Ordering::SeqCst);
+        assert!(state.get_jwks().await.unwrap().find("k1").is_some());
+        assert!(state.is_ready());
+        assert!(state.has_kid("k1"));
+    }
+
+    #[test]
+    fn healthy_refresh_sleep_clamps_to_half_max_stale_ttl_with_retry_floor() {
+        assert_eq!(
+            healthy_refresh_sleep(Duration::from_secs(5 * 60)),
+            Duration::from_secs(150)
+        );
+        assert_eq!(
+            healthy_refresh_sleep(Duration::from_secs(15 * 60)),
+            Duration::from_secs(450)
+        );
+        assert_eq!(
+            healthy_refresh_sleep(Duration::from_secs(30 * 60)),
+            Duration::from_secs(REFRESH_INTERVAL_SECS)
+        );
+        assert_eq!(
+            healthy_refresh_sleep(DEFAULT_JWKS_MAX_STALE_TTL),
+            Duration::from_secs(REFRESH_INTERVAL_SECS)
+        );
+        assert_eq!(
+            healthy_refresh_sleep(Duration::from_secs(10)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            healthy_refresh_sleep(Duration::from_secs(2)),
+            Duration::from_secs(RETRY_INTERVAL_SECS)
+        );
+        assert_eq!(
+            healthy_refresh_sleep(Duration::from_secs(1)),
+            Duration::from_secs(RETRY_INTERVAL_SECS)
+        );
+    }
+
+    #[test]
+    fn fresh_jwks_returns_some_while_fresh_and_none_when_unloaded_or_stale() {
+        let state = JwtValidatorState::with_max_stale_ttl(
+            "test".into(),
+            "https://auth".into(),
+            Some("http://127.0.0.1:1/jwks".into()),
+            vec!["api".into()],
+            Duration::from_secs(60),
+        );
+        assert!(state.fresh_jwks().is_none());
+
+        let set: JwkSet = serde_json::from_str(&ed25519_jwks_json(&["k1"])).unwrap();
+        state.seed_jwks_for_test(set.clone(), Instant::now());
+        let loaded = state.fresh_jwks().expect("fresh jwks must be returned");
+        assert!(loaded.find("k1").is_some());
+        assert!(state.is_ready());
+
+        // Past max_stale_ttl -> fresh_jwks() atomically returns None.
+        let stale_at = Instant::now() - Duration::from_secs(120);
+        state.seed_jwks_for_test(set, stale_at);
+        assert!(state.fresh_jwks().is_none());
+        assert!(!state.is_ready());
+        assert!(state.is_stale());
     }
 }

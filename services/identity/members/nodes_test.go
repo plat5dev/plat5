@@ -33,16 +33,30 @@ func TestCreateRoot(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("events %v, want %v", got, want)
 	}
+	var creatorMemberID *string
+	if err := e.pool.QueryRow(e.ctx, `SELECT creator_member_id FROM events WHERE type = 'node.created' AND node_id = $1`, orgID).Scan(&creatorMemberID); err != nil {
+		t.Fatal(err)
+	}
+	if creatorMemberID == nil || *creatorMemberID != memberID {
+		t.Fatalf("node.created creator_member_id = %v, want %q", creatorMemberID, memberID)
+	}
 	// A user route that changes a tree names it for audit.
 	if r.headers[auditx.NodesHeader] != orgID || r.headers[auditx.MemberHeader] != memberID || r.headers[auditx.CreatedHeader] != orgID {
 		t.Fatalf("audit headers %v", r.headers)
 	}
 
-	// With no user behind the request, no member and no binding.
+	// With no user behind the request, no member, no binding, and NULL creator_member_id.
 	r = e.call("POST", "/roots/organization", "", `{"display_name": "Unowned"}`)
 	e.expect(r, 201, "create org with no caller")
 	if n := e.count(`SELECT count(*) FROM members WHERE root_id = $1`, r.str("id")); n != 0 {
 		t.Fatalf("members %d", n)
+	}
+	creatorMemberID = nil
+	if err := e.pool.QueryRow(e.ctx, `SELECT creator_member_id FROM events WHERE type = 'node.created' AND node_id = $1`, r.str("id")).Scan(&creatorMemberID); err != nil {
+		t.Fatal(err)
+	}
+	if creatorMemberID != nil {
+		t.Fatalf("unowned node.created creator_member_id = %q, want nil", *creatorMemberID)
 	}
 	if r.headers[auditx.NodesHeader] != "" {
 		t.Fatal("no member, no named nodes")
@@ -356,6 +370,74 @@ func TestRoles(t *testing.T) {
 	if _, ok := r.body["default_role"]; ok {
 		t.Fatal("no default_role")
 	}
+}
+
+func TestMultiRootPerRootCreatorRoleAndScoping(t *testing.T) {
+	multiCfg := `{
+		"revision": 1, "deletion_grace": "30d",
+		"kinds": {
+			"organization": { "list_permission": "organization:read", "creator_role": "org_admin" },
+			"project": { "parent": "organization", "list_permission": "project:read" },
+			"workspace": { "list_permission": "workspace:read", "creator_role": "ws_owner" },
+			"board": { "parent": "workspace", "list_permission": "board:read" }
+		},
+		"roles": {
+			"org_admin": { "permissions": ["*"], "bindable_at": ["organization", "project"] },
+			"ws_owner": { "permissions": ["*"], "bindable_at": ["workspace", "board"] }
+		},
+		"custom_roles": { "permissions": {} },
+		"permission_catalog": {
+			"task:read": { "bindable_at": ["organization", "project"], "assignable": true },
+			"card:read": { "bindable_at": ["board", "workspace"], "assignable": true }
+		}
+	}`
+	e := setupWith(t, multiCfg)
+	alice := e.person("alice")
+
+	// Organization root + child get org_admin (and node.created records creator_member_id).
+	orgResp := e.callUser("POST", "/roots/organization", alice, `{"display_name": "Acme"}`)
+	e.expect(orgResp, 201, "create org")
+	orgID := orgResp.str("id")
+	orgMember := orgResp.str("creator_member_id")
+	if e.count(`SELECT count(*) FROM bindings WHERE member_id = $1 AND node_id = $2 AND role = 'org_admin'`, orgMember, orgID) != 1 {
+		t.Fatal("expected org_admin binding on organization root")
+	}
+	projResp := e.call("POST", "/nodes/"+orgID+"/children/project", orgMember, `{"display_name": "App"}`)
+	e.expect(projResp, 201, "create project")
+	projID := projResp.str("id")
+	if e.count(`SELECT count(*) FROM bindings WHERE member_id = $1 AND node_id = $2 AND role = 'org_admin'`, orgMember, projID) != 1 {
+		t.Fatal("expected org_admin binding on project child")
+	}
+	var childCreator *string
+	if err := e.pool.QueryRow(e.ctx, `SELECT creator_member_id FROM events WHERE type = 'node.created' AND node_id = $1`, projID).Scan(&childCreator); err != nil {
+		t.Fatal(err)
+	}
+	if childCreator == nil || *childCreator != orgMember {
+		t.Fatalf("child node.created creator_member_id = %v, want %q", childCreator, orgMember)
+	}
+
+	// Workspace root + child get ws_owner.
+	wsResp := e.callUser("POST", "/roots/workspace", alice, `{"display_name": "Studio"}`)
+	e.expect(wsResp, 201, "create workspace")
+	wsID := wsResp.str("id")
+	wsMember := wsResp.str("creator_member_id")
+	if e.count(`SELECT count(*) FROM bindings WHERE member_id = $1 AND node_id = $2 AND role = 'ws_owner'`, wsMember, wsID) != 1 {
+		t.Fatal("expected ws_owner binding on workspace root")
+	}
+
+	// Roles?all=true, GET /roles/:id, GET /permissions, and POST /roles are strictly scoped to own tree.
+	r := e.call("GET", "/nodes/"+orgID+"/roles?all=true", "", "")
+	e.expect(r, 200, "org all roles")
+	if r.body["creator_role"] != "org_admin" || len(r.list("roles")) != 1 || r.list("roles")[0]["id"] != "org_admin" {
+		t.Fatalf("org all roles mismatch: %v", r.body)
+	}
+	e.expect(e.call("GET", "/nodes/"+orgID+"/roles/ws_owner", "", ""), 404, "foreign predefined role hidden")
+	p := e.call("GET", "/nodes/"+orgID+"/permissions", "", "")
+	e.expect(p, 200, "org permissions")
+	if perms := p.list("permissions"); len(perms) != 1 || perms[0]["name"] != "task:read" {
+		t.Fatalf("org permissions mismatch: %v", perms)
+	}
+	e.expect(e.call("POST", "/nodes/"+orgID+"/roles", "", `{"display_name":"Bad","permissions":["task:read"],"bindable_at":["board"]}`), 422, "foreign kind rejected")
 }
 
 func sorted(s ...string) []string {

@@ -312,3 +312,29 @@ func TestRedeemAtARootByAMember(t *testing.T) {
 		t.Fatal("a redeem that binds nothing changed something")
 	}
 }
+
+func TestRedeemGrantsOnlyAllTargetsDeleted(t *testing.T) {
+	e := setup(t)
+	org, _ := e.org(e.person("dana"), "Gruow")
+	f := e.child(org, "folder", "Apps")
+	p := e.child(f, "project", "Alpha")
+	bob := e.person("bob")
+
+	// Grants-only invite (no root role) targeting p.
+	invID, token := e.inviteToken(org.ID, `{"grants": [{"node_id": "`+p.ID+`", "role": "viewer"}]}`)
+	if _, err := e.nodes.Delete(e.ctx, e.snap(), p.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	r := e.redeem(bob, token)
+	if r.status != 409 || r.code() != "INVITE_NOT_REDEEMABLE" || r.details()["reason"] != "targets_deleted" {
+		t.Fatalf("grants-only with all targets deleted: got %d %v, want 409 targets_deleted", r.status, r.body)
+	}
+	// Must NOT create a zero-permission member or consume an invite use.
+	if got := e.count(`SELECT count(*) FROM members m JOIN principals p ON p.id = m.principal_id WHERE p.user_id = $1 AND m.root_id = $2`, bob, org.ID); got != 0 {
+		t.Fatalf("expected 0 members created, got %d", got)
+	}
+	if uses := e.count(`SELECT use_count FROM invites WHERE id = $1`, invID); uses != 0 {
+		t.Fatalf("expected 0 uses consumed, got %d", uses)
+	}
+}

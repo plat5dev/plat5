@@ -9,6 +9,7 @@ pub mod jwt;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 
 use pingora::http::RequestHeader;
 use serde_json::Value;
@@ -16,7 +17,7 @@ use tokio::sync::watch;
 
 use self::jwt::{
     extract_kid, extract_unverified_issuer, is_unexpired, precheck_unverified_for_refresh,
-    validate_token, JwtCache, JwtValidatorState,
+    validate_token, JwtCache, JwtValidatorState, DEFAULT_JWKS_MAX_STALE_TTL,
 };
 
 const JWT_CACHE_CAPACITY: u64 = 10_000;
@@ -96,14 +97,19 @@ pub struct MultiIssuerValidator {
 
 impl MultiIssuerValidator {
     pub fn new(configs: Vec<IssuerConfig>) -> Self {
+        Self::with_max_stale_ttl(configs, DEFAULT_JWKS_MAX_STALE_TTL)
+    }
+
+    pub fn with_max_stale_ttl(configs: Vec<IssuerConfig>, max_stale_ttl: Duration) -> Self {
         let mut issuers = Vec::with_capacity(configs.len());
         let mut by_issuer = HashMap::with_capacity(configs.len());
         for (idx, cfg) in configs.into_iter().enumerate() {
-            let state = JwtValidatorState::new(
+            let state = JwtValidatorState::with_max_stale_ttl(
                 cfg.name.clone(),
                 cfg.issuer.clone(),
                 cfg.jwks_uri.clone(),
                 cfg.audiences.clone(),
+                max_stale_ttl,
             );
             by_issuer.insert(cfg.issuer.clone(), idx);
             issuers.push(IssuerValidator {
@@ -271,8 +277,16 @@ impl Authenticator {
                 let validator = self.validators.get(iss).ok_or(AuthError::InvalidToken {
                     reason: "invalid_issuer",
                 })?;
+                let jwks = match validator.state.fresh_jwks() {
+                    Some(jwks) => jwks,
+                    None => validator
+                        .state
+                        .get_jwks()
+                        .await
+                        .map_err(|_| AuthError::JwtValidationUnavailable)?,
+                };
                 if let Some(ref kid) = cached.header.kid {
-                    if !validator.state.has_kid(kid) {
+                    if jwks.find(kid).is_none() {
                         self.jwt_cache.invalidate(token).await;
                         return Err(AuthError::InvalidToken {
                             reason: "invalid_signature",
@@ -442,16 +456,23 @@ pub fn extract_verified_email(
 }
 
 /// Extract OAuth scopes from a JWT claim (space-delimited string or string array),
-/// returning sorted, deduplicated values.
+/// returning sorted, deduplicated values with wildcard `"*"` stripped (credential
+/// permissions never treat `*` as a wildcard; a claim containing only `"*"` still
+/// returns `Some(vec![])` so the token stays narrowed to zero permissions rather
+/// than widening to unrestricted `None`).
 pub fn extract_scopes(claims: &Value, key: &str) -> Option<Vec<String>> {
     let cur = lookup_claim(claims, key)?;
     let mut scopes: Vec<String> = match cur {
-        Value::String(s) => s.split_whitespace().map(str::to_string).collect(),
+        Value::String(s) => s
+            .split_whitespace()
+            .filter(|s| *s != "*")
+            .map(str::to_string)
+            .collect(),
         Value::Array(items) => items
             .iter()
             .filter_map(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && *s != "*")
             .map(str::to_string)
             .collect(),
         _ => return None,
@@ -733,6 +754,28 @@ mod tests {
         assert_eq!(extract_scopes(&claims, ""), None);
     }
 
+    #[test]
+    fn extract_scopes_strips_wildcard_without_widening_to_none() {
+        let claims = json!({
+            "star_str": "*",
+            "star_multi": " *   * ",
+            "star_mixed": "* project:read *",
+            "star_arr": ["*"],
+            "star_arr_mixed": [" * ", "project:write", "*", "project:read"]
+        });
+        assert_eq!(extract_scopes(&claims, "star_str"), Some(vec![]));
+        assert_eq!(extract_scopes(&claims, "star_multi"), Some(vec![]));
+        assert_eq!(
+            extract_scopes(&claims, "star_mixed"),
+            Some(vec!["project:read".into()])
+        );
+        assert_eq!(extract_scopes(&claims, "star_arr"), Some(vec![]));
+        assert_eq!(
+            extract_scopes(&claims, "star_arr_mixed"),
+            Some(vec!["project:read".into(), "project:write".into()])
+        );
+    }
+
     fn request(authorization: Option<&str>) -> RequestHeader {
         let mut req = RequestHeader::build("GET", b"/x", None).unwrap();
         if let Some(value) = authorization {
@@ -831,6 +874,19 @@ mod tests {
 
         let mut a = authenticator();
         a.jwt_cache = JwtCache::with_fixed_ttl(100, Duration::from_secs(60));
+        let test_jwks: jsonwebtoken::jwk::JwkSet = serde_json::from_value(json!({
+            "keys": [{
+                "kty": "OKP", "crv": "Ed25519", "kid": "k1",
+                "use": "sig", "alg": "EdDSA",
+                "x": "bXUj6dVFBJp4oH4PZBzpnTQAuK8oEtKDiftREsbKRFI"
+            }]
+        }))
+        .unwrap();
+        a.validators
+            .get("https://auth")
+            .unwrap()
+            .state
+            .seed_jwks_for_test(test_jwks, std::time::Instant::now());
 
         for (tok, exp) in [
             ("h.p.leeway_now", json!(now_secs)),
@@ -895,6 +951,80 @@ mod tests {
                 "{tok} must be evicted on expired hit"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cached_jwt_uses_atomic_fresh_jwks_check_for_revoked_kid_and_stale_jwks() {
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+        let make_jwks = |kid: &str| -> jsonwebtoken::jwk::JwkSet {
+            serde_json::from_value(json!({
+                "keys": [{
+                    "kty": "OKP", "crv": "Ed25519", "kid": kid,
+                    "use": "sig", "alg": "EdDSA",
+                    "x": "bXUj6dVFBJp4oH4PZBzpnTQAuK8oEtKDiftREsbKRFI"
+                }]
+            }))
+            .unwrap()
+        };
+
+        let validators = MultiIssuerValidator::with_max_stale_ttl(
+            vec![sample_issuer_config("default", "https://auth")],
+            Duration::from_secs(60),
+        );
+        let state = validators.get("https://auth").unwrap().state.clone();
+        let mut a = Authenticator::new(validators);
+        a.jwt_cache = JwtCache::with_fixed_ttl(100, Duration::from_secs(60));
+
+        let exp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 300;
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+        header.kid = Some("k1".into());
+        let tok = "h.p.cached_atomic";
+        a.jwt_cache
+            .put(
+                tok,
+                jsonwebtoken::TokenData {
+                    header,
+                    claims: json!({
+                        "iss": "https://auth",
+                        "sub": "user-1",
+                        "exp": exp
+                    }),
+                },
+            )
+            .await;
+
+        // 1. Fresh JWKS containing k1 -> accepted from cache.
+        state.seed_jwks_for_test(make_jwks("k1"), Instant::now());
+        assert!(a
+            .present(&request(Some(&format!("Bearer {tok}"))), &[])
+            .await
+            .is_ok());
+
+        // 2. Stale JWKS with unreachable IdP -> 503 JwtValidationUnavailable (NOT 401),
+        //    and cached JWT stays intact instead of being falsely evicted.
+        state.seed_jwks_for_test(make_jwks("k1"), Instant::now() - Duration::from_secs(120));
+        assert_eq!(
+            a.present(&request(Some(&format!("Bearer {tok}"))), &[])
+                .await,
+            Err(AuthError::JwtValidationUnavailable)
+        );
+        assert!(a.jwt_cache.get(tok).await.is_some());
+
+        // 3. Fresh JWKS without k1 (rotated/revoked) -> evicted and 401 invalid_signature.
+        state.seed_jwks_for_test(make_jwks("k2"), Instant::now());
+        assert_eq!(
+            a.present(&request(Some(&format!("Bearer {tok}"))), &[])
+                .await,
+            Err(AuthError::InvalidToken {
+                reason: "invalid_signature"
+            })
+        );
+        assert!(a.jwt_cache.get(tok).await.is_none());
     }
 
     #[tokio::test]
@@ -998,6 +1128,24 @@ mod tests {
                 kid: Some("k1".into()),
             }
         );
+
+        // 2b. Real signed `at+jwt` with `scope: "*"` strips wildcard and stays narrowed
+        //     to empty (`Some(vec![])`), never widening to `None`.
+        let at_star_scope = sign(
+            Some("at+jwt"),
+            json!({ "iss": "https://auth.example.com", "sub": "u1", "aud": "api", "exp": exp, "scope": "*" }),
+        );
+        let got_star = a
+            .present(&request(Some(&format!("Bearer {at_star_scope}"))), &[])
+            .await
+            .unwrap();
+        assert!(matches!(
+            got_star,
+            Presented::Jwt {
+                scopes: Some(ref s),
+                ..
+            } if s.is_empty()
+        ));
 
         // 3. Overlong subject (>256 bytes) is rejected.
         let long_sub = sign(

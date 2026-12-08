@@ -8,8 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 
@@ -128,11 +131,127 @@ func LoadIDPConfigFile(path string) (*IDPConfig, error) {
 	return cfg, nil
 }
 
+func isPrintableASCII(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidClaimKey(s string) bool {
+	return len(s) >= 1 && len(s) <= 256 && isPrintableASCII(s)
+}
+
+func validateStrictHTTPURL(raw string, allowQuery bool) error {
+	var rest string
+	switch {
+	case strings.HasPrefix(raw, "https://"):
+		rest = raw[len("https://"):]
+	case strings.HasPrefix(raw, "http://"):
+		rest = raw[len("http://"):]
+	default:
+		return errors.New("must be an http:// or https:// URL")
+	}
+	for _, r := range raw {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return errors.New("must not contain whitespace or control characters")
+		}
+	}
+	if rest == "" || rest[0] == '/' || rest[0] == '?' || rest[0] == '#' {
+		return errors.New("must include a non-empty host")
+	}
+	if strings.ContainsRune(raw, '\\') {
+		return errors.New("must not contain backslashes")
+	}
+	if strings.ContainsRune(raw, '#') {
+		return errors.New("must not contain a fragment")
+	}
+	if !allowQuery && strings.ContainsRune(raw, '?') {
+		return errors.New("must not contain a query string")
+	}
+	authority := rest
+	if idx := strings.IndexAny(rest, "/?#"); idx >= 0 {
+		authority = rest[:idx]
+	}
+	if strings.ContainsRune(authority, '@') {
+		return errors.New("must not contain userinfo")
+	}
+	if strings.HasSuffix(authority, ":") {
+		return errors.New("must not contain an empty port")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid URL: %w", err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" || u.Hostname() == "" {
+		return errors.New("must be an http:// or https:// URL with a non-empty host")
+	}
+	if u.User != nil {
+		return errors.New("must not contain userinfo")
+	}
+	if u.Fragment != "" || u.RawFragment != "" {
+		return errors.New("must not contain a fragment")
+	}
+	if !allowQuery && (u.RawQuery != "" || u.ForceQuery) {
+		return errors.New("must not contain a query string")
+	}
+	if portStr := u.Port(); portStr != "" {
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("invalid port %q", portStr)
+		}
+	}
+	return nil
+}
+
+func normalizeTyp(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	return strings.TrimPrefix(s, "application/")
+}
+
+func validateAudiences(prefix string, raw []string, errs *[]config.FieldError) []string {
+	seenAud := make(map[string]bool, len(raw))
+	normAuds := make([]string, 0, len(raw))
+	for j, rawAud := range raw {
+		trimmed := strings.TrimSpace(rawAud)
+		if trimmed == "" || len(rawAud) > 256 {
+			*errs = append(*errs, config.FieldError{
+				Path:    fmt.Sprintf("%s.audiences[%d]", prefix, j),
+				Message: "must be 1..256 non-whitespace characters",
+			})
+			continue
+		}
+		if trimmed == "*" {
+			*errs = append(*errs, config.FieldError{
+				Path:    fmt.Sprintf("%s.audiences[%d]", prefix, j),
+				Message: `wildcard audience "*" is forbidden`,
+			})
+			continue
+		}
+		if seenAud[trimmed] {
+			*errs = append(*errs, config.FieldError{
+				Path:    fmt.Sprintf("%s.audiences[%d]", prefix, j),
+				Message: fmt.Sprintf("duplicate audience %q", trimmed),
+			})
+			continue
+		}
+		seenAud[trimmed] = true
+		normAuds = append(normAuds, trimmed)
+	}
+	return normAuds
+}
+
 func validateIDPIssuers(issuers []IDPIssuer) []config.FieldError {
 	seenName := make(map[string]bool, len(issuers))
 	seenIssuer := make(map[string]bool, len(issuers))
 	var errs []config.FieldError
-	for i, iss := range issuers {
+	for i := range issuers {
+		iss := &issuers[i]
 		if seenName[iss.Name] {
 			errs = append(errs, config.FieldError{
 				Path:    fmt.Sprintf("issuers[%d].name", i),
@@ -140,6 +259,12 @@ func validateIDPIssuers(issuers []IDPIssuer) []config.FieldError {
 			})
 		}
 		seenName[iss.Name] = true
+		if err := validateStrictHTTPURL(iss.Issuer, false); err != nil {
+			errs = append(errs, config.FieldError{
+				Path:    fmt.Sprintf("issuers[%d].issuer", i),
+				Message: err.Error(),
+			})
+		}
 		if seenIssuer[iss.Issuer] {
 			errs = append(errs, config.FieldError{
 				Path:    fmt.Sprintf("issuers[%d].issuer", i),
@@ -147,14 +272,66 @@ func validateIDPIssuers(issuers []IDPIssuer) []config.FieldError {
 			})
 		}
 		seenIssuer[iss.Issuer] = true
+		if iss.JWKSURI != "" {
+			if err := validateStrictHTTPURL(iss.JWKSURI, true); err != nil {
+				errs = append(errs, config.FieldError{
+					Path:    fmt.Sprintf("issuers[%d].jwks_uri", i),
+					Message: err.Error(),
+				})
+			}
+		}
+		iss.Audiences = validateAudiences(fmt.Sprintf("issuers[%d]", i), iss.Audiences, &errs)
+
+		if iss.SubjectClaim != "" && !isValidClaimKey(iss.SubjectClaim) {
+			errs = append(errs, config.FieldError{
+				Path:    fmt.Sprintf("issuers[%d].subject_claim", i),
+				Message: fmt.Sprintf("invalid claim key %q", iss.SubjectClaim),
+			})
+		}
+		if iss.EmailClaim != nil && *iss.EmailClaim != "" && !isValidClaimKey(*iss.EmailClaim) {
+			errs = append(errs, config.FieldError{
+				Path:    fmt.Sprintf("issuers[%d].email_claim", i),
+				Message: fmt.Sprintf("invalid claim key %q", *iss.EmailClaim),
+			})
+		}
+		if iss.EmailVerifiedClaim != "" && !isValidClaimKey(iss.EmailVerifiedClaim) {
+			errs = append(errs, config.FieldError{
+				Path:    fmt.Sprintf("issuers[%d].email_verified_claim", i),
+				Message: fmt.Sprintf("invalid claim key %q", iss.EmailVerifiedClaim),
+			})
+		}
+		if iss.ScopeClaim != "" && !isValidClaimKey(iss.ScopeClaim) {
+			errs = append(errs, config.FieldError{
+				Path:    fmt.Sprintf("issuers[%d].scope_claim", i),
+				Message: fmt.Sprintf("invalid claim key %q", iss.ScopeClaim),
+			})
+		}
+		for logical, jwtKey := range iss.PolicyClaims {
+			if !isValidClaimKey(logical) || !isValidClaimKey(jwtKey) {
+				errs = append(errs, config.FieldError{
+					Path:    fmt.Sprintf("issuers[%d].policy_claims", i),
+					Message: fmt.Sprintf("invalid claim mapping %q -> %q", logical, jwtKey),
+				})
+			}
+		}
+
 		if len(iss.AllowedTyp) > 0 {
 			seenTyp := make(map[string]bool, len(iss.AllowedTyp))
+			normTyps := make([]string, 0, len(iss.AllowedTyp))
 			for j, typ := range iss.AllowedTyp {
-				norm := strings.ToLower(strings.TrimSpace(typ))
+				trimmed := strings.TrimSpace(typ)
+				if len(typ) > 64 || trimmed == "" || !isPrintableASCII(trimmed) {
+					errs = append(errs, config.FieldError{
+						Path:    fmt.Sprintf("issuers[%d].allowed_typ[%d]", i, j),
+						Message: "must be 1..64 visible printable ASCII characters",
+					})
+					continue
+				}
+				norm := normalizeTyp(trimmed)
 				if norm == "" {
 					errs = append(errs, config.FieldError{
 						Path:    fmt.Sprintf("issuers[%d].allowed_typ[%d]", i, j),
-						Message: "must not be empty or whitespace",
+						Message: "must not be empty after stripping application/ prefix",
 					})
 					continue
 				}
@@ -163,9 +340,12 @@ func validateIDPIssuers(issuers []IDPIssuer) []config.FieldError {
 						Path:    fmt.Sprintf("issuers[%d].allowed_typ[%d]", i, j),
 						Message: fmt.Sprintf("duplicate token type %q", typ),
 					})
+					continue
 				}
 				seenTyp[norm] = true
+				normTyps = append(normTyps, norm)
 			}
+			iss.AllowedTyp = normTyps
 		}
 	}
 	return errs
@@ -300,7 +480,8 @@ func validateControlPlaneIssuers(issuers []ControlPlaneIssuer) []config.FieldErr
 	seenName := make(map[string]bool, len(issuers))
 	seenIssuer := make(map[string]bool, len(issuers))
 	var errs []config.FieldError
-	for i, iss := range issuers {
+	for i := range issuers {
+		iss := &issuers[i]
 		if seenName[iss.Name] {
 			errs = append(errs, config.FieldError{
 				Path:    fmt.Sprintf("issuers[%d].name", i),
@@ -308,6 +489,12 @@ func validateControlPlaneIssuers(issuers []ControlPlaneIssuer) []config.FieldErr
 			})
 		}
 		seenName[iss.Name] = true
+		if err := validateStrictHTTPURL(iss.Issuer, false); err != nil {
+			errs = append(errs, config.FieldError{
+				Path:    fmt.Sprintf("issuers[%d].issuer", i),
+				Message: err.Error(),
+			})
+		}
 		if seenIssuer[iss.Issuer] {
 			errs = append(errs, config.FieldError{
 				Path:    fmt.Sprintf("issuers[%d].issuer", i),
@@ -315,6 +502,15 @@ func validateControlPlaneIssuers(issuers []ControlPlaneIssuer) []config.FieldErr
 			})
 		}
 		seenIssuer[iss.Issuer] = true
+		if iss.JWKSURI != "" {
+			if err := validateStrictHTTPURL(iss.JWKSURI, true); err != nil {
+				errs = append(errs, config.FieldError{
+					Path:    fmt.Sprintf("issuers[%d].jwks_uri", i),
+					Message: err.Error(),
+				})
+			}
+		}
+		iss.Audiences = validateAudiences(fmt.Sprintf("issuers[%d]", i), iss.Audiences, &errs)
 		if iss.MaxTokenLifetime != "" {
 			if _, ok := config.ParseDurationSecs(iss.MaxTokenLifetime); !ok {
 				errs = append(errs, config.FieldError{
@@ -349,7 +545,7 @@ func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return nil, err

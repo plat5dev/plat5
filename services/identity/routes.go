@@ -8,6 +8,7 @@ type RouteManifestEntry struct {
 	Path      string   `json:"path"`
 	Methods   []string `json:"methods"`
 	NodeParam string   `json:"node_param,omitempty"`
+	UserParam string   `json:"user_param,omitempty"`
 }
 
 // RouteManifest is returned by GET /internal/routes on INTERNAL_PORT.
@@ -50,14 +51,16 @@ var identityRouteManifest = RouteManifest{
 		{Path: "/nodes/{root_id}/invites", Methods: []string{"GET", "POST"}, NodeParam: "root_id"},
 		{Path: "/nodes/{root_id}/invites/{invite_id}", Methods: []string{"DELETE"}, NodeParam: "root_id"},
 		{Path: "/users", Methods: []string{"GET"}},
-		{Path: "/users/{user_id}", Methods: []string{"GET", "PATCH", "DELETE"}},
-		{Path: "/users/{user_id}/status", Methods: []string{"PATCH"}},
-		{Path: "/users/{user_id}/idp-links", Methods: []string{"GET", "POST"}},
-		{Path: "/users/{user_id}/idp-links/{link_id}", Methods: []string{"DELETE"}},
-		{Path: "/users/{user_id}/nodes", Methods: []string{"GET"}},
-		{Path: "/users/{user_id}/keys", Methods: []string{"GET", "POST"}},
-		{Path: "/users/{user_id}/keys/{key_id}", Methods: []string{"PATCH", "DELETE"}},
-		{Path: "/users/{user_id}/invites/redeem", Methods: []string{"POST"}},
+		{Path: "/users/{user_id}", Methods: []string{"GET", "PATCH", "DELETE"}, UserParam: "user_id"},
+		{Path: "/users/{user_id}/status", Methods: []string{"PATCH"}, UserParam: "user_id"},
+		{Path: "/users/{user_id}/rate-limit-tier", Methods: []string{"GET", "PATCH"}, UserParam: "user_id"},
+		{Path: "/users/{user_id}/idp-links", Methods: []string{"GET", "POST"}, UserParam: "user_id"},
+		{Path: "/users/{user_id}/idp-links/{link_id}", Methods: []string{"DELETE"}, UserParam: "user_id"},
+		{Path: "/users/{user_id}/nodes", Methods: []string{"GET"}, UserParam: "user_id"},
+		{Path: "/users/{user_id}/memberships", Methods: []string{"GET"}, UserParam: "user_id"},
+		{Path: "/users/{user_id}/keys", Methods: []string{"GET", "POST"}, UserParam: "user_id"},
+		{Path: "/users/{user_id}/keys/{key_id}", Methods: []string{"PATCH", "DELETE"}, UserParam: "user_id"},
+		{Path: "/users/{user_id}/invites/redeem", Methods: []string{"POST"}, UserParam: "user_id"},
 		{Path: "/members/{member_id}/user", Methods: []string{"GET"}},
 	},
 }

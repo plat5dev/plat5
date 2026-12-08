@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -24,6 +25,10 @@ const RECONNECT_BACKOFF: &[Duration] = &[
     Duration::from_secs(2),
     Duration::from_secs(5),
 ];
+
+/// Minimum continuous healthy uptime required before resetting reconnect
+/// backoff back to step 0, preventing 5 Hz flapping on rapid re-trips.
+const HEALTHY_RESET_DURATION: Duration = Duration::from_secs(10);
 
 /// Cluster-wide fixed-window limiter backed by Valkey, or disabled when
 /// `RATE_LIMIT_ENABLED=false`. A request's buckets are checked together in one
@@ -55,6 +60,10 @@ struct Inner {
     breaker: Mutex<BreakerState>,
     reconnect: Arc<Notify>,
     key_prefix: String,
+    /// Latched when Valkey returns `CROSSSLOT` on a multi-bucket Lua eval
+    /// (Valkey Cluster), switching multi-bucket checks to per-key evals with
+    /// zero overhead on standalone Valkey.
+    crossslot_fallback: AtomicBool,
     #[cfg(test)]
     _shutdown: Option<watch::Sender<bool>>,
 }
@@ -112,6 +121,7 @@ impl RateLimiter {
             }),
             reconnect: Arc::new(Notify::new()),
             key_prefix,
+            crossslot_fallback: AtomicBool::new(false),
             _shutdown: Some(tx),
         });
         spawn_reconnect_loop(&inner, &tokio::runtime::Handle::current(), rx);
@@ -129,7 +139,9 @@ impl RateLimiter {
     ) -> Result<Self, RedisError> {
         install_rustls_provider();
         let client = Client::open(url)?;
-        let (active, up, generation) = match open_manager(client.clone()).await {
+        let (active, up, generation) = match open_writable_manager(client.clone(), &key_prefix)
+            .await
+        {
             Ok(conn) => {
                 metrics::record_valkey_up(true);
                 (
@@ -156,6 +168,7 @@ impl RateLimiter {
             breaker: Mutex::new(BreakerState { up, generation }),
             reconnect: Arc::new(Notify::new()),
             key_prefix,
+            crossslot_fallback: AtomicBool::new(false),
             #[cfg(test)]
             _shutdown: None,
         });
@@ -219,6 +232,10 @@ impl RateLimiter {
         let Some(active) = inner.conn.load_full() else {
             return Err(Unavailable);
         };
+        let start = Instant::now();
+        if buckets.len() > 1 && inner.crossslot_fallback.load(Ordering::Relaxed) {
+            return check_per_key(inner, &active, buckets, start).await;
+        }
         let mut invocation = CHECK.prepare_invoke();
         for bucket in buckets {
             invocation
@@ -227,7 +244,6 @@ impl RateLimiter {
                 .arg(bucket.window_seconds);
         }
         let mut conn = active.conn.clone();
-        let start = Instant::now();
         match invocation.invoke_async::<Vec<i64>>(&mut conn).await {
             Ok(vals) if vals.len() == 1 + 2 * buckets.len() => {
                 metrics::record_valkey_command("check", "ok", start.elapsed().as_secs_f64());
@@ -238,6 +254,14 @@ impl RateLimiter {
                 warn!("rate limit script returned unexpected value");
                 Err(Unavailable)
             }
+            Err(err) if buckets.len() > 1 && is_crossslot_error(&err) => {
+                if !inner.crossslot_fallback.swap(true, Ordering::Relaxed) {
+                    info!(
+                        "valkey returned CROSSSLOT on multi-bucket rate limit; falling back to per-key checks"
+                    );
+                }
+                check_per_key(inner, &active, buckets, start).await
+            }
             Err(err) => {
                 metrics::record_valkey_command("check", "error", start.elapsed().as_secs_f64());
                 note_disconnect(inner, active.generation, &err);
@@ -245,6 +269,168 @@ impl RateLimiter {
             }
         }
     }
+}
+
+fn is_crossslot_error(err: &RedisError) -> bool {
+    err.code() == Some("CROSSSLOT") || err.to_string().contains("CROSSSLOT")
+}
+
+/// Per-key fallback for Valkey Cluster when multi-bucket keys hash to different
+/// slots (`CROSSSLOT`). Runs a read-only pipelined `GET` + `TTL` pre-check first
+/// so an already-full bucket rejects immediately without burning earlier buckets'
+/// quota; otherwise runs single-key `CHECK` evals (preserving atomic
+/// increment+expiry and `TTL == -1` self-healing) and stops immediately if a
+/// concurrent race trips a bucket.
+async fn check_per_key(
+    inner: &Arc<Inner>,
+    active: &ActiveConn,
+    buckets: &[Bucket],
+    start: Instant,
+) -> Result<Verdict, Unavailable> {
+    let mut conn = active.conn.clone();
+    let keys: Vec<String> = buckets
+        .iter()
+        .map(|b| format!("{}{}", inner.key_prefix, b.key))
+        .collect();
+
+    // 1. Read-only pre-check (pipelined GET + TTL for each bucket key).
+    let mut pipe = redis::pipe();
+    for key in &keys {
+        pipe.cmd("GET").arg(key).cmd("TTL").arg(key);
+    }
+    let precheck_pairs = match pipe.query_async::<Vec<redis::Value>>(&mut conn).await {
+        Ok(values) => match parse_precheck_values(&values, buckets.len()) {
+            Some(pairs) => pairs,
+            None => {
+                metrics::record_valkey_command("check", "error", start.elapsed().as_secs_f64());
+                warn!("rate limit pre-check returned unexpected value");
+                return Err(Unavailable);
+            }
+        },
+        Err(err) => {
+            metrics::record_valkey_command("check", "error", start.elapsed().as_secs_f64());
+            note_disconnect(inner, active.generation, &err);
+            return Err(Unavailable);
+        }
+    };
+    if let Some(exceeded) = precheck_exceeded(buckets, &precheck_pairs, now_epoch()) {
+        metrics::record_valkey_command("check", "ok", start.elapsed().as_secs_f64());
+        return Ok(exceeded);
+    }
+
+    // 2. Increment per bucket; stop immediately if a concurrent race trips one.
+    let mut passed = Vec::with_capacity(buckets.len());
+    let mut counts = Vec::with_capacity(2 * buckets.len());
+    for (bucket, key) in buckets.iter().zip(&keys) {
+        let mut invocation = CHECK.prepare_invoke();
+        invocation
+            .key(key)
+            .arg(bucket.requests)
+            .arg(bucket.window_seconds);
+        match invocation.invoke_async::<Vec<i64>>(&mut conn).await {
+            Ok(vals) if vals.len() == 3 => {
+                let ok = vals[0] == 1;
+                passed.push(ok);
+                counts.push(vals[1]);
+                counts.push(vals[2]);
+                if !ok {
+                    break;
+                }
+            }
+            Ok(_) => {
+                metrics::record_valkey_command("check", "error", start.elapsed().as_secs_f64());
+                warn!("rate limit script returned unexpected value");
+                return Err(Unavailable);
+            }
+            Err(err) => {
+                metrics::record_valkey_command("check", "error", start.elapsed().as_secs_f64());
+                note_disconnect(inner, active.generation, &err);
+                return Err(Unavailable);
+            }
+        }
+    }
+    metrics::record_valkey_command("check", "ok", start.elapsed().as_secs_f64());
+    Ok(finalize_per_key_verdict(
+        buckets,
+        passed,
+        counts,
+        &precheck_pairs,
+        now_epoch(),
+    ))
+}
+
+/// Parses the flat RESP array from a pipelined `[GET k1, TTL k1, ...]` pre-check
+/// into `(count, ttl)` pairs (one per bucket).
+fn parse_precheck_values(
+    values: &[redis::Value],
+    expected_buckets: usize,
+) -> Option<Vec<(i64, i64)>> {
+    if values.len() != 2 * expected_buckets {
+        return None;
+    }
+    let mut pairs = Vec::with_capacity(expected_buckets);
+    for pair in values.chunks(2) {
+        let count = redis::from_redis_value::<Option<i64>>(&pair[0])
+            .ok()?
+            .unwrap_or(0);
+        let ttl = redis::from_redis_value::<i64>(&pair[1]).ok()?;
+        pairs.push((count, ttl));
+    }
+    Some(pairs)
+}
+
+/// Evaluates the read-only `GET` + `TTL` pre-check before mutating any bucket
+/// in `check_per_key`. Returns `Some(Verdict::Exceeded { .. })` when any bucket
+/// is already `>= bucket.requests` with a positive TTL (leaving `TTL == -1`
+/// immortal keys to fall through to `CHECK` for expiry self-healing).
+fn precheck_exceeded(buckets: &[Bucket], pairs: &[(i64, i64)], now: u64) -> Option<Verdict> {
+    let mut any_exceeded = false;
+    let mut passed = Vec::with_capacity(buckets.len());
+    let mut counts = Vec::with_capacity(2 * buckets.len());
+    for (bucket, &(raw_count, raw_ttl)) in buckets.iter().zip(pairs) {
+        let count = raw_count.max(0);
+        let exceeded = (count as u64) >= bucket.requests && raw_ttl > 0;
+        if exceeded {
+            any_exceeded = true;
+        }
+        passed.push(!exceeded);
+        let effective_ttl = if raw_ttl > 0 {
+            raw_ttl
+        } else {
+            bucket.window_seconds.max(1) as i64
+        };
+        counts.push(count);
+        counts.push(effective_ttl);
+    }
+    if any_exceeded {
+        Some(verdict_per_bucket(buckets, &passed, &counts, now))
+    } else {
+        None
+    }
+}
+
+/// Builds the final `Verdict` for `check_per_key` after evaluating single-key
+/// `CHECK` on `0..passed.len()` buckets (stopping on the first tripped bucket)
+/// and filling any skipped tail buckets from the read-only `precheck_pairs`.
+fn finalize_per_key_verdict(
+    buckets: &[Bucket],
+    mut passed: Vec<bool>,
+    mut counts: Vec<i64>,
+    precheck_pairs: &[(i64, i64)],
+    now: u64,
+) -> Verdict {
+    for idx in passed.len()..buckets.len() {
+        let (raw_count, raw_ttl) = precheck_pairs[idx];
+        let effective_ttl = if raw_ttl > 0 {
+            raw_ttl
+        } else {
+            buckets[idx].window_seconds.max(1) as i64
+        };
+        passed.push(true);
+        counts.push(raw_count.max(0));
+        counts.push(effective_ttl);
+    }
+    verdict_per_bucket(buckets, &passed, &counts, now)
 }
 
 fn is_up(inner: &Inner) -> bool {
@@ -304,6 +490,44 @@ async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
     let _ = shutdown.wait_for(|&stopped| stopped).await;
 }
 
+/// Tracks exponential reconnect backoff across rapid re-trips: only resets
+/// `attempt = 0` once the connection stays healthy for at least
+/// `healthy_reset` (10s), preventing 5 Hz flapping on `READONLY` / `OOM` / flaky
+/// Valkey instances.
+struct ReconnectBackoff {
+    attempt: usize,
+    connected_at: Option<Instant>,
+    healthy_reset: Duration,
+}
+
+impl ReconnectBackoff {
+    fn new(healthy_reset: Duration) -> Self {
+        Self {
+            attempt: 0,
+            connected_at: None,
+            healthy_reset,
+        }
+    }
+
+    fn on_disconnect(&mut self, now: Instant) {
+        if let Some(since) = self.connected_at.take() {
+            if now.saturating_duration_since(since) >= self.healthy_reset {
+                self.attempt = 0;
+            }
+        }
+    }
+
+    fn next_delay(&mut self) -> (usize, Duration) {
+        let delay = RECONNECT_BACKOFF[self.attempt.min(RECONNECT_BACKOFF.len() - 1)];
+        self.attempt = self.attempt.saturating_add(1);
+        (self.attempt, delay)
+    }
+
+    fn on_connected(&mut self, now: Instant) {
+        self.connected_at = Some(now);
+    }
+}
+
 fn spawn_reconnect_loop(
     inner: &Arc<Inner>,
     runtime: &tokio::runtime::Handle,
@@ -312,6 +536,7 @@ fn spawn_reconnect_loop(
     let weak = Arc::downgrade(inner);
     let reconnect = Arc::clone(&inner.reconnect);
     runtime.spawn(async move {
+        let mut backoff = ReconnectBackoff::new(HEALTHY_RESET_DURATION);
         loop {
             let up = match weak.upgrade() {
                 Some(inner) => is_up(&inner),
@@ -325,10 +550,9 @@ fn spawn_reconnect_loop(
                 }
                 continue;
             }
-            let mut attempt = 0usize;
+            backoff.on_disconnect(Instant::now());
             loop {
-                let delay = RECONNECT_BACKOFF[attempt.min(RECONNECT_BACKOFF.len() - 1)];
-                attempt = attempt.saturating_add(1);
+                let (attempt, delay) = backoff.next_delay();
                 let stopped = tokio::select! {
                     biased;
                     _ = wait_shutdown(&mut shutdown) => true,
@@ -346,28 +570,23 @@ fn spawn_reconnect_loop(
                 let opened = tokio::select! {
                     biased;
                     _ = wait_shutdown(&mut shutdown) => return,
-                    res = open_manager(inner.client.clone()) => res,
+                    res = open_writable_manager(inner.client.clone(), &inner.key_prefix) => res,
                 };
                 match opened {
-                    Ok(mut conn) => {
-                        if redis::cmd("PING")
-                            .query_async::<String>(&mut conn)
-                            .await
-                            .is_ok()
-                        {
-                            let mut st = inner.breaker.lock().unwrap_or_else(|e| e.into_inner());
-                            st.generation = st.generation.wrapping_add(1);
-                            let next_gen = st.generation;
-                            inner.conn.store(Some(Arc::new(ActiveConn {
-                                conn,
-                                generation: next_gen,
-                            })));
-                            st.up = true;
-                            drop(st);
-                            metrics::record_valkey_up(true);
-                            info!("valkey reconnected; rate limiting restored");
-                            break;
-                        }
+                    Ok(conn) => {
+                        let mut st = inner.breaker.lock().unwrap_or_else(|e| e.into_inner());
+                        st.generation = st.generation.wrapping_add(1);
+                        let next_gen = st.generation;
+                        inner.conn.store(Some(Arc::new(ActiveConn {
+                            conn,
+                            generation: next_gen,
+                        })));
+                        st.up = true;
+                        drop(st);
+                        backoff.on_connected(Instant::now());
+                        metrics::record_valkey_up(true);
+                        info!("valkey reconnected; rate limiting restored");
+                        break;
                     }
                     Err(err) if attempt == 1 => {
                         warn!(error = %err, "valkey reconnect attempt failed; retrying in background");
@@ -390,6 +609,29 @@ fn manager_config() -> ConnectionManagerConfig {
 
 async fn open_manager(client: Client) -> Result<ConnectionManager, RedisError> {
     ConnectionManager::new_with_config(client, manager_config()).await
+}
+
+/// Lightweight write probe (`SET {prefix}__probe 1 PX 1000`) so `READONLY`
+/// replicas and `OOM` instances fail the reconnect probe and stay failed-open
+/// under exponential backoff instead of passing `PING` and flapping at 5 Hz.
+async fn write_probe(conn: &mut ConnectionManager, key_prefix: &str) -> Result<(), RedisError> {
+    let probe_key = format!("{key_prefix}__probe");
+    redis::cmd("SET")
+        .arg(&probe_key)
+        .arg("1")
+        .arg("PX")
+        .arg(1000)
+        .query_async::<()>(conn)
+        .await
+}
+
+async fn open_writable_manager(
+    client: Client,
+    key_prefix: &str,
+) -> Result<ConnectionManager, RedisError> {
+    let mut conn = open_manager(client).await?;
+    write_probe(&mut conn, key_prefix).await?;
+    Ok(conn)
 }
 
 /// KEYS are the buckets; ARGV holds each one's limit and window, in order.
@@ -449,6 +691,40 @@ fn verdict(buckets: &[Bucket], allowed: bool, counts: &[i64], now: u64) -> Verdi
         });
     }
     if allowed {
+        Verdict::Allowed(infos)
+    } else {
+        Verdict::Exceeded { retry_after, infos }
+    }
+}
+
+/// Per-bucket verdict for `check_per_key`: computes `retry_after` and
+/// `remaining: 0` strictly from buckets that were actually exceeded (`!passed[i]`),
+/// never from an earlier bucket that succeeded and just reached `count == bucket.requests`.
+fn verdict_per_bucket(buckets: &[Bucket], passed: &[bool], counts: &[i64], now: u64) -> Verdict {
+    let all_allowed = passed.iter().all(|&p| p);
+    let mut infos = Vec::with_capacity(buckets.len());
+    let mut retry_after = 0;
+    for ((bucket, &ok), pair) in buckets.iter().zip(passed).zip(counts.chunks(2)) {
+        let count = pair[0].max(0) as u64;
+        let ttl = pair[1].max(1) as u64;
+        let exceeded = !ok;
+        if exceeded {
+            retry_after = retry_after.max(ttl);
+        }
+        let remaining = if exceeded {
+            0
+        } else if all_allowed {
+            bucket.requests.saturating_sub(count)
+        } else {
+            bucket.requests.saturating_sub(count).max(1)
+        };
+        infos.push(RateLimitInfo {
+            limit: bucket.requests,
+            remaining,
+            reset_epoch: now.saturating_add(ttl),
+        });
+    }
+    if all_allowed {
         Verdict::Allowed(infos)
     } else {
         Verdict::Exceeded { retry_after, infos }
@@ -533,6 +809,173 @@ mod tests {
     }
 
     #[test]
+    fn parse_precheck_values_decodes_nil_bulk_and_int_and_rejects_bad_shapes() {
+        let values = vec![
+            redis::Value::Nil,
+            redis::Value::Int(-2),
+            redis::Value::BulkString(b"4".to_vec()),
+            redis::Value::Int(37),
+            redis::Value::Int(2),
+            redis::Value::Int(-1),
+        ];
+        assert_eq!(
+            parse_precheck_values(&values, 3),
+            Some(vec![(0, -2), (4, 37), (2, -1)])
+        );
+        assert_eq!(parse_precheck_values(&values, 2), None);
+        assert_eq!(
+            parse_precheck_values(&[redis::Value::Nil, redis::Value::Okay], 1),
+            None
+        );
+    }
+
+    #[test]
+    fn precheck_exceeded_rejects_full_bucket_without_mutating_and_ignores_non_positive_ttl() {
+        let buckets = [
+            Bucket {
+                key: "a".into(),
+                requests: 5,
+                window_seconds: 60,
+            },
+            Bucket {
+                key: "b".into(),
+                requests: 2,
+                window_seconds: 10,
+            },
+        ];
+
+        // Below limit -> proceed to increment loop.
+        assert_eq!(precheck_exceeded(&buckets, &[(0, -2), (1, 9)], 100), None);
+
+        // Immortal key (TTL == -1) at limit must NOT short-circuit so Lua CHECK self-heals EXPIRE.
+        assert_eq!(precheck_exceeded(&buckets, &[(0, -2), (2, -1)], 100), None);
+
+        // Key that expired between GET and TTL (TTL == -2 or 0) must NOT short-circuit.
+        assert_eq!(precheck_exceeded(&buckets, &[(0, -2), (2, -2)], 100), None);
+        assert_eq!(precheck_exceeded(&buckets, &[(0, -2), (2, 0)], 100), None);
+
+        // Bucket b full with positive TTL -> Exceeded immediately with accurate Retry-After.
+        assert_eq!(
+            precheck_exceeded(&buckets, &[(1, 55), (2, 7)], 100),
+            Some(Verdict::Exceeded {
+                retry_after: 7,
+                infos: vec![
+                    RateLimitInfo {
+                        limit: 5,
+                        remaining: 4,
+                        reset_epoch: 155,
+                    },
+                    RateLimitInfo {
+                        limit: 2,
+                        remaining: 0,
+                        reset_epoch: 107,
+                    },
+                ],
+            })
+        );
+
+        // Both buckets full with positive TTL -> Retry-After is the longest exceeded wait.
+        assert_eq!(
+            precheck_exceeded(&buckets, &[(5, 40), (2, 7)], 100),
+            Some(Verdict::Exceeded {
+                retry_after: 40,
+                infos: vec![
+                    RateLimitInfo {
+                        limit: 5,
+                        remaining: 0,
+                        reset_epoch: 140,
+                    },
+                    RateLimitInfo {
+                        limit: 2,
+                        remaining: 0,
+                        reset_epoch: 107,
+                    },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn per_key_race_computes_retry_after_and_zero_remaining_strictly_from_tripped_buckets() {
+        let buckets = [
+            Bucket {
+                key: "a".into(),
+                requests: 1,
+                window_seconds: 60,
+            },
+            Bucket {
+                key: "b".into(),
+                requests: 2,
+                window_seconds: 10,
+            },
+            Bucket {
+                key: "c".into(),
+                requests: 5,
+                window_seconds: 30,
+            },
+        ];
+
+        // When every bucket passes, a bucket hitting count == limit reports remaining: 0.
+        assert_eq!(
+            verdict_per_bucket(&buckets, &[true, true, true], &[1, 60, 2, 10, 1, 30], 100),
+            Verdict::Allowed(vec![
+                RateLimitInfo {
+                    limit: 1,
+                    remaining: 0,
+                    reset_epoch: 160,
+                },
+                RateLimitInfo {
+                    limit: 2,
+                    remaining: 0,
+                    reset_epoch: 110,
+                },
+                RateLimitInfo {
+                    limit: 5,
+                    remaining: 4,
+                    reset_epoch: 130,
+                },
+            ])
+        );
+
+        // Concurrent race:
+        // - Bucket `a` (limit 1, window 60s) PASSED and just reached count == 1 (TTL 60s).
+        // - Bucket `b` (limit 2, window 10s) TRIPPED (passed=false, count=2, TTL 7s).
+        // - Bucket `c` was NOT incremented (stopped early; filled from pre-check snapshot).
+        // `retry_after` MUST be 7 (NOT 60 from `a`), and ONLY `b` has `remaining == 0`.
+        let precheck_pairs = [(0, -2), (1, 8), (0, -2)];
+        let got = finalize_per_key_verdict(
+            &buckets,
+            vec![true, false],
+            vec![1, 60, 2, 7],
+            &precheck_pairs,
+            100,
+        );
+        assert_eq!(
+            got,
+            Verdict::Exceeded {
+                retry_after: 7,
+                infos: vec![
+                    RateLimitInfo {
+                        limit: 1,
+                        remaining: 1,
+                        reset_epoch: 160,
+                    },
+                    RateLimitInfo {
+                        limit: 2,
+                        remaining: 0,
+                        reset_epoch: 107,
+                    },
+                    RateLimitInfo {
+                        limit: 5,
+                        remaining: 5,
+                        reset_epoch: 130,
+                    },
+                ],
+            }
+        );
+    }
+
+    #[test]
     fn breaker_trips_on_fatal_valkey_server_errors_and_ignores_stale_generation() {
         for msg in [
             "READONLY You can't write against a read only replica.",
@@ -558,6 +1001,7 @@ mod tests {
             }),
             reconnect: Arc::new(Notify::new()),
             key_prefix: DEFAULT_KEY_PREFIX.into(),
+            crossslot_fallback: AtomicBool::new(false),
             _shutdown: None,
         });
         let io_err = RedisError::from(std::io::Error::new(
@@ -615,6 +1059,303 @@ mod tests {
         .await
         .expect("rediss:// URL should be accepted by redis client");
         assert!(limiter.is_enabled());
+    }
+
+    async fn read_resp_command<R: tokio::io::AsyncBufRead + Unpin>(
+        reader: &mut R,
+    ) -> Option<Vec<String>> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let count: usize = trimmed.strip_prefix('*')?.parse().ok()?;
+            let mut args = Vec::with_capacity(count);
+            for _ in 0..count {
+                line.clear();
+                if reader.read_line(&mut line).await.ok()? == 0 {
+                    return None;
+                }
+                let len: usize = line
+                    .trim_end_matches(&['\r', '\n'][..])
+                    .strip_prefix('$')?
+                    .parse()
+                    .ok()?;
+                let mut buf = vec![0u8; len + 2];
+                reader.read_exact(&mut buf).await.ok()?;
+                args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+            }
+            return Some(args);
+        }
+    }
+
+    #[test]
+    fn reconnect_backoff_preserves_delay_on_rapid_retrips_and_resets_after_healthy_window() {
+        let mut backoff = ReconnectBackoff::new(Duration::from_secs(10));
+        let t0 = Instant::now();
+
+        // First disconnect -> 200ms, reconnect succeeds at t0 + 200ms.
+        backoff.on_disconnect(t0);
+        assert_eq!(backoff.next_delay(), (1, Duration::from_millis(200)));
+        backoff.on_connected(t0 + Duration::from_millis(200));
+
+        // Rapid re-trip 50ms later (< 10s healthy window) MUST keep escalating backoff!
+        backoff.on_disconnect(t0 + Duration::from_millis(250));
+        assert_eq!(backoff.next_delay(), (2, Duration::from_millis(500)));
+        backoff.on_connected(t0 + Duration::from_millis(750));
+
+        // Another rapid re-trip 100ms later escalates to 1s.
+        backoff.on_disconnect(t0 + Duration::from_millis(850));
+        assert_eq!(backoff.next_delay(), (3, Duration::from_secs(1)));
+        backoff.on_connected(t0 + Duration::from_secs(2));
+
+        // After staying healthy >= 10s, backoff resets to 200ms.
+        backoff.on_disconnect(t0 + Duration::from_secs(12));
+        assert_eq!(backoff.next_delay(), (1, Duration::from_millis(200)));
+    }
+
+    #[tokio::test]
+    async fn write_probe_keeps_readonly_and_oom_failed_open_until_writable() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Mode: 0 = READONLY on SET, 1 = OOM on SET, 2 = writable (+OK).
+        let mode = Arc::new(AtomicUsize::new(0));
+        let set_probes = Arc::new(AtomicUsize::new(0));
+        let mode_srv = Arc::clone(&mode);
+        let probes_srv = Arc::clone(&set_probes);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mode = Arc::clone(&mode_srv);
+                let probes = Arc::clone(&probes_srv);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = sock.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    while let Some(cmd) = read_resp_command(&mut reader).await {
+                        let name = cmd
+                            .first()
+                            .map(|s| s.to_ascii_uppercase())
+                            .unwrap_or_default();
+                        let reply: &[u8] = match name.as_str() {
+                            "PING" => b"+PONG\r\n",
+                            "CLIENT" => b"+OK\r\n",
+                            "SET" => {
+                                probes.fetch_add(1, Ordering::SeqCst);
+                                assert!(
+                                    cmd.get(1).is_some_and(|k| k == "test:rl:__probe")
+                                        && cmd
+                                            .get(3)
+                                            .is_some_and(|px| px.eq_ignore_ascii_case("PX")),
+                                    "unexpected write probe args: {cmd:?}"
+                                );
+                                match mode.load(Ordering::SeqCst) {
+                                    0 => b"-READONLY You can't write against a read only replica.\r\n",
+                                    1 => b"-OOM command not allowed when used memory > 'maxmemory'.\r\n",
+                                    _ => b"+OK\r\n",
+                                }
+                            }
+                            _ => b"+OK\r\n",
+                        };
+                        if write_half.write_all(reply).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let limiter = RateLimiter::connect_or_start(
+            &format!("redis://{addr}"),
+            "test:rl:".to_string(),
+            &tokio::runtime::Handle::current(),
+            shutdown_rx,
+        )
+        .await
+        .expect("connect_or_start succeeds degraded on READONLY");
+
+        // READONLY replica: PING would succeed, but write probe MUST keep breaker down.
+        let inner = limiter.inner.as_ref().unwrap();
+        assert!(!is_up(inner), "READONLY replica must start failed-open");
+
+        // Wait past first reconnect delay (200ms); READONLY still fails write probe.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(!is_up(inner), "READONLY replica must stay failed-open");
+
+        // Switch to OOM: write probe still fails and stays in backoff.
+        mode.store(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        assert!(!is_up(inner), "OOM instance must stay failed-open");
+        let probes_before_heal = set_probes.load(Ordering::SeqCst);
+        assert!(
+            probes_before_heal <= 4,
+            "exponential backoff must prevent 5 Hz flapping, got {probes_before_heal} probes"
+        );
+
+        // Switch to writable: reconnect loop probes SET +OK and restores up = true.
+        mode.store(2, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !is_up(inner) {
+            assert!(Instant::now() < deadline, "did not recover once writable");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = shutdown_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn crossslot_falls_back_to_per_key_checks_without_tripping_breaker() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let crossslot_hits = Arc::new(AtomicUsize::new(0));
+        let single_key_hits = Arc::new(AtomicUsize::new(0));
+        let exceed_second = Arc::new(AtomicBool::new(false));
+        let cs_srv = Arc::clone(&crossslot_hits);
+        let sk_srv = Arc::clone(&single_key_hits);
+        let ex_srv = Arc::clone(&exceed_second);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let cs = Arc::clone(&cs_srv);
+                let sk = Arc::clone(&sk_srv);
+                let ex = Arc::clone(&ex_srv);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = sock.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    while let Some(cmd) = read_resp_command(&mut reader).await {
+                        let name = cmd
+                            .first()
+                            .map(|s| s.to_ascii_uppercase())
+                            .unwrap_or_default();
+                        let reply: Vec<u8> = match name.as_str() {
+                            "PING" => b"+PONG\r\n".to_vec(),
+                            "CLIENT" | "SET" => b"+OK\r\n".to_vec(),
+                            "GET" => {
+                                let key = cmd.get(1).map(String::as_str).unwrap_or("");
+                                if ex.load(Ordering::SeqCst) {
+                                    if key.ends_with(":b") {
+                                        b"$1\r\n2\r\n".to_vec()
+                                    } else {
+                                        b"$1\r\n1\r\n".to_vec()
+                                    }
+                                } else {
+                                    b"$-1\r\n".to_vec()
+                                }
+                            }
+                            "TTL" => {
+                                let key = cmd.get(1).map(String::as_str).unwrap_or("");
+                                if ex.load(Ordering::SeqCst) {
+                                    if key.ends_with(":b") {
+                                        b":42\r\n".to_vec()
+                                    } else {
+                                        b":60\r\n".to_vec()
+                                    }
+                                } else {
+                                    b":-2\r\n".to_vec()
+                                }
+                            }
+                            "EVALSHA" | "EVAL" => {
+                                let numkeys: usize =
+                                    cmd.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+                                if numkeys > 1 {
+                                    cs.fetch_add(1, Ordering::SeqCst);
+                                    b"-CROSSSLOT Keys in request don't hash to the same slot\r\n"
+                                        .to_vec()
+                                } else {
+                                    sk.fetch_add(1, Ordering::SeqCst);
+                                    let key = cmd.get(3).map(String::as_str).unwrap_or("");
+                                    if ex.load(Ordering::SeqCst) && key.ends_with(":b") {
+                                        b"*3\r\n:0\r\n:2\r\n:42\r\n".to_vec()
+                                    } else {
+                                        b"*3\r\n:1\r\n:1\r\n:60\r\n".to_vec()
+                                    }
+                                }
+                            }
+                            _ => b"+OK\r\n".to_vec(),
+                        };
+                        if write_half.write_all(&reply).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let limiter = RateLimiter::connect(&format!("redis://{addr}"), "test:rl:".to_string())
+            .await
+            .expect("connect to mock cluster valkey");
+
+        let buckets = [
+            Bucket {
+                key: "a".into(),
+                requests: 5,
+                window_seconds: 60,
+            },
+            Bucket {
+                key: "b".into(),
+                requests: 2,
+                window_seconds: 60,
+            },
+        ];
+
+        // First multi-bucket call triggers CROSSSLOT once and seamlessly falls back to per-key checks.
+        match limiter.check(&buckets).await.expect("fallback allowed") {
+            Verdict::Allowed(infos) => {
+                assert_eq!(infos.len(), 2);
+                assert_eq!(infos[0].remaining, 4);
+                assert_eq!(infos[1].remaining, 1);
+            }
+            other => panic!("expected Allowed, got {other:?}"),
+        }
+        assert_eq!(crossslot_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(single_key_hits.load(Ordering::SeqCst), 2);
+        assert!(
+            is_up(limiter.inner.as_ref().unwrap()),
+            "CROSSSLOT must not trip the circuit breaker"
+        );
+
+        // Second call uses latched per-key fallback directly (no extra CROSSSLOT error)
+        // and reports Exceeded accurately when bucket `b` is full.
+        exceed_second.store(true, Ordering::SeqCst);
+        match limiter.check(&buckets).await.expect("fallback exceeded") {
+            Verdict::Exceeded { retry_after, infos } => {
+                assert_eq!(retry_after, 42);
+                assert_eq!(infos[0].remaining, 4);
+                assert_eq!(infos[1].remaining, 0);
+            }
+            other => panic!("expected Exceeded, got {other:?}"),
+        }
+        assert_eq!(
+            crossslot_hits.load(Ordering::SeqCst),
+            1,
+            "latched cluster fallback must not re-send multi-key eval"
+        );
+        assert_eq!(
+            single_key_hits.load(Ordering::SeqCst),
+            2,
+            "read-only pre-check must reject already-full bucket without mutating any key"
+        );
     }
 
     /// Real Valkey integration test (Q-5): executes the real Lua `CHECK_SCRIPT`

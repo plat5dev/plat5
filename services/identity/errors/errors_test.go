@@ -55,3 +55,14 @@ func TestFromErrorBindErrors(t *testing.T) {
 		t.Errorf("wrong type: got %d %s", got.Status, got.Code)
 	}
 }
+
+func TestCursorAheadErrorHasReasonDetails(t *testing.T) {
+	got := CursorAheadError()
+	if got.Status != fiber.StatusConflict || got.Code != CodeCursorAhead {
+		t.Fatalf("got status=%d code=%q, want 409 %s", got.Status, got.Code, CodeCursorAhead)
+	}
+	details, ok := got.Details.(map[string]any)
+	if !ok || details["reason"] != "ahead" {
+		t.Fatalf("got details=%#v, want map[reason:ahead]", got.Details)
+	}
+}

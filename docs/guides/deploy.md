@@ -11,16 +11,19 @@ Internet
 App network (plat5_plat5):
   gateway + your upstream services (e.g. http://api:3000)
 
-Isolated backend network (plat5_plat5_internal, internal: true):
-  postgres, control-plane, identity, gateway
+Private backend network (plat5_plat5_internal, egress-capable):
+  control-plane, identity, gateway, *-migrate
   + audit (optional, on by default via COMPOSE_PROFILES)
+
+Internal datastore network (plat5_plat5_data, internal: true):
+  postgres
   + valkey (optional, on by default via COMPOSE_PROFILES)
 
 IdP:
   Any OAuth 2.0 issuer of signed JWT access tokens (Auth0, Okta, Keycloak, Plat5 Auth, …)
 ```
 
-TLS terminates at your edge/load balancer, never in the gateway. Application containers on `plat5_plat5` have no direct route to `plat5_plat5_internal`, where Postgres, Valkey, and internal service ports (`INTERNAL_PORT`, which take no token) live.
+TLS terminates at your edge/load balancer, never in the gateway. Application containers on `plat5_plat5` have no direct route to `plat5_plat5_internal` (where internal service ports `INTERNAL_PORT`, which take no token, live) or `plat5_plat5_data`. Keeping `plat5_plat5_internal` egress-capable allows `control-plane` (OIDC JWKS), `identity` (external AuthZEN PDP), `audit` (OTLP), and `*-migrate` (managed Postgres) to reach external endpoints, while `postgres` and `valkey` stay strictly isolated on `plat5_plat5_data` (`internal: true`) with no outbound egress.
 
 ## 1. Configure and start Plat5
 
@@ -46,13 +49,14 @@ Required in `.env`:
 
 Optional tuning:
 - `GATEWAY_BIND_ADDR` — defaults to `127.0.0.1` so only your local TLS edge proxy reaches `:5001`
-- `PLAT5_CONFIG_DIR` — host directory mounted read-only at `/etc/plat5:ro` (defaults to `./config`) for `idp.yml`, `control-plane-auth.yml`, and private CA bundles
-- `*_DATABASE_URL` / `VALKEY_URL` — override to connect to managed Postgres or managed Valkey instead of the bundled containers
-- `AUTH_JWKS_URI`, `AUTH_SUBJECT_CLAIM` (default `sub`), `AUTH_NAME_CLAIMS` (default `name,preferred_username`), `AUTH_EMAIL_CLAIM` / `AUTH_EMAIL_VERIFIED_CLAIM` / `AUTH_TRUST_EMAIL_CLAIM`, `AUTH_SCOPE_CLAIM`, `AUTH_ALLOWED_TYP`
+- `PLAT5_CONFIG_DIR` — host directory mounted read-only at `/etc/plat5:ro` on every service (defaults to `./config`) for `idp.yml`, `control-plane-auth.yml`, and private CA bundles (`SSL_CERT_FILE`)
+- `*_DATABASE_URL` / `VALKEY_URL` / `VALKEY_PASSWORD` — override to connect to managed Postgres or managed Valkey instead of the bundled containers (for password auth on the bundled Valkey container, set `VALKEY_PASSWORD` and `VALKEY_URL=redis://:<password>@valkey:6379`)
+- `AUTH_JWKS_URI`, `AUTH_SUBJECT_CLAIM` (default `sub`), `AUTH_NAME_CLAIMS` (default `name,preferred_username`), `AUTH_EMAIL_CLAIM` / `AUTH_EMAIL_VERIFIED_CLAIM` / `AUTH_TRUST_EMAIL_CLAIM`, `AUTH_SCOPE_CLAIM`, `AUTH_ALLOWED_TYP`, `JWKS_MAX_STALE_TTL` (max staleness window for cached OIDC JWKS on `gateway` and `control-plane`)
 - `SECRET_BRAND` — prefix for API keys (`-uk-1-`, `-mk-1-`, `-sa-1-`) and invite tokens (`-i-1-`, default `plat5`)
 - `TRUSTED_PROXIES` — CIDR/IP list of your edge proxy so `X-Forwarded-For`, `X-Forwarded-Proto`, and inbound `traceparent` headers are honored
 - `CORS_ALLOWED_ORIGINS` / `CORS_ALLOWED_HEADERS` — browser origins (or `*`) and extra request headers allowed by the gateway ([CORS](../reference/gateway.md#cors))
-- `UPSTREAM_SIGNING_KEY` / `UPSTREAM_SIGNING_KEY_ID` (gateway) and `UPSTREAM_SIGNING_PUBLIC_KEYS` / `OPERATOR_SIGNING_PUBLIC_KEYS` / `REQUIRE_UPSTREAM_SIGNATURE` (identity, audit) — Ed25519 `X-Plat5-Signature` v2 request signing and verification ([signing](../reference/headers.md#upstream-request-signing))
+- `UPSTREAM_SIGNING_KEY` / `UPSTREAM_SIGNING_KEY_ID` (gateway) and `UPSTREAM_SIGNING_PUBLIC_KEYS` / `OPERATOR_SIGNING_PUBLIC_KEYS` / `IDENTITY_SIGNING_AUTHORITIES` / `AUDIT_SIGNING_AUTHORITIES` (mapped to `UPSTREAM_SIGNING_AUTHORITIES` on `identity` and `audit` respectively) / `REQUIRE_UPSTREAM_SIGNATURE` — Ed25519 `X-Plat5-Signature` v2 request signing and verification ([signing](../reference/headers.md#upstream-request-signing))
+- `AUDIT_PENDING_TIMEOUT` — stale `pending` audit intent timeout on `audit` (default `15m`)
 - `LOG_LEVEL` (Go services) / `RUST_LOG` (gateway) and `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_HEADERS` ([`reference/telemetry.md`](../reference/telemetry.md))
 
 If your deployment forwards to untrusted external URLs and requires SSRF / private-IP egress protection, enforce it at the network layer (VPC security groups, Kubernetes `NetworkPolicy`, or an egress proxy) rather than in the gateway ([upstream security](../reference/gateway.md#upstream-security)).
@@ -61,8 +65,8 @@ If your deployment forwards to untrusted external URLs and requires SSRF / priva
 
 For hardened or compliance-scoped deployments (see the [SOC 2, ISO 27001 & GDPR playbook](../playbooks/compliance-soc2-gdpr.md)):
 
-- **Postgres TLS:** Append `?sslmode=require` (or `verify-full` with your CA mounted and referenced via `SSL_CERT_FILE`) to `DATABASE_URL` on `control-plane`, `identity`, and `audit`.
-- **Valkey TLS:** Use a `rediss://` URL for `VALKEY_URL` on `gateway` (verified against the container's system CA bundle via `rustls`; set `SSL_CERT_FILE` for a private CA bundle).
+- **Postgres TLS:** Append `?sslmode=require` (or `verify-full` with your CA mounted under `PLAT5_CONFIG_DIR` and referenced via `SSL_CERT_FILE`, e.g. `/etc/plat5/ca.pem`) to `DATABASE_URL` on `control-plane`, `identity`, `audit`, and their `*-migrate` jobs.
+- **Valkey TLS & auth:** Use a `rediss://` URL for managed `VALKEY_URL` on `gateway` (verified against the container's system CA bundle via `rustls`; set `SSL_CERT_FILE` for a private CA bundle) and omit `valkey` from `COMPOSE_PROFILES`. For the bundled Valkey container on `plat5_plat5_data`, set `VALKEY_PASSWORD` along with `VALKEY_URL=redis://:<password>@valkey:6379` to require password authentication.
 - **Upstream & internal traffic:** Point service `url` entries at `https://…` (set `SSL_CERT_FILE` for internal CAs), run inside a private VPC/mesh, and enable `X-Plat5-Signature` v2 (`UPSTREAM_SIGNING_KEY` + `UPSTREAM_SIGNING_PUBLIC_KEYS` / `REQUIRE_UPSTREAM_SIGNATURE=true`) so services cryptographically verify request authority, headers, and `Content-Digest` body integrity ([signing](../reference/headers.md#upstream-request-signing)).
 - **Image verification:** Published release images on `ghcr.io/plat5dev/*` are multi-arch, distroless non-root, include BuildKit SBOM and SLSA provenance attestations, and are signed with keyless Cosign (Sigstore):
 
@@ -81,7 +85,7 @@ Both **audit** and **rate limiting** default to on (`COMPOSE_PROFILES=valkey,aud
 
 - **Audit mode (`AUDIT_MODE`):** defaults to `sync` (fail-closed intent before forward). Set `AUDIT_MODE=async` for lower write latency via background queuing, or `AUDIT_MODE=off` to disable audit writes (then omit `audit` from `COMPOSE_PROFILES` and omit `audit:` or set `audit: false` in `plat5.yml`).
 - **Without rate limiting:** set `RATE_LIMIT_ENABLED=false` on the gateway and omit `valkey` from `COMPOSE_PROFILES`. Rate-limit policies in your config are still accepted at apply and ignored at runtime. When enabled, rate limiting fails open if Valkey is unreachable and resumes automatically when Valkey recovers.
-- **With an external AuthZEN PDP:** put the PDP on `plat5_plat5` (or an HTTPS endpoint) and set `AUTHORIZER_URL` (and optional `AUTHORIZER_TOKEN`, `AUTHORIZER_TIMEOUT`, `AUTHORIZER_CACHE_TTL`, `AUTHORIZER_NEGATIVE_CACHE_TTL`) on `gateway` and `identity` ([authorizer](../reference/config/plat5-yml.md#authorizer), [env](../reference/env.md)).
+- **With an external AuthZEN PDP:** put the PDP on `plat5_plat5_internal` (or an HTTPS endpoint) and set `AUTHORIZER_URL` (and optional `AUTHORIZER_TOKEN`, `AUTHORIZER_TIMEOUT`, `AUTHORIZER_CACHE_TTL`, `AUTHORIZER_NEGATIVE_CACHE_TTL`) on `gateway` and `identity` ([authorizer](../reference/config/plat5-yml.md#authorizer), [env](../reference/env.md)).
 
 Full env reference: [`reference/env.md`](../reference/env.md).
 
@@ -145,8 +149,10 @@ UPDATE audit.audit_export_state
 SET timeline_id = replace(gen_random_uuid()::text, '-', '')
 WHERE id = true;
 
--- If running optional Plat5 Operator:
-UPDATE operator_audit.audit_export_state
+-- If running optional Plat5 Operator, connect to the `operator` database
+-- (its separate database uses schema `audit`, not `operator_audit`):
+\c operator
+UPDATE audit.audit_export_state
 SET timeline_id = replace(gen_random_uuid()::text, '-', '')
 WHERE id = true;
 ```

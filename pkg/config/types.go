@@ -19,6 +19,7 @@ const (
 	DefaultConnectTimeout      = "10s"
 	DefaultReadTimeout         = "30s"
 	DefaultMaxBodyBytes        = uint64(10_485_760)
+	DefaultBuiltinMaxBodyBytes = uint64(65_536) // 64 KiB, aligned with X-Plat5-Signature Content-Digest body buffer
 
 	DefaultIdentityURL = "http://identity:3000"
 	DefaultAuditURL    = "http://audit:3002"
@@ -29,6 +30,10 @@ const (
 
 	IdentityService = "identity"
 	AuditService    = "audit"
+
+	AuthzModeRBAC              = "rbac"
+	AuthzModeExternalWithRoles = "external_with_roles"
+	AuthzModeExternal          = "external"
 )
 
 // Verbs are the supported HTTP methods in canonical display/sort order.
@@ -106,6 +111,67 @@ func (c *Config) EffectivePermissionSeparator() string {
 // ManagesRoles reports whether Plat5 stores roles, bindings, groups, and creator_role.
 func (c *Config) ManagesRoles() bool {
 	return len(c.Roles) > 0
+}
+
+// AuthzMode returns the explicit authorization mode of the deployment config:
+// AuthzModeRBAC ("rbac"), AuthzModeExternalWithRoles ("external_with_roles"),
+// or AuthzModeExternal ("external").
+func (c *Config) AuthzMode() string {
+	if c == nil || c.Authorizer == nil {
+		return AuthzModeRBAC
+	}
+	if c.ManagesRoles() {
+		return AuthzModeExternalWithRoles
+	}
+	return AuthzModeExternal
+}
+
+// RootKindOf returns the root kind name of kind's tree, or "" if kind is unknown.
+func (c *Config) RootKindOf(kind string) string {
+	if c == nil {
+		return ""
+	}
+	if _, ok := c.Kinds[kind]; !ok {
+		return ""
+	}
+	chain := c.Chain(kind)
+	if len(chain) == 0 {
+		return ""
+	}
+	return chain[0]
+}
+
+// RootKinds returns all root kind names in sorted order.
+func (c *Config) RootKinds() []string {
+	var out []string
+	for name, k := range c.Kinds {
+		if k.Root() {
+			out = append(out, name)
+		}
+	}
+	sortStrings(out)
+	return out
+}
+
+// SubtreeKinds returns all kind names belonging to rootKind's tree in sorted order.
+func (c *Config) SubtreeKinds(rootKind string) []string {
+	var out []string
+	for name := range c.Kinds {
+		if c.RootKindOf(name) == rootKind {
+			out = append(out, name)
+		}
+	}
+	sortStrings(out)
+	return out
+}
+
+// CreatorRoleFor returns the effective creator_role for kind: its root kind's
+// creator_role if set, otherwise top-level creator_role.
+func (c *Config) CreatorRoleFor(kind string) string {
+	if rk, ok := c.Kinds[c.RootKindOf(kind)]; ok && rk.CreatorRole != "" {
+		return rk.CreatorRole
+	}
+	return c.CreatorRole
 }
 
 // Chain returns the chain of kinds from root down to kind, root first.
@@ -233,6 +299,7 @@ type Kind struct {
 	Path           string `json:"path"`
 	ListPermission string `json:"list_permission"`
 	BindCreator    *bool  `json:"bind_creator,omitempty"`
+	CreatorRole    string `json:"creator_role,omitempty"`
 }
 
 // Root reports whether the kind has no parent.
@@ -281,11 +348,13 @@ func (k Kind) MarshalJSON() ([]byte, error) {
 		Path           string `json:"path"`
 		ListPermission string `json:"list_permission"`
 		BindCreator    *bool  `json:"bind_creator,omitempty"`
+		CreatorRole    string `json:"creator_role,omitempty"`
 	}
 	w := wire{
 		Parent:         k.Parent,
 		Path:           k.Path,
 		ListPermission: k.ListPermission,
+		CreatorRole:    k.CreatorRole,
 	}
 	if k.BindCreator != nil && !*k.BindCreator {
 		f := false
@@ -298,23 +367,25 @@ func (k Kind) MarshalJSON() ([]byte, error) {
 type Role struct {
 	DisplayName string   `json:"display_name,omitempty"`
 	Description string   `json:"description,omitempty"`
-	Permissions []string `json:"permissions"`
+	Permissions []string `json:"permissions,omitempty"`
 	Includes    []string `json:"includes,omitempty"`
 	BindableAt  []string `json:"bindable_at"`
 }
 
-// MarshalJSON ensures permissions always marshals as [] rather than null.
+// MarshalJSON omits permissions when nil (e.g. external_with_roles mode) and
+// ensures bindable_at always marshals as [] rather than null.
 func (r Role) MarshalJSON() ([]byte, error) {
 	type wire struct {
-		DisplayName string   `json:"display_name,omitempty"`
-		Description string   `json:"description,omitempty"`
-		Permissions []string `json:"permissions"`
-		Includes    []string `json:"includes,omitempty"`
-		BindableAt  []string `json:"bindable_at"`
+		DisplayName string    `json:"display_name,omitempty"`
+		Description string    `json:"description,omitempty"`
+		Permissions *[]string `json:"permissions,omitempty"`
+		Includes    []string  `json:"includes,omitempty"`
+		BindableAt  []string  `json:"bindable_at"`
 	}
-	perms := r.Permissions
-	if perms == nil {
-		perms = []string{}
+	var perms *[]string
+	if r.Permissions != nil {
+		p := r.Permissions
+		perms = &p
 	}
 	bindable := r.BindableAt
 	if bindable == nil {
@@ -505,12 +576,14 @@ type Service struct {
 
 // Scope groups routes sharing a scope (a kind name, `user`, or `public`).
 type Scope struct {
+	PathPrefix     string  `json:"path_prefix,omitempty"`
 	UpstreamPrefix string  `json:"upstream_prefix,omitempty"`
 	Routes         []Route `json:"routes"`
 }
 
 // Route is one unexpanded route declaration in a service scope.
 type Route struct {
+	PathPrefix   *string    `json:"path_prefix,omitempty"`
 	Path         string     `json:"path"`
 	Upstream     string     `json:"upstream,omitempty"`
 	Methods      Methods    `json:"methods"`
@@ -710,6 +783,7 @@ type ServiceCatalogRoute struct {
 	Upstream    string    `json:"upstream"`
 	Scope       string    `json:"scope"`
 	NodeParam   string    `json:"node_param,omitempty"`
+	UserParam   string    `json:"user_param,omitempty"`
 	Permissions *Required `json:"permissions,omitempty"`
 }
 

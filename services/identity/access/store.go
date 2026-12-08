@@ -140,7 +140,7 @@ func HeldOnTargets(
 		JOIN nodes bn ON bn.id = b.node_id
 		LEFT JOIN custom_roles cr
 		  ON $7 AND cr.id = b.role AND cr.root_id = bn.root_id AND bn.kind = ANY(cr.bindable_at)
-		WHERE (bn.status = 'active' OR ($8 AND bn.id = b.target_node_id))
+		WHERE (bn.status = 'active' OR ($8 AND bn.id = b.target_node_id AND bn.status = 'deleted'))
 		  AND `+CountsWithCustomSQL("$4", "$5", "cr"),
 		idx, memberIDs, nodeIDs, kinds, roles, now, snap.CustomRoles, allowDeletedSelf)
 	if err != nil {

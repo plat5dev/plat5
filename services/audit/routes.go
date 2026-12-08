@@ -11,13 +11,14 @@ type manifestRoute struct {
 	Path      string   `json:"path"`
 	Methods   []string `json:"methods"`
 	NodeParam string   `json:"node_param,omitempty"`
+	UserParam string   `json:"user_param,omitempty"`
 }
 
 var auditRoutesManifest = routeManifest{
 	Service: "audit",
 	Routes: []manifestRoute{
 		{Path: "/nodes/{node_id}/audit-events", Methods: []string{"GET"}, NodeParam: "node_id"},
-		{Path: "/users/{user_id}/audit-events", Methods: []string{"GET"}},
+		{Path: "/users/{user_id}/audit-events", Methods: []string{"GET"}, UserParam: "user_id"},
 	},
 }
 

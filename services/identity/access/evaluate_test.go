@@ -189,7 +189,7 @@ func TestEvaluationDeletedAncestor(t *testing.T) {
 	if !e.decide(body) {
 		t.Fatal("bob reaches web")
 	}
-	e.exec(`UPDATE nodes SET status = 'deleted' WHERE id = $1`, tr.apps.ID)
+	e.exec(`UPDATE nodes SET status = 'deleted', deleted_at = now(), purge_after = now() + interval '30 days', deletion_id = '01testdel00000000000000001' WHERE id = $1`, tr.apps.ID)
 	if e.decide(body) {
 		t.Fatal("a deleted folder above web still grants")
 	}

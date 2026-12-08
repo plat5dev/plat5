@@ -19,7 +19,9 @@ type Evaluation struct {
 	MemberID, Kind, NodeID, Permission string
 }
 
-func externalAuthzTimeout(snap *feed.Snapshot) time.Duration {
+// ExternalAuthzTimeout returns the operation timeout for queries that may
+// invoke the external AuthZEN PDP in authorizer mode.
+func ExternalAuthzTimeout(snap *feed.Snapshot) time.Duration {
 	timeout := dbx.DefaultTimeout
 	if !snap.ExternalAuthz() {
 		return timeout
@@ -38,7 +40,7 @@ func externalAuthzTimeout(snap *feed.Snapshot) time.Duration {
 // accepts, and either built-in bindings (RBAC mode) or the external AuthZEN PDP
 // (authorizer mode) granting the permission. Anything else is false.
 func (s *Store) Evaluate(ctx context.Context, snap *feed.Snapshot, evals []Evaluation) ([]bool, error) {
-	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "evaluate", externalAuthzTimeout(snap))
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "evaluate", ExternalAuthzTimeout(snap))
 	defer cancel()
 	defer op.End()
 

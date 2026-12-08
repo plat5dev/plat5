@@ -8,16 +8,21 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	jose "github.com/go-jose/go-jose/v4"
 
 	"github.com/plat5dev/plat5/control-plane/api"
 	"github.com/plat5dev/plat5/control-plane/auth"
 	"github.com/plat5dev/plat5/control-plane/db"
 	"github.com/plat5dev/plat5/control-plane/feed"
 	"github.com/plat5dev/plat5/control-plane/store"
+	cfgauth "github.com/plat5dev/plat5/pkg/config/auth"
 	"github.com/plat5dev/plat5/pkg/config/plan"
 )
 
@@ -272,5 +277,181 @@ func TestHardeningExpectMultiReplicaSpinAndEnvelopes(t *testing.T) {
 	draining.Store(true)
 	if rr := doRaw(internal, "GET", "/health/ready", "", ""); rr.Code != 503 {
 		t.Fatalf("expected 503 while draining, got %d", rr.Code)
+	}
+}
+
+func TestYAMLAliasBombRejectedWith400(t *testing.T) {
+	srv := &api.Server{
+		Auth: auth.New("test-token", nil),
+	}
+	pub := srv.PublicHandler()
+
+	// 1. Multi-alias bomb: &a payload + 1000 *a references.
+	var sb strings.Builder
+	sb.WriteString("a: &a ")
+	sb.WriteString(strings.Repeat("x", 4096))
+	sb.WriteString("\nrefs:\n")
+	for range 1000 {
+		sb.WriteString("  - *a\n")
+	}
+	// 2. Exponential billion-laughs nested alias bomb.
+	billionLaughs := strings.Join([]string{
+		"a: &a [lol, lol, lol, lol, lol, lol, lol, lol, lol, lol]",
+		"b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]",
+		"c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]",
+		"d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]",
+		"e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]",
+		"f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e, *e]",
+	}, "\n")
+	// 3. Standalone anchor without alias must also be rejected.
+	anchorOnly := "kinds: &k\n  organization:\n    path: /orgs/{organization}\n"
+
+	for name, body := range map[string]string{
+		"1000_alias_refs": sb.String(),
+		"billion_laughs":  billionLaughs,
+		"anchor_only":     anchorOnly,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			start := time.Now()
+
+			req := httptest.NewRequest(http.MethodPost, "/apply?dry_run=true", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/yaml")
+			req.Header.Set("Authorization", "Bearer test-token")
+			rr := httptest.NewRecorder()
+			pub.ServeHTTP(rr, req)
+
+			elapsed := time.Since(start)
+			runtime.ReadMemStats(&after)
+			if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), `"INVALID_REQUEST"`) {
+				t.Fatalf("want 400 INVALID_REQUEST, got %d: %s", rr.Code, rr.Body.String())
+			}
+			if elapsed > 500*time.Millisecond {
+				t.Fatalf("YAML bomb rejection took too long: %v", elapsed)
+			}
+			if allocDelta := after.TotalAlloc - before.TotalAlloc; allocDelta > 16<<20 {
+				t.Fatalf("YAML bomb allocated too much memory: %d bytes", allocDelta)
+			}
+		})
+	}
+
+	// Normal YAML without anchors/aliases still decodes cleanly (hits 422 schema check, not 400).
+	req := httptest.NewRequest(http.MethodPost, "/apply?dry_run=true", strings.NewReader("kinds: {}\n"))
+	req.Header.Set("Content-Type", "application/yaml")
+	req.Header.Set("Authorization", "Bearer test-token")
+	rr := httptest.NewRecorder()
+	pub.ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("valid YAML without anchors should reach schema validation (422), got %d: %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestHealthReadyGatesOnJWKSWhenOIDCOnly(t *testing.T) {
+	srv, _, _ := testEnv(t)
+
+	oidcCfg, errs, err := cfgauth.ParseControlPlaneAuth([]byte(`
+issuers:
+  - name: okta
+    issuer: https://issuer.example.invalid
+    audiences: [plat5-control-plane]
+    rules:
+      - access: apply
+        claims:
+          role: ["admin"]
+`))
+	if err != nil || len(errs) > 0 {
+		t.Fatalf("parse oidc cfg: errs=%v err=%v", errs, err)
+	}
+
+	checkReady := func(a *auth.Authenticator) *httptest.ResponseRecorder {
+		s := &api.Server{
+			Store: srv.Store,
+			Feed:  srv.Feed,
+			Auth:  a,
+		}
+		req := httptest.NewRequest(http.MethodGet, "/health/ready", nil)
+		rr := httptest.NewRecorder()
+		s.InternalHandler().ServeHTTP(rr, req)
+		return rr
+	}
+
+	// 1. OIDC-only without loaded JWKS MUST report 503 unhealthy (postgres_ready=true, jwks_ready=false).
+	rrUnloaded := checkReady(auth.New("", oidcCfg))
+	if rrUnloaded.Code != http.StatusServiceUnavailable ||
+		!strings.Contains(rrUnloaded.Body.String(), `"postgres_ready":true`) ||
+		!strings.Contains(rrUnloaded.Body.String(), `"jwks_ready":false`) {
+		t.Fatalf("OIDC-only without JWKS must return 503, got %d: %s", rrUnloaded.Code, rrUnloaded.Body.String())
+	}
+
+	// 2. OIDC + ADMIN_TOKEN fallback still reports 200 ready even before JWKS loads.
+	rrHybrid := checkReady(auth.New("break-glass-token", oidcCfg))
+	if rrHybrid.Code != http.StatusOK || !strings.Contains(rrHybrid.Body.String(), `"jwks_ready":false`) {
+		t.Fatalf("OIDC + ADMIN_TOKEN must return 200 with jwks_ready:false, got %d: %s", rrHybrid.Code, rrHybrid.Body.String())
+	}
+
+	// 3. OIDC-only with loaded JWKS reports 200 ready.
+	loadedAuth := auth.NewWithStaticJWKS("", oidcCfg, map[string]jose.JSONWebKeySet{
+		"https://issuer.example.invalid": {Keys: []jose.JSONWebKey{{KeyID: "k1"}}},
+	})
+	rrLoaded := checkReady(loadedAuth)
+	if rrLoaded.Code != http.StatusOK || !strings.Contains(rrLoaded.Body.String(), `"jwks_ready":true`) {
+		t.Fatalf("OIDC-only with loaded JWKS must return 200, got %d: %s", rrLoaded.Code, rrLoaded.Body.String())
+	}
+}
+
+func TestApplyRevisionWakesPeerReplicaViaPGListen(t *testing.T) {
+	srv, pub, _ := testEnv(t)
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Peer replica with its own Feed + LISTEN subscription on plat5_config_head.
+	peerPool, err := db.ConnectSchema(ctx, dsn, "public")
+	if err != nil {
+		t.Fatalf("peer pool: %v", err)
+	}
+	defer peerPool.Close()
+
+	peerFeed := feed.New(0).WithListen(peerPool, store.ConfigHeadNotifyChannel)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		peerFeed.Follow(ctx, srv.Store, nil)
+	}()
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+
+	time.Sleep(100 * time.Millisecond) // allow LISTEN to subscribe
+	woke := make(chan bool, 1)
+	go func() {
+		woke <- peerFeed.WaitPast(ctx, 0, 3*time.Second)
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	body := `{"kinds":{"organization":{"path":"/orgs/{organization}","list_permission":"organization:read"}},"roles":{"admin":{"bindable_at":["organization"],"permissions":["*"]}},"creator_role":"admin","expect":{"revision":0}}`
+	start := time.Now()
+	req := httptest.NewRequest(http.MethodPost, "/apply", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer test-token")
+	rr := httptest.NewRecorder()
+	pub.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("apply failed: %d %s", rr.Code, rr.Body.String())
+	}
+
+	select {
+	case ok := <-woke:
+		if !ok || peerFeed.Head() != 1 {
+			t.Fatalf("peerFeed woke=%v head=%d, want true / 1", ok, peerFeed.Head())
+		}
+		if elapsed := time.Since(start); elapsed >= 750*time.Millisecond {
+			t.Fatalf("peer replica took too long to wake via PG NOTIFY (expected <PollInterval): %v", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for peer replica PG LISTEN wakeup")
 	}
 }

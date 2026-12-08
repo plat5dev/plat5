@@ -256,8 +256,9 @@ mod tests {
     }
 
     #[test]
-    fn canonical_payload_supports_public_routes_with_no_plat5_headers_or_digest() {
-        let payload = canonical_payload(
+    fn canonical_payload_supports_public_empty_body_and_streamed_omitted_digest() {
+        let empty_digest = content_digest(b"");
+        let empty_payload = canonical_payload(
             PLANE_CUSTOMER,
             "k1",
             1700000000,
@@ -265,12 +266,28 @@ mod tests {
             "GET",
             "/health",
             "req-1",
+            &empty_digest,
+            std::iter::empty(),
+        );
+        assert_eq!(
+            empty_payload,
+            "v2\ncustomer\nk1\n1700000000\napi:3000\nGET\n/health\nreq-1\nsha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:\n"
+        );
+
+        let streamed_payload = canonical_payload(
+            PLANE_CUSTOMER,
+            "k1",
+            1700000000,
+            "upload:3000",
+            "PUT",
+            "/blobs/large",
+            "req-2",
             "",
             std::iter::empty(),
         );
         assert_eq!(
-            payload,
-            "v2\ncustomer\nk1\n1700000000\napi:3000\nGET\n/health\nreq-1\n\n"
+            streamed_payload,
+            "v2\ncustomer\nk1\n1700000000\nupload:3000\nPUT\n/blobs/large\nreq-2\n\n"
         );
     }
 

@@ -27,6 +27,14 @@ const (
 	PlaneOperator = "operator"
 
 	DefaultMaxSkew = 60 * time.Second
+
+	// MaxDigestBodySize is the maximum body size (64 KiB) for which the gateway
+	// buffers and computes RFC 9530 Content-Digest by default. When
+	// RequireBodyDigest is enabled, bodies with len(Body) <= MaxDigestBodySize
+	// (including empty bodies) MUST carry a valid Content-Digest; whenever
+	// Content-Digest is present it is ALWAYS verified against the full body
+	// regardless of size.
+	MaxDigestBodySize = 64 << 10
 )
 
 var (
@@ -36,7 +44,8 @@ var (
 	ErrExpiredSignature  = errors.New("signature timestamp outside allowed skew")
 	ErrAuthorityMismatch = errors.New("request authority not allowed")
 	ErrDigestMismatch    = errors.New("Content-Digest mismatch")
-	ErrMissingDigest     = errors.New("missing Content-Digest for non-empty body")
+	ErrMissingDigest     = errors.New("missing Content-Digest")
+	ErrDuplicateHeader   = errors.New("duplicate signature-bound header")
 )
 
 // ContentDigest computes the RFC 9530 SHA-256 Content-Digest header value for body.
@@ -126,6 +135,35 @@ func ParsePublicKeys(raw string) (map[string]ed25519.PublicKey, error) {
 			return nil, fmt.Errorf("duplicate signing key id %q", kid)
 		}
 		out[kid] = pub
+	}
+	return out, nil
+}
+
+// ParseAuthorities parses a comma-separated list of lowercase host[:port]
+// authorities (e.g. "identity:3000,identity.internal:3000") for
+// VerifierConfig.ExpectedAuthorities.
+func ParseAuthorities(raw string) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, item := range strings.Split(raw, ",") {
+		a := strings.ToLower(strings.TrimSpace(item))
+		if a == "" {
+			continue
+		}
+		for i := 0; i < len(a); i++ {
+			b := a[i]
+			if b <= 0x20 || b >= 0x7f || b == '/' || b == '?' || b == '#' || b == '@' {
+				return nil, fmt.Errorf("invalid authority %q: want host[:port] without scheme, path, or whitespace", item)
+			}
+		}
+		if !seen[a] {
+			seen[a] = true
+			out = append(out, a)
+		}
 	}
 	return out, nil
 }
@@ -249,7 +287,7 @@ type VerifierConfig struct {
 	OperatorKeys        map[string]ed25519.PublicKey
 	ExpectedAuthorities []string // optional lowercase host[:port] allowlist
 	MaxSkew             time.Duration
-	RequireBodyDigest   bool // require Content-Digest when len(Body) > 0
+	RequireBodyDigest   bool // require Content-Digest when len(Body) <= MaxDigestBodySize (including empty bodies)
 	Now                 func() time.Time
 }
 
@@ -372,7 +410,7 @@ func (v *Verifier) Verify(in VerifyInput) (*Verified, error) {
 		if subtle.ConstantTimeCompare([]byte(digest), []byte(expected)) != 1 {
 			return nil, ErrDigestMismatch
 		}
-	} else if v.requireBody && len(in.Body) > 0 {
+	} else if v.requireBody && len(in.Body) <= MaxDigestBodySize {
 		return nil, ErrMissingDigest
 	}
 
@@ -384,26 +422,47 @@ func (v *Verifier) Verify(in VerifyInput) (*Verified, error) {
 }
 
 // VerifyHTTP verifies an incoming *http.Request with its already-read body bytes.
+// Rejects duplicate X-Plat5-Signature, Content-Digest, or X-Request-ID headers.
 func (v *Verifier) VerifyHTTP(r *http.Request, body []byte) (*Verified, error) {
+	var sigCount, digestCount, reqIDCount int
+	var sigHdr, digestHdr, reqIDHdr string
 	headers := make([]Header, 0, len(r.Header))
 	for name, vals := range r.Header {
+		low := strings.ToLower(name)
 		for _, val := range vals {
 			headers = append(headers, Header{Name: name, Value: val})
+			switch low {
+			case "x-plat5-signature":
+				sigCount++
+				sigHdr = val
+			case "content-digest":
+				digestCount++
+				digestHdr = val
+			case "x-request-id":
+				reqIDCount++
+				reqIDHdr = val
+			}
 		}
+	}
+	if sigCount > 1 || digestCount > 1 || reqIDCount > 1 {
+		return nil, ErrDuplicateHeader
 	}
 	return v.Verify(VerifyInput{
 		Method:          r.Method,
 		PathAndQuery:    r.URL.RequestURI(),
 		Authority:       r.Host,
-		RequestID:       r.Header.Get("X-Request-ID"),
-		SignatureHeader: r.Header.Get(HeaderName),
-		ContentDigest:   r.Header.Get(ContentDigestHeader),
+		RequestID:       reqIDHdr,
+		SignatureHeader: sigHdr,
+		ContentDigest:   digestHdr,
 		Body:            body,
 		Headers:         headers,
 	})
 }
 
 func parseSignatureHeader(raw string) (plane, kid string, ts int64, sig []byte, err error) {
+	if strings.ContainsAny(raw, "\r\n") {
+		return "", "", 0, nil, ErrInvalidSignature
+	}
 	parts := strings.Split(strings.TrimSpace(raw), ",")
 	if len(parts) != 5 || parts[0] != Version {
 		return "", "", 0, nil, ErrInvalidSignature
@@ -427,13 +486,24 @@ func parseSignatureHeader(raw string) (plane, kid string, ts int64, sig []byte, 
 			}
 			kid = val
 		case "t":
+			if len(val) == 0 || val[0] < '1' || val[0] > '9' {
+				return "", "", 0, nil, ErrInvalidSignature
+			}
+			for i := 1; i < len(val); i++ {
+				if val[i] < '0' || val[i] > '9' {
+					return "", "", 0, nil, ErrInvalidSignature
+				}
+			}
 			parsed, perr := strconv.ParseInt(val, 10, 64)
 			if perr != nil || parsed <= 0 {
 				return "", "", 0, nil, ErrInvalidSignature
 			}
 			ts = parsed
 		case "sig":
-			dec, derr := base64.RawURLEncoding.DecodeString(val)
+			if strings.ContainsAny(val, "\r\n") {
+				return "", "", 0, nil, ErrInvalidSignature
+			}
+			dec, derr := base64.RawURLEncoding.Strict().DecodeString(val)
 			if derr != nil || len(dec) != ed25519.SignatureSize {
 				return "", "", 0, nil, ErrInvalidSignature
 			}

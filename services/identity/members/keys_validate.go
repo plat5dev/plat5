@@ -34,6 +34,8 @@ type UserKey struct {
 	AllowedCIDRs       []string
 	AllowedPermissions []string
 	AllowedRoots       []string
+	AllowUserScope     bool
+	AllowTreeScope     bool
 	ExpiresAt          *time.Time
 	CreatedAt          time.Time
 	RevokedAt          *time.Time
@@ -47,6 +49,8 @@ type UserKeyCreate struct {
 	AllowedCIDRs       []string
 	AllowedPermissions []string
 	AllowedRoots       []string
+	AllowUserScope     *bool
+	AllowTreeScope     *bool
 	ExpiresAt          *time.Time
 }
 
@@ -56,6 +60,8 @@ type UserKeyPatch struct {
 	AllowedCIDRs       *[]string
 	AllowedPermissions *[]string
 	AllowedRoots       *[]string
+	AllowUserScope     *bool
+	AllowTreeScope     *bool
 	ExpiresAtSet       bool
 	ExpiresAt          *time.Time
 }
@@ -96,17 +102,27 @@ type MemberKeyPatch struct {
 }
 
 const (
-	userKeyColumns   = `id, name, key_prefix, allowed_cidrs, allowed_permissions, allowed_roots, expires_at, created_at, revoked_at`
+	userKeyColumns   = `id, name, key_prefix, allowed_cidrs, allowed_permissions, allowed_roots, allow_user_scope, allow_tree_scope, expires_at, created_at, revoked_at`
 	memberKeyColumns = `id, name, key_prefix, allowed_cidrs, allowed_permissions, expires_at, created_at, revoked_at`
 )
 
 func scanUserKey(row dbx.Scannable) (*UserKey, error) {
 	var k UserKey
-	if err := row.Scan(&k.ID, &k.Name, &k.KeyPrefix, &k.AllowedCIDRs, &k.AllowedPermissions, &k.AllowedRoots, &k.ExpiresAt, &k.CreatedAt, &k.RevokedAt); err != nil {
+	if err := row.Scan(&k.ID, &k.Name, &k.KeyPrefix, &k.AllowedCIDRs, &k.AllowedPermissions, &k.AllowedRoots, &k.AllowUserScope, &k.AllowTreeScope, &k.ExpiresAt, &k.CreatedAt, &k.RevokedAt); err != nil {
 		return nil, err
 	}
 	normalizeUserKeySlices(&k)
 	return &k, nil
+}
+
+func validateUserKeyScopes(allowUserScope, allowTreeScope bool, allowedRoots []string) error {
+	if !allowUserScope && !allowTreeScope {
+		return errors.FieldError("allow_user_scope", "At least one of allow_user_scope or allow_tree_scope must be true.")
+	}
+	if !allowTreeScope && len(allowedRoots) > 0 {
+		return errors.FieldError("allowed_roots", "allowed_roots cannot be set when allow_tree_scope is false.")
+	}
+	return nil
 }
 
 func normalizeUserKeySlices(k *UserKey) {

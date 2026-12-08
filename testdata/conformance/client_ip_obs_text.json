@@ -1,0 +1,258 @@
+{
+  "client_ip_cases": [
+    {
+      "name": "single_xff_obs_text_prefix_resolves_real_client",
+      "trusted_proxies": "10.0.0.0/8",
+      "peer": "10.0.0.2",
+      "headers_b64": [
+        "MS4yLjMuNP8sIDIwMy4wLjExMy41LCAxMC4wLjAuMQ=="
+      ],
+      "headers_display": [
+        "1.2.3.4\\xff, 203.0.113.5, 10.0.0.1"
+      ],
+      "expected_ip": "203.0.113.5"
+    },
+    {
+      "name": "single_xff_obs_text_left_hop_resolves_real_client",
+      "trusted_proxies": "10.0.0.0/8",
+      "peer": "10.0.0.2",
+      "headers_b64": [
+        "gCwgMjAzLjAuMTEzLjU="
+      ],
+      "headers_display": [
+        "\\x80, 203.0.113.5"
+      ],
+      "expected_ip": "203.0.113.5"
+    },
+    {
+      "name": "multi_xff_first_obs_text_second_real_client_and_proxy",
+      "trusted_proxies": "10.0.0.0/8",
+      "peer": "10.0.0.2",
+      "headers_b64": [
+        "MTk4LjUxLjEwMC4x/w==",
+        "MjAzLjAuMTEzLjUsIDEwLjAuMC4x"
+      ],
+      "headers_display": [
+        "198.51.100.1\\xff",
+        "203.0.113.5, 10.0.0.1"
+      ],
+      "expected_ip": "203.0.113.5"
+    },
+    {
+      "name": "multi_xff_second_has_obs_text_prefix_and_real_client",
+      "trusted_proxies": "10.0.0.0/8",
+      "peer": "10.0.0.2",
+      "headers_b64": [
+        "MTk4LjUxLjEwMC4x",
+        "gCwgMjAzLjAuMTEzLjU="
+      ],
+      "headers_display": [
+        "198.51.100.1",
+        "\\x80, 203.0.113.5"
+      ],
+      "expected_ip": "203.0.113.5"
+    },
+    {
+      "name": "rightmost_obs_text_single_header_falls_back_to_peer",
+      "trusted_proxies": "10.0.0.0/8",
+      "peer": "10.0.0.2",
+      "headers_b64": [
+        "MTk4LjUxLjEwMC4xLCCA"
+      ],
+      "headers_display": [
+        "198.51.100.1, \\x80"
+      ],
+      "expected_ip": "10.0.0.2"
+    },
+    {
+      "name": "rightmost_obs_text_second_header_falls_back_to_peer",
+      "trusted_proxies": "10.0.0.0/8",
+      "peer": "10.0.0.2",
+      "headers_b64": [
+        "MTk4LjUxLjEwMC4x",
+        "/w=="
+      ],
+      "headers_display": [
+        "198.51.100.1",
+        "\\xff"
+      ],
+      "expected_ip": "10.0.0.2"
+    },
+    {
+      "name": "obs_text_left_of_trusted_proxy_stops_at_trusted_proxy",
+      "trusted_proxies": "10.0.0.0/8",
+      "peer": "10.0.0.2",
+      "headers_b64": [
+        "MTk4LjUxLjEwMC4x",
+        "gCwgMTAuMC4wLjU="
+      ],
+      "headers_display": [
+        "198.51.100.1",
+        "\\x80, 10.0.0.5"
+      ],
+      "expected_ip": "10.0.0.5"
+    },
+    {
+      "name": "untrusted_peer_ignores_xff",
+      "trusted_proxies": "10.0.0.0/8",
+      "peer": "203.0.113.7",
+      "headers_b64": [
+        "MTk4LjUxLjEwMC4xLCAxMC4wLjAuMQ=="
+      ],
+      "headers_display": [
+        "198.51.100.1, 10.0.0.1"
+      ],
+      "expected_ip": "203.0.113.7"
+    },
+    {
+      "name": "v4_mapped_v6_peer_matches_v4_cidr",
+      "trusted_proxies": "10.0.0.0/8",
+      "peer": "::ffff:10.0.0.2",
+      "headers_b64": [
+        "MS4yLjMuNP8sIDE5OC41MS4xMDAuNA=="
+      ],
+      "headers_display": [
+        "1.2.3.4\\xff, 198.51.100.4"
+      ],
+      "expected_ip": "198.51.100.4"
+    },
+    {
+      "name": "utf8_nbsp_not_trimmed_as_ascii_ows",
+      "trusted_proxies": "10.0.0.0/8",
+      "peer": "10.0.0.2",
+      "headers_b64": [
+        "MTk4LjUxLjEwMC4xLCDCoDIwMy4wLjExMy41"
+      ],
+      "headers_display": [
+        "198.51.100.1, \\xc2\\xa0203.0.113.5"
+      ],
+      "expected_ip": "10.0.0.2"
+    }
+  ],
+  "description": "Cross-gateway golden vectors for X-Forwarded-For and X-Forwarded-Proto raw-byte obs-text (0x80..0xFF) handling across Rust gateway and Go operator.",
+  "url_scheme_cases": [
+    {
+      "name": "xfp_obs_text_prefix_honors_rightmost_https",
+      "trusted_proxies": "10.0.0.0/8",
+      "peer": "10.0.0.2",
+      "tls": false,
+      "headers_b64": [
+        "aHR0cP8sIGh0dHBz"
+      ],
+      "headers_display": [
+        "http\\xff, https"
+      ],
+      "expected_scheme": "https"
+    },
+    {
+      "name": "xfp_multi_header_first_obs_text_second_https",
+      "trusted_proxies": "10.0.0.0/8",
+      "peer": "10.0.0.2",
+      "tls": false,
+      "headers_b64": [
+        "aHR0cP8=",
+        "aHR0cHM="
+      ],
+      "headers_display": [
+        "http\\xff",
+        "https"
+      ],
+      "expected_scheme": "https"
+    },
+    {
+      "name": "xfp_multi_header_second_obs_text_prefix_and_http",
+      "trusted_proxies": "10.0.0.0/8",
+      "peer": "10.0.0.2",
+      "tls": false,
+      "headers_b64": [
+        "aHR0cHM=",
+        "gCwgaHR0cA=="
+      ],
+      "headers_display": [
+        "https",
+        "\\x80, http"
+      ],
+      "expected_scheme": "http"
+    },
+    {
+      "name": "xfp_rightmost_obs_text_falls_back_to_accepted_http",
+      "trusted_proxies": "10.0.0.0/8",
+      "peer": "10.0.0.2",
+      "tls": false,
+      "headers_b64": [
+        "aHR0cHMsIIA="
+      ],
+      "headers_display": [
+        "https, \\x80"
+      ],
+      "expected_scheme": "http"
+    },
+    {
+      "name": "xfp_rightmost_obs_text_falls_back_to_accepted_https_when_tls",
+      "trusted_proxies": "10.0.0.0/8",
+      "peer": "10.0.0.2",
+      "tls": true,
+      "headers_b64": [
+        "aHR0cCwg/w=="
+      ],
+      "headers_display": [
+        "http, \\xff"
+      ],
+      "expected_scheme": "https"
+    },
+    {
+      "name": "xfp_second_header_obs_text_does_not_expose_first_https",
+      "trusted_proxies": "10.0.0.0/8",
+      "peer": "10.0.0.2",
+      "tls": false,
+      "headers_b64": [
+        "aHR0cHM=",
+        "gA=="
+      ],
+      "headers_display": [
+        "https",
+        "\\x80"
+      ],
+      "expected_scheme": "http"
+    },
+    {
+      "name": "xfp_case_insensitive_ascii_https",
+      "trusted_proxies": "10.0.0.0/8",
+      "peer": "10.0.0.2",
+      "tls": false,
+      "headers_b64": [
+        "aHR0cCwgSFRUUFM="
+      ],
+      "headers_display": [
+        "http, HTTPS"
+      ],
+      "expected_scheme": "https"
+    },
+    {
+      "name": "xfp_unicode_long_s_not_folded_to_https",
+      "trusted_proxies": "10.0.0.0/8",
+      "peer": "10.0.0.2",
+      "tls": false,
+      "headers_b64": [
+        "aHR0cMW/"
+      ],
+      "headers_display": [
+        "http\\xc5\\xbf (http + U+017F long s)"
+      ],
+      "expected_scheme": "http"
+    },
+    {
+      "name": "xfp_untrusted_peer_ignores_https",
+      "trusted_proxies": "10.0.0.0/8",
+      "peer": "203.0.113.7",
+      "tls": false,
+      "headers_b64": [
+        "aHR0cHM="
+      ],
+      "headers_display": [
+        "https"
+      ],
+      "expected_scheme": "http"
+    }
+  ]
+}

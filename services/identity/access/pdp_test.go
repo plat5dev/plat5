@@ -331,3 +331,54 @@ func TestAuthorizerCandidateQueryWithAndWithoutRoles(t *testing.T) {
 		t.Fatalf("expected 4 args for standalone authorizer query, got %d", len(argsExt))
 	}
 }
+
+func TestHTTPPDPAuthSchemeAndTimeout(t *testing.T) {
+	var seenAuth string
+	pdp := &HTTPPDP{
+		client: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				seenAuth = r.Header.Get("Authorization")
+				rec := httptest.NewRecorder()
+				rec.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(rec).Encode(map[string]any{"decision": true})
+				return rec.Result(), nil
+			}),
+		},
+	}
+
+	req := []AuthzenRequest{{
+		Subject:  AuthzenSubject{Type: "member", ID: "01m1"},
+		Action:   AuthzenAction{Name: "project:read"},
+		Resource: AuthzenResource{Type: "project", ID: "01p1"},
+	}}
+	for _, tc := range []struct {
+		scheme, token, want string
+	}{
+		{"", "tok", "Bearer tok"},
+		{"Bearer", "tok", "Bearer tok"},
+		{"basic", "dXNlcjpwYXNz", "basic dXNlcjpwYXNz"},
+		{"ApiKey", "k123", "ApiKey k123"},
+		{"basic", "", ""},
+	} {
+		seenAuth = ""
+		authz := feed.Authorizer{
+			URL:        "http://pdp.internal:8383",
+			Timeout:    time.Second,
+			Token:      tc.token,
+			AuthScheme: tc.scheme,
+		}
+		res, err := pdp.EvaluateBatch(context.Background(), authz, req)
+		if err != nil || len(res) != 1 || !res[0] {
+			t.Fatalf("scheme=%q token=%q: res=%v err=%v", tc.scheme, tc.token, res, err)
+		}
+		if seenAuth != tc.want {
+			t.Fatalf("scheme=%q token=%q: Authorization=%q, want %q", tc.scheme, tc.token, seenAuth, tc.want)
+		}
+	}
+
+	// ExternalAuthzTimeout honors large Authorizer.Timeout.
+	slowSnap := &feed.Snapshot{Authorizer: &feed.Authorizer{Timeout: 30 * time.Second}}
+	if got := ExternalAuthzTimeout(slowSnap); got < 31*time.Second {
+		t.Fatalf("ExternalAuthzTimeout(30s) = %v, want >= 31s", got)
+	}
+}

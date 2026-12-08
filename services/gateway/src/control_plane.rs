@@ -20,10 +20,10 @@ use tracing::{error, info, warn};
 
 use crate::auth::invalidations::InvalidationTracker;
 use crate::auth::is_valid_claim_key;
-use crate::authorizer::{resolve_authorizer, AuthorizerDoc, AuthorizerSpec};
+use crate::authorizer::{resolve_authorizer, AuthorizerDoc, AuthorizerSpec, AuthzMode};
 use crate::kinds::{KindDoc, Kinds};
 use crate::metrics;
-use crate::route_map::{Policy, PolicyDoc, RouteMap, ServiceDoc};
+use crate::route_map::{Policy, PolicyDoc, RouteMap, ServiceDoc, DEFAULT_PERMISSION_SEPARATOR};
 
 /// Longer than the control plane's long-poll wait, so an idle poll ends with 204.
 const POLL_TIMEOUT: Duration = Duration::from_secs(40);
@@ -31,7 +31,12 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(10);
 /// The most of a refusal's reason a poll reports.
 const MAX_REASON_CHARS: usize = 512;
 /// Required-feature capabilities this gateway build enforces (`B-1`).
-const SUPPORTED_FEATURES: &[&str] = &["authorizer_require_roles"];
+const SUPPORTED_FEATURES: &[&str] = &[
+    "authorizer_require_roles",
+    "policy_claims",
+    "route_require_jwt",
+    "user_route_permissions",
+];
 /// One control-plane revision, swapped whole.
 pub struct Snapshot {
     pub revision: i64,
@@ -39,8 +44,12 @@ pub struct Snapshot {
     /// The policies `defaults.rate_limit` names, counted per credential for
     /// `POST /access/routes`. Empty when `defaults.rate_limit` is unset.
     pub default_policies: Vec<Policy>,
+    /// Deployment-wide authorization mode (`rbac`, `external_with_roles`, or `external`).
+    pub authz_mode: AuthzMode,
     /// Deployment-wide external AuthZEN 1.0 authorizer, if configured.
     pub authorizer: Option<AuthorizerSpec>,
+    /// Separator joining permission segments in built-in routes (`:`, `_`, `.`, or `-`).
+    pub permission_separator: String,
     /// Logical claim names forwarded from JWTs to identity for per-root security policy checks.
     pub policy_claims: Vec<String>,
 }
@@ -56,6 +65,10 @@ struct GatewayFeed {
     defaults: DefaultsFeed,
     #[serde(default)]
     policy_claims: Vec<String>,
+    #[serde(default)]
+    permission_separator: Option<String>,
+    #[serde(default)]
+    authz_mode: Option<AuthzMode>,
     #[serde(default)]
     authorizer: Option<AuthorizerDoc>,
 }
@@ -353,6 +366,16 @@ pub fn build(feed: Value) -> Result<Snapshot, String> {
     build_with_authorizer(feed, None)
 }
 
+fn resolve_permission_separator(raw: Option<&str>) -> Result<String, String> {
+    match raw {
+        None => Ok(DEFAULT_PERMISSION_SEPARATOR.to_string()),
+        Some(sep @ (":" | "_" | "." | "-")) => Ok(sep.to_string()),
+        Some(other) => Err(format!(
+            "permission_separator {other:?} is unsupported (expected \":\", \"_\", \".\", or \"-\")"
+        )),
+    }
+}
+
 /// Parses a feed answer with optional process-environment authorizer wiring.
 pub fn build_with_authorizer(
     feed: Value,
@@ -367,13 +390,16 @@ pub fn build_with_authorizer(
         }
     }
     let kinds = Kinds::from_feed(&feed.kinds);
-    let authorizer = resolve_authorizer(feed.authorizer.as_ref(), env_authorizer)?;
+    let permission_separator = resolve_permission_separator(feed.permission_separator.as_deref())?;
+    let (authz_mode, authorizer) =
+        resolve_authorizer(feed.authz_mode, feed.authorizer.as_ref(), env_authorizer)?;
     let compiled_policies = crate::route_map::compile_policies(&feed.rate_limits)?;
     let routes = RouteMap::from_compiled(
         &feed.services,
         &compiled_policies,
         &kinds,
-        authorizer.as_ref(),
+        authz_mode,
+        &permission_separator,
     )?;
     let default_policies = feed
         .defaults
@@ -410,7 +436,9 @@ pub fn build_with_authorizer(
         revision: feed.revision,
         routes,
         default_policies,
+        authz_mode,
         authorizer,
+        permission_separator,
         policy_claims,
     })
 }
@@ -647,13 +675,133 @@ mod tests {
     #[test]
     fn refuses_unknown_required_features_and_accepts_known_ones() {
         let mut ok_feed = feed(json!({}));
-        ok_feed["required_features"] = json!(["authorizer_require_roles"]);
+        ok_feed["required_features"] = json!([
+            "authorizer_require_roles",
+            "policy_claims",
+            "route_require_jwt",
+            "user_route_permissions"
+        ]);
         assert!(build(ok_feed).is_ok());
 
         let mut bad_feed = feed(json!({}));
         bad_feed["required_features"] = json!(["future_v99_feature"]);
         let err = build(bad_feed).err().unwrap();
         assert!(err.contains("future_v99_feature"), "{err}");
+    }
+
+    #[test]
+    fn resolves_explicit_authz_mode_legacy_fallback_and_permission_separator() {
+        use crate::authorizer::DEFAULT_AUTHORIZER_AUTH_SCHEME;
+
+        let env_spec = AuthorizerSpec {
+            url: "http://topaz:9393".into(),
+            timeout: Duration::from_secs(2),
+            cache_ttl: Duration::ZERO,
+            negative_cache_ttl: Duration::ZERO,
+            token: Some("topaz-key".into()),
+            auth_scheme: DEFAULT_AUTHORIZER_AUTH_SCHEME.into(),
+            roles_property: None,
+            require_roles: false,
+        };
+
+        // 1. Omitted authz_mode + no authorizer -> Rbac, default separator ":".
+        let snap_legacy_rbac = build(feed(json!({}))).unwrap();
+        assert_eq!(snap_legacy_rbac.authz_mode, AuthzMode::Rbac);
+        assert!(snap_legacy_rbac.authorizer.is_none());
+        assert_eq!(snap_legacy_rbac.permission_separator, ":");
+
+        // 2. Explicit authz_mode = "rbac".
+        let mut explicit_rbac = feed(json!({}));
+        explicit_rbac["authz_mode"] = json!("rbac");
+        let snap_rbac = build_with_authorizer(explicit_rbac, Some(&env_spec)).unwrap();
+        assert_eq!(snap_rbac.authz_mode, AuthzMode::Rbac);
+        assert!(snap_rbac.authorizer.is_none());
+
+        // 3. Explicit authz_mode = "external_with_roles".
+        let mut ext_roles = feed(json!({}));
+        ext_roles["authz_mode"] = json!("external_with_roles");
+        ext_roles["authorizer"] = json!({
+            "mode": "authzen",
+            "roles_property": "cerbos.roles",
+            "require_roles": true
+        });
+        let snap_ext_roles = build_with_authorizer(ext_roles, Some(&env_spec)).unwrap();
+        assert_eq!(snap_ext_roles.authz_mode, AuthzMode::ExternalWithRoles);
+        let authz = snap_ext_roles.authorizer.unwrap();
+        assert_eq!(authz.roles_property.as_deref(), Some("cerbos.roles"));
+        assert!(authz.require_roles);
+
+        // 4. Explicit authz_mode = "external" + permission_separator = "_" for Topaz.
+        let mut ext_only = json!({
+            "revision": 8,
+            "authz_mode": "external",
+            "permission_separator": "_",
+            "authorizer": { "mode": "authzen" },
+            "kinds": {
+                "organization": { "path": "/orgs/{organization}", "list_permission": "organization_read" },
+                "project": { "parent": "organization", "path": "/projects/{project}", "list_permission": "project_read" }
+            },
+            "services": {
+                "identity": {
+                    "url": "http://identity:3000",
+                    "timeouts": { "connect": "2s", "read": "30s" },
+                    "max_body_bytes": 1024,
+                    "routes": [
+                        {
+                            "path": "/orgs/{organization}/members/lookup",
+                            "method": "POST",
+                            "scope": "organization",
+                            "upstream": "/nodes/{organization.id}/members/lookup",
+                            "permissions": "any_member",
+                            "rate_limit": [],
+                            "audit": false,
+                            "allow_deleted": false
+                        },
+                        {
+                            "path": "/orgs/{organization}/projects",
+                            "method": "GET",
+                            "scope": "organization",
+                            "upstream": "/nodes/{organization.id}/children/project",
+                            "permissions": "any_member",
+                            "rate_limit": [],
+                            "audit": false,
+                            "allow_deleted": false
+                        }
+                    ]
+                }
+            },
+            "rate_limits": {},
+            "defaults": { "rate_limit": [] }
+        });
+        let snap_ext = build_with_authorizer(ext_only.clone(), Some(&env_spec)).unwrap();
+        assert_eq!(snap_ext.authz_mode, AuthzMode::External);
+        assert_eq!(snap_ext.permission_separator, "_");
+        let lookup = snap_ext
+            .routes
+            .find_route("/orgs/acme/members/lookup", "POST")
+            .unwrap();
+        assert_eq!(lookup.route.child_list_perm, None);
+        let children = snap_ext
+            .routes
+            .find_route("/orgs/acme/projects", "GET")
+            .unwrap();
+        assert_eq!(
+            children.route.child_list_perm.as_deref(),
+            Some("project_read")
+        );
+
+        // 5. Unknown authz_mode, mismatched authz_mode, and bad permission_separator are refused.
+        let mut bad_mode = feed(json!({}));
+        bad_mode["authz_mode"] = json!("magic");
+        assert!(build(bad_mode).is_err());
+
+        let mut mismatch = feed(json!({}));
+        mismatch["authz_mode"] = json!("rbac");
+        mismatch["authorizer"] = json!({ "mode": "authzen" });
+        assert!(build_with_authorizer(mismatch, Some(&env_spec)).is_err());
+
+        ext_only["permission_separator"] = json!("/");
+        assert!(build_with_authorizer(ext_only, Some(&env_spec)).is_err());
     }
 
     #[tokio::test]

@@ -9,6 +9,7 @@ use crate::telemetry::redact_query;
 /// Pre-resolved upstream request data applied inside Pingora's
 /// `upstream_request_filter` hook (after connection setup, right before sending
 /// headers upstream).
+#[derive(Clone)]
 pub struct PendingUpstream {
     pub service: String,
     pub authority: String,
@@ -31,6 +32,8 @@ pub struct GatewayContext {
     /// True for authenticated routes (kind/user routes and `/access/routes`), emitting `Cache-Control: no-store`.
     pub authenticated: bool,
     pub root_span: Option<Span>,
+    /// Child OTel `CLIENT` span for the active proxied upstream hop.
+    pub upstream_span: Option<Span>,
     pub upstream_peer: Option<Box<HttpPeer>>,
     pub pending_upstream: Option<PendingUpstream>,
     pub upstream_service: Option<String>,
@@ -71,6 +74,7 @@ impl GatewayContext {
             is_https: false,
             authenticated: false,
             root_span: None,
+            upstream_span: None,
             upstream_peer: None,
             pending_upstream: None,
             upstream_service: None,
@@ -143,6 +147,10 @@ impl GatewayContext {
 
     pub fn root_span(&self) -> Option<Span> {
         self.root_span.as_ref().cloned()
+    }
+
+    pub fn finish_upstream_span(&mut self) {
+        self.upstream_span = None;
     }
 
     pub fn finish_root_span(&mut self) {

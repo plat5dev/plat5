@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // DefaultPollInterval is how often Follow polls the store when no wakeup arrives.
@@ -101,25 +103,53 @@ func (c Cursor) Compare(other Cursor) int {
 	return 0
 }
 
+// Options configures optional Head behavior such as Postgres LISTEN/NOTIFY wakeups.
+type Options struct {
+	// Pool and ListenChannel enable optional cross-replica Postgres LISTEN/NOTIFY
+	// wakeups during Follow. When unset or unavailable, Follow continues polling
+	// on interval without failing.
+	Pool          *pgxpool.Pool
+	ListenChannel string
+}
+
 // Head tracks the latest committed, visible cursor observed by this process.
 type Head struct {
-	mu           sync.Mutex
-	cur          Cursor
-	gen          uint64 // bumped on timeline fork or backward reset
-	advanceEpoch uint64 // bumped by Advance to prevent stale Sync overwrites
-	changed      chan struct{}
-	stopped      chan struct{}
-	stopOnce     sync.Once
-	wake         chan struct{}
+	mu            sync.Mutex
+	cur           Cursor
+	gen           uint64 // bumped on timeline fork or backward reset
+	advanceEpoch  uint64 // bumped by Advance to prevent stale Sync overwrites
+	changed       chan struct{}
+	stopped       chan struct{}
+	stopOnce      sync.Once
+	wake          chan struct{}
+	pool          *pgxpool.Pool
+	listenChannel string
 }
 
 // New constructs an initialized Head ready for Follow and WaitPast calls.
 func New() *Head {
+	return NewWithOptions(Options{})
+}
+
+// NewWithOptions constructs an initialized Head with optional Postgres LISTEN/NOTIFY.
+func NewWithOptions(opts Options) *Head {
 	return &Head{
-		changed: make(chan struct{}),
-		stopped: make(chan struct{}),
-		wake:    make(chan struct{}, 1),
+		changed:       make(chan struct{}),
+		stopped:       make(chan struct{}),
+		wake:          make(chan struct{}, 1),
+		pool:          opts.Pool,
+		listenChannel: opts.ListenChannel,
 	}
+}
+
+// WithListen configures optional Postgres LISTEN/NOTIFY wakeups on h before
+// Follow starts. Returns h for fluent wiring.
+func (h *Head) WithListen(pool *pgxpool.Pool, channel string) *Head {
+	h.mu.Lock()
+	h.pool = pool
+	h.listenChannel = channel
+	h.mu.Unlock()
+	return h
 }
 
 // Current returns the latest visible cursor and reset generation.
@@ -280,14 +310,33 @@ func shouldWake(cur, after Cursor, gen, startGen uint64) bool {
 	return false
 }
 
-// Follow polls read on interval (and immediately whenever Notify is called)
-// until ctx ends, updating h atomically via SyncIfEpoch. Closing ctx closes
-// h.stopped so waiting long-pollers exit promptly during shutdown.
+// Follow polls read on interval (and immediately whenever Notify is called or a
+// configured Postgres LISTEN notification arrives) until ctx ends, updating h
+// atomically via SyncIfEpoch. Closing ctx closes h.stopped so waiting
+// long-pollers exit promptly during shutdown.
 func (h *Head) Follow(ctx context.Context, read func(context.Context) (Cursor, error), interval time.Duration, log *slog.Logger) {
-	defer h.Close()
 	if interval <= 0 {
 		interval = DefaultPollInterval
 	}
+
+	h.mu.Lock()
+	pool := h.pool
+	channel := h.listenChannel
+	h.mu.Unlock()
+
+	var listenWG sync.WaitGroup
+	if pool != nil && ValidChannel(channel) {
+		listenWG.Add(1)
+		go func() {
+			defer listenWG.Done()
+			Listen(ctx, pool, channel, func(string) { h.Notify() }, log)
+		}()
+	}
+	// Run h.Close() before waiting for the LISTEN goroutine so HTTP long-pollers
+	// unblock immediately on shutdown without waiting for DB connection teardown.
+	defer listenWG.Wait()
+	defer h.Close()
+
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	poll := func() {

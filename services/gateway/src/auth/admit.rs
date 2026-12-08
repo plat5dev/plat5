@@ -21,6 +21,7 @@ use crate::metrics;
 use crate::time::parse_rfc3339_utc;
 
 const CACHE_CAPACITY: u64 = 50_000;
+const NEGATIVE_CACHE_CAPACITY: u64 = 10_000;
 
 /// One admit call: a credential and the route's chain. An empty chain is a user route.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -29,6 +30,12 @@ pub struct AdmitRequest {
     pub credential: AdmitCredential,
     pub chain: Vec<ChainRef>,
     pub allow_deleted: bool,
+    /// Opts into admitting narrowed/root-restricted personal keys and scoped JWTs
+    /// on `user` routes so the gateway can check route `permissions` and forward
+    /// `X-Plat5-Allowed-Roots` while older gateways remain fail-closed during
+    /// rolling upgrades.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_scoped_user: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -102,6 +109,8 @@ pub struct AdmitAnswer {
     pub roles: Vec<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub credential_permissions: Option<Vec<String>>,
+    #[serde(default)]
+    pub allowed_roots: Option<Vec<String>>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub rate_limit_tier: Option<String>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -240,21 +249,27 @@ struct Entry {
 
 enum ComputeErr {
     Unavailable(AdmitUnavailable),
-    /// Hit a lagging or timeline-forked identity replica: return the answer to
-    /// the caller without caching it.
+    /// Hit a lagging or timeline-forked identity replica, or stored a negative
+    /// entry in `negative_entries`: return the answer without inserting into
+    /// the positive cache.
     Uncached(Arc<CachedAdmit>),
+    /// A concurrent waiter coalesced behind a freshly populated negative entry.
+    CoalescedNegative(Arc<CachedAdmit>),
 }
 
 /// Admit answers by credential (a key as presented, or a JWT's issuer and subject),
-/// `allow_deleted` and the chain refs. Refusals live for the negative TTL. Concurrent
-/// misses for one key share a single call; an identity error is never cached.
-/// Positive entries are checked against [`InvalidationTracker`] epochs on every
-/// lookup so revocations and role applies take effect without waiting for TTL.
+/// `allow_deleted` and the chain refs. Refusals live in a separate bounded
+/// negative cache for the negative TTL so batch `NotAdmitted` probes cannot
+/// evict legitimate positive tenant entries. Concurrent misses for one key
+/// share a single call; an identity error is never cached. Positive entries are
+/// checked against [`InvalidationTracker`] epochs on every lookup so revocations
+/// and role applies take effect without waiting for TTL.
 pub struct AdmitCache<A> {
     admit: A,
     ttl: Duration,
     negative_ttl: Duration,
     entries: Cache<String, Entry>,
+    negative_entries: Cache<String, Entry>,
     tracker: InvalidationTracker,
 }
 
@@ -269,8 +284,30 @@ impl<A: Admit> AdmitCache<A> {
         negative_ttl: Duration,
         tracker: InvalidationTracker,
     ) -> Self {
+        Self::with_capacities(
+            admit,
+            ttl,
+            negative_ttl,
+            tracker,
+            CACHE_CAPACITY,
+            NEGATIVE_CACHE_CAPACITY,
+        )
+    }
+
+    fn with_capacities(
+        admit: A,
+        ttl: Duration,
+        negative_ttl: Duration,
+        tracker: InvalidationTracker,
+        positive_capacity: u64,
+        negative_capacity: u64,
+    ) -> Self {
         let entries = Cache::builder()
-            .max_capacity(CACHE_CAPACITY)
+            .max_capacity(positive_capacity)
+            .expire_after(EntryExpiry)
+            .build();
+        let negative_entries = Cache::builder()
+            .max_capacity(negative_capacity)
             .expire_after(EntryExpiry)
             .build();
         Self {
@@ -278,6 +315,7 @@ impl<A: Admit> AdmitCache<A> {
             ttl,
             negative_ttl,
             entries,
+            negative_entries,
             tracker,
         }
     }
@@ -311,21 +349,46 @@ impl<A: Admit> AdmitCache<A> {
         req: &AdmitRequest,
         request_id: &str,
     ) -> Result<Arc<CachedAdmit>, Arc<AdmitUnavailable>> {
+        self.get_with_hit(req, request_id).await.map(|(ans, _)| ans)
+    }
+
+    /// Like [`AdmitCache::get`], also returning `true` when answered from cache
+    /// without invoking `admit`.
+    pub async fn get_with_hit(
+        &self,
+        req: &AdmitRequest,
+        request_id: &str,
+    ) -> Result<(Arc<CachedAdmit>, bool), Arc<AdmitUnavailable>> {
         let key = cache_key(req);
         if let Some(entry) = self.entries.get(&key).await {
             if self.entry_is_fresh(&entry, req).await {
                 metrics::record_auth_cache_hit("admit");
-                return Ok(entry.answer);
+                return Ok((entry.answer, true));
+            }
+        }
+        if let Some(entry) = self.negative_entries.get(&key).await {
+            if self.entry_is_fresh(&entry, req).await {
+                metrics::record_auth_cache_hit("admit");
+                return Ok((entry.answer, true));
             }
         }
         metrics::record_auth_cache_miss("admit");
+
+        let mut replaced_with_negative: Option<Arc<CachedAdmit>> = None;
+        let replaced_ref = &mut replaced_with_negative;
+        let key_ref = &key;
         let computed = self
             .entries
-            .entry(key)
+            .entry(key.clone())
             .and_try_compute_with(|maybe_entry| async move {
-                if let Some(existing) = maybe_entry {
+                if let Some(existing) = maybe_entry.as_ref() {
                     if self.entry_is_fresh(existing.value(), req).await {
                         return Ok(Op::Nop);
+                    }
+                }
+                if let Some(existing_neg) = self.negative_entries.get(key_ref).await {
+                    if self.entry_is_fresh(&existing_neg, req).await {
+                        return Err(ComputeErr::CoalescedNegative(existing_neg.answer));
                     }
                 }
                 let stamp = self.tracker.snapshot_before_admit();
@@ -348,10 +411,11 @@ impl<A: Admit> AdmitCache<A> {
                 if cached.valid && !self.tracker.accepts_config_revision(cached.config_revision) {
                     return Err(ComputeErr::Uncached(Arc::new(cached)));
                 }
-                let cursor = match self
-                    .tracker
-                    .entry_cursor(&stamp, &cached.invalidation_cursor)
-                {
+                let cursor = match self.tracker.entry_cursor(
+                    &stamp,
+                    &cached.invalidation_cursor,
+                    cached.valid,
+                ) {
                     Ok(c) => c,
                     Err(_) => return Err(ComputeErr::Uncached(Arc::new(cached))),
                 };
@@ -375,25 +439,60 @@ impl<A: Admit> AdmitCache<A> {
                     self.ttl
                 };
                 let config_revision = cached.config_revision;
+                let answer_arc = Arc::new(cached);
+                if is_negative {
+                    if !ttl.is_zero() {
+                        self.negative_entries
+                            .insert(
+                                key_ref.clone(),
+                                Entry {
+                                    answer: Arc::clone(&answer_arc),
+                                    ttl,
+                                    global_gen: stamp.global_gen,
+                                    cursor,
+                                    config_revision,
+                                    is_negative: true,
+                                },
+                            )
+                            .await;
+                    }
+                    if maybe_entry.is_some() {
+                        *replaced_ref = Some(answer_arc);
+                        return Ok(Op::Remove);
+                    }
+                    return Err(ComputeErr::Uncached(answer_arc));
+                }
+                self.negative_entries.invalidate(key_ref).await;
                 Ok(Op::Put(Entry {
-                    answer: Arc::new(cached),
+                    answer: answer_arc,
                     ttl,
                     global_gen: stamp.global_gen,
                     cursor,
                     config_revision,
-                    is_negative,
+                    is_negative: false,
                 }))
             })
             .await;
 
         match computed {
-            Ok(CompResult::Inserted(entry))
-            | Ok(CompResult::ReplacedWith(entry))
-            | Ok(CompResult::Unchanged(entry)) => Ok(entry.into_value().answer),
-            Ok(CompResult::StillNone(_)) | Ok(CompResult::Removed(_)) => Err(Arc::new(
-                AdmitUnavailable("cache entry removed".to_string()),
-            )),
-            Err(ComputeErr::Uncached(answer)) => Ok(answer),
+            Ok(CompResult::Inserted(entry)) | Ok(CompResult::ReplacedWith(entry)) => {
+                Ok((entry.into_value().answer, false))
+            }
+            Ok(CompResult::Unchanged(entry)) => Ok((entry.into_value().answer, true)),
+            Ok(CompResult::Removed(_)) => {
+                if let Some(answer) = replaced_with_negative {
+                    Ok((answer, false))
+                } else {
+                    Err(Arc::new(AdmitUnavailable(
+                        "cache entry removed".to_string(),
+                    )))
+                }
+            }
+            Ok(CompResult::StillNone(_)) => Err(Arc::new(AdmitUnavailable(
+                "cache entry removed".to_string(),
+            ))),
+            Err(ComputeErr::CoalescedNegative(answer)) => Ok((answer, true)),
+            Err(ComputeErr::Uncached(answer)) => Ok((answer, false)),
             Err(ComputeErr::Unavailable(err)) => Err(Arc::new(err)),
         }
     }
@@ -486,11 +585,14 @@ pub fn credential_hash(credential: &AdmitCredential) -> String {
     h.finalize().to_hex().to_string()
 }
 
-/// A hash of the credential, `allow_deleted`, and the chain refs as written.
+/// A hash of the credential, `allow_deleted`, `allow_scoped_user`, and the chain refs as written.
 fn cache_key(req: &AdmitRequest) -> String {
     let mut h = blake3::Hasher::new();
     hash_credential(&mut h, &req.credential);
     hash_part(&mut h, if req.allow_deleted { "1" } else { "0" });
+    if req.allow_scoped_user {
+        hash_part(&mut h, "scoped_user");
+    }
     for link in &req.chain {
         hash_part(&mut h, &link.kind);
         hash_part(&mut h, &link.reference);
@@ -637,6 +739,7 @@ pub mod tests {
                 })
                 .collect(),
             allow_deleted,
+            allow_scoped_user: false,
         }
     }
 
@@ -678,6 +781,17 @@ pub mod tests {
                 "idp": { "issuer": "https://auth", "subject": "s", "name": "Dana", "email_synced": true },
                 "chain": [],
                 "allow_deleted": false
+            })
+        );
+        let mut scoped_jwt = jwt;
+        scoped_jwt.allow_scoped_user = true;
+        assert_eq!(
+            serde_json::to_value(&scoped_jwt).unwrap(),
+            serde_json::json!({
+                "idp": { "issuer": "https://auth", "subject": "s", "name": "Dana", "email_synced": true },
+                "chain": [],
+                "allow_deleted": false,
+                "allow_scoped_user": true
             })
         );
     }
@@ -797,6 +911,12 @@ pub mod tests {
         assert_ne!(
             cache_key(&request(idp("s", None), &[], false)),
             cache_key(&request(scoped_empty, &[], false))
+        );
+        let mut scoped_user_req = request(key("s"), &[], false);
+        scoped_user_req.allow_scoped_user = true;
+        assert_ne!(
+            cache_key(&request(key("s"), &[], false)),
+            cache_key(&scoped_user_req)
         );
     }
 
@@ -1199,5 +1319,109 @@ pub mod tests {
             .await;
         assert!(!bad_cache.get(&bad_key_req, "r").await.unwrap().valid);
         assert_eq!(bad_fake.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn synced_positive_admit_with_empty_cursor_is_served_uncached() {
+        use crate::auth::invalidations::FeedPage;
+
+        let tracker = InvalidationTracker::new(Duration::from_secs(300));
+        tracker
+            .apply_page(
+                FeedPage {
+                    head: "tl1:200:20".into(),
+                    config_revision: 5,
+                    reset: false,
+                    events: vec![],
+                },
+                true,
+            )
+            .await;
+
+        let req = request(key("k"), &[("organization", "acme")], false);
+        let pos_empty_cursor = AdmitAnswer {
+            invalidation_cursor: String::new(),
+            config_revision: 5,
+            ..admitted(&[("organization", "01o")], &["organization:read"])
+        };
+        let fake = Arc::new(FakeAdmit::new(Ok(pos_empty_cursor)));
+        let c = AdmitCache::with_tracker(
+            fake.clone(),
+            Duration::from_secs(300),
+            Duration::from_secs(60),
+            tracker.clone(),
+        );
+
+        let (a1, hit1) = c.get_with_hit(&req, "r1").await.unwrap();
+        let (a2, hit2) = c.get_with_hit(&req, "r2").await.unwrap();
+        assert!(a1.valid && a2.valid);
+        assert!(!hit1 && !hit2);
+        assert_eq!(
+            fake.calls.load(Ordering::SeqCst),
+            2,
+            "positive admit with empty cursor on synced tracker must not be cached"
+        );
+    }
+
+    #[tokio::test]
+    async fn negative_probes_live_in_isolated_cache_and_never_evict_positive_entries() {
+        let fake = Arc::new(FakeAdmit::new(Ok(admitted(
+            &[("organization", "01o")],
+            &["organization:read"],
+        ))));
+        let cache = AdmitCache::with_capacities(
+            fake.clone(),
+            Duration::from_secs(300),
+            Duration::from_secs(60),
+            InvalidationTracker::new(Duration::from_secs(300)),
+            10,
+            5,
+        );
+
+        // Fill all 10 slots of the positive cache.
+        let positive_reqs: Vec<AdmitRequest> = (0..10)
+            .map(|i| {
+                request(
+                    key(&format!("tenant-{i}")),
+                    &[("organization", "acme")],
+                    false,
+                )
+            })
+            .collect();
+        for req in &positive_reqs {
+            let (ans, hit) = cache.get_with_hit(req, "r").await.unwrap();
+            assert!(ans.valid && !hit);
+        }
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 10);
+
+        // Flood 100 distinct negative NotAdmitted lookups through the cache.
+        *fake.answer.lock().unwrap() = Ok(not_in_tree());
+        for i in 0..100 {
+            let probe = request(
+                key("attacker"),
+                &[("organization", &format!("probe-{i}"))],
+                false,
+            );
+            let (ans, hit) = cache.get_with_hit(&probe, "r").await.unwrap();
+            assert!(ans.refused(&probe) && !hit);
+        }
+        cache.entries.run_pending_tasks().await;
+        cache.negative_entries.run_pending_tasks().await;
+        assert!(
+            cache.negative_entries.entry_count() <= 5,
+            "negative cache must stay bounded by its own capacity"
+        );
+
+        let calls_before = fake.calls.load(Ordering::SeqCst);
+        // Every single positive tenant entry MUST still hit cache without calling identity!
+        for req in &positive_reqs {
+            let (ans, hit) = cache.get_with_hit(req, "r").await.unwrap();
+            assert!(ans.member_id.is_some());
+            assert!(
+                hit,
+                "positive tenant entry must not be evicted by negative probes"
+            );
+        }
+        assert_eq!(fake.calls.load(Ordering::SeqCst), calls_before);
     }
 }
