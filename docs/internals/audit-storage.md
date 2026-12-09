@@ -4,17 +4,19 @@ For implementers. The contract is [audit](../concepts/audit.md), the [audit API]
 
 ## Storage
 
-`audit_events` in schema `audit` on the Plat5 Postgres, partitioned by month on `occurred_at`. It holds both gateway-tier events (`source = 'gateway'`, partial unique index on `(request_id, occurred_at) WHERE source = 'gateway'`) and opt-in service outbox events (`source = 'service'`, partial unique index on `(idempotency_key, occurred_at) WHERE source = 'service'`). Both tiers dedupe within `±1 day` around `occurred_at` so Postgres prunes to at most two partitions; outcome updates include `occurred_at` when sent so Postgres prunes to the single partition. Gateway events carry `request_id`, `method`, `route`, and `ip`; service outbox events carry `idempotency_key`, domain `action`, and discriminated `actor_type` (`member`, `user`, `system`, `support`) + optional `actor_ref`, arriving finalized with `outcome = 'recorded'` (and nullable HTTP fields).
+`audit_events` lives in schema `audit` on Plat5 Postgres, partitioned monthly on `occurred_at`. It stores both gateway events (`source = 'gateway'`, partial unique index on `(request_id, occurred_at) WHERE source = 'gateway'`) and opt-in service outbox events (`source = 'service'`, partial unique index on `(idempotency_key, occurred_at) WHERE source = 'service'`). Both tiers deduplicate within `±1 day` of `occurred_at` so Postgres prunes to at most two partitions; outcome updates include `occurred_at` when sent so Postgres prunes to a single partition.
 
-`(finalized_xid, finalized_seq)` is assigned lock-free inside the `SECURITY DEFINER` `audit_events_guard` trigger (`pg_current_xact_id()`, `nextval('export_seq')`) when an event becomes final (on `ApplyOutcome`, single-write final `CreateIntent`, or `CreateServiceEvent`), and `audit_events_index_sync` appends a slim pointer row to unpartitioned `audit_export_index`. Export readers on `GET /internal/events` order by `(finalized_xid, finalized_seq)` gated by `finalized_xid < pg_snapshot_xmin(pg_current_snapshot())`, guaranteeing strict commit-visibility order across concurrent transactions without scanning monthly partitions or taking global advisory locks. Singleton `audit_export_state` records the database `timeline_id` and retention watermark (`pruned_through`, `pruned_xid`, `pruned_seq`).
+Gateway events record `request_id`, `method`, `route`, and `ip`. Service outbox events record `idempotency_key`, domain `action`, discriminated `actor_type` (`member`, `user`, `system`, `support`), and optional `actor_ref`; they arrive finalized with `outcome = 'recorded'` and nullable HTTP fields.
 
-`audit_log_keys` is one row per log an event is in: `(log, event_id, occurred_at)`, where `log` is a node id (each node in `nodes`, each in `named_node_ids`, and `created_id`) or `user:` and a user id. A read is one index range on `(log, event_id DESC)`. The intent writes the chain's and the user's keys; the outcome adds the named nodes' and `created_id`'s. Partitioned with the events.
+When an event becomes final (via `ApplyOutcome`, single-write final `CreateIntent`, or `CreateServiceEvent`), the `SECURITY DEFINER` `audit_events_guard` trigger assigns `(finalized_xid, finalized_seq)` lock-free using `pg_current_xact_id()` and `nextval('export_seq')`. `audit_events_index_sync` then appends a slim pointer row to the unpartitioned `audit_export_index`. Export readers on `GET /internal/events` order by `(finalized_xid, finalized_seq)` where `finalized_xid < pg_snapshot_xmin(pg_current_snapshot())`, guaranteeing strict commit-visibility order across concurrent transactions without scanning monthly partitions or taking global advisory locks. The singleton `audit_export_state` tracks the database `timeline_id` and retention watermark (`pruned_through`, `pruned_xid`, `pruned_seq`).
 
-Partitions are kept from last month to two months ahead, checked at boot and hourly.
+`audit_log_keys` holds one row per log an event belongs to: `(log, event_id, occurred_at)`, where `log` is a node id (each node in `nodes`, each in `named_node_ids`, and `created_id`) or `user:` followed by a user id. Reads scan a single index range on `(log, event_id DESC)`. Intent writes insert the node chain's and user's keys; outcomes add `named_node_ids` and `created_id`. Partitioned alongside `audit_events`.
 
-Migrations are expand/contract rollback-safe (`audit migrate` exits `0` with a warning without re-granting if the DB is strictly ahead; pass `--strict` to fail closed; see [rolling upgrades](../guides/deploy.md#rolling-upgrades-and-rollbacks)).
+Partitions span from last month through two months ahead, maintained at boot and hourly.
 
-Append-only, except the one `pending` → final transition (which also stamps `(finalized_xid, finalized_seq)`) and the keys an outcome adds. Triggers enforce it. No API updates or deletes an event. Dropping expired whole monthly partitions via `audit prune` runs under the schema `Owner` role using `DETACH PARTITION CONCURRENTLY` and does not fire row delete triggers.
+Migrations are expand/contract and rollback-safe (`audit migrate` exits `0` with a warning without re-granting if the DB is strictly ahead; pass `--strict` to fail closed; see [rolling upgrades](../guides/deploy.md#rolling-upgrades-and-rollbacks)).
+
+Tables are append-only, except for the single `pending` → final transition (which also stamps `(finalized_xid, finalized_seq)`) and the keys added by an outcome. Database triggers enforce this, and no API updates or deletes events. Dropping expired monthly partitions via `audit prune` runs as the schema `Owner` role with `DETACH PARTITION CONCURRENTLY` and bypasses row delete triggers.
 
 ## Roles
 
@@ -23,11 +25,11 @@ Append-only, except the one `pending` → final transition (which also stamps `(
 | Owner | Owns schema `audit`. Runs migrations, owns `ensure_partitions`, and drops expired monthly partitions | `audit migrate`, `audit prune` |
 | Writer | `SELECT`, `INSERT`, column-limited `UPDATE` on `audit_events`, `SELECT`/`INSERT` on `audit_log_keys`, `USAGE`/`SELECT` on `export_seq`, and `EXECUTE` on `ensure_partitions(timestamptz)`. Nothing else: no `DELETE`, `TRUNCATE`, DDL, or ownership | `audit serve` |
 
-The deployment creates both login roles. `migrate` grants the role named by `WRITER_ROLE` exactly the writer's rights. `serve` refuses to boot if its role owns schema `audit`, or can delete from or truncate `audit_events` or `audit_log_keys`.
+The deployment creates both login roles. `migrate` grants the role named by `WRITER_ROLE` only the writer's rights. `serve` fails boot if its role owns schema `audit`, or can delete from or truncate `audit_events` or `audit_log_keys`.
 
-`ensure_partitions(timestamptz)` is `SECURITY DEFINER`, owned by the owner role, so the writer can add a month without DDL rights.
+`ensure_partitions(timestamptz)` is `SECURITY DEFINER` and owned by the owner role, allowing the writer to create new monthly partitions without DDL privileges.
 
-The trigger stops the writer. It doesn't stop the owner or a superuser. Neither credential is used at runtime.
+Triggers restrict the writer role, not the owner or a superuser; neither elevated credential is used at runtime.
 
 ## Pruning
 

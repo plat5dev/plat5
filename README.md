@@ -1,6 +1,6 @@
 # Plat5
 
-Open-source **platform runtime** for multi-tenant APIs. Plat5 sits in front of your services and owns authentication (multi-issuer `IDP_CONFIG_FILE` or single-issuer JWTs plus narrowed API keys), isolation boundaries, per-root security policies (IP allowlists, required IdP claims, key restrictions), access enforcement, tiered rate limits, lifecycle events, and two-tier tamper-resistant audit logs. Services stay plain HTTP: they receive verified node ids and the caller's member id, never an IdP credential or another root's id, and leave perimeter auth to the gateway.
+Open-source **platform runtime** for multi-tenant APIs. Plat5 sits in front of your services and owns authentication (multi-issuer `IDP_CONFIG_FILE` or single-issuer JWTs plus narrowed API keys), isolation boundaries, per-root security policies (IP allowlists, required IdP claims, key restrictions), access enforcement, tiered rate limits, lifecycle events, and two-tier tamper-resistant audit logs. Services stay plain HTTP: they receive verified node IDs and the caller's member ID — never an IdP credential or another root's ID — leaving perimeter auth to the gateway.
 
 Configure as much or as little hierarchy and authorization in Plat5 as fits your product:
 
@@ -9,7 +9,7 @@ Configure as much or as little hierarchy and authorization in Plat5 as fits your
 
 Point the gateway at any issuer of signed JWT access tokens ([`docs/reference/idp.md`](docs/reference/idp.md)), including Plat5 Auth if you run it separately.
 
-The model: [`docs/concepts/model.md`](docs/concepts/model.md).
+Conceptual model: [`docs/concepts/model.md`](docs/concepts/model.md).
 
 ## Get started
 
@@ -51,7 +51,7 @@ Full walkthrough (creating a project, calling the starter API, and inspecting au
 
 ## Telemetry
 
-Stdout JSON logs + `/metrics` always. OTLP opt-in via standard `OTEL_*` env vars. [`docs/reference/telemetry.md`](docs/reference/telemetry.md).
+Stdout JSON logs and `/metrics` are always enabled; OTLP export is opt-in via standard `OTEL_*` env vars ([`docs/reference/telemetry.md`](docs/reference/telemetry.md)).
 
 ## License
 

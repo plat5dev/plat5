@@ -1,6 +1,6 @@
 # Internal APIs
 
-Calls on each service's `INTERNAL_PORT`, never on the gateway: between Plat5's own services, and from the deployment's services to identity's lifecycle log and access evaluation. They take no token: internal ports are reachable only inside the deployment's network, never exposed outside it. Publishing one is giving away the deployment.
+Endpoints on each service's `INTERNAL_PORT`, never exposed through the gateway: used between Plat5 services and by your services for identity's lifecycle log and access evaluation. They require no token — keep internal ports strictly inside the deployment network. Exposing one gives away the deployment.
 
 ## Identity
 
@@ -44,7 +44,11 @@ POST /internal/admit
 3. **Root security policy & member.** For a personal `user_key` with `allow_tree_scope: false`, admit refuses access before touching any tree (`member_id: null`). Otherwise load the resolved root's security policy (`root_allowed_cidrs`, `allow_personal_keys`, `allow_member_keys`, `allow_service_account_keys`, `required_idp_claims`). For a personal `user_key` when `allow_personal_keys` is `false`, a human `member_key` when `allow_member_keys` is `false`, a `service_account_key` when `allow_service_account_keys` is `false`, or a JWT whose forwarded `idp.claims` fail `required_idp_claims`, admit refuses access in this tree (`member_id: null`, empty `nodes` and `permissions`). Otherwise find the caller's active, unsuspended member in the chain's tree (for a `member_key` or `service_account_key`, specifically that key's `member_id` in that root; for a `user_key`, checking `allowed_roots`).
 4. **Permissions & roles.** Whenever `roles` is configured, `roles` contains the member's sorted, deduplicated predefined role slugs held on the chain (direct bindings, group bindings, and transitive `includes`). Without `authorizer`, `permissions` is the union of those roles' permissions (plus custom roles when `custom_roles` is enabled, [`concepts/access.md`](../../concepts/access.md#resolution)). When `authorizer` is configured, `permissions` is empty and the gateway consults the external PDP (passing `roles` at `authorizer.roles_property` when `roles` is also configured; only short-circuiting empty `roles` to deny when `authorizer.require_roles: true` is opted in). `member_type` is `"user"` or `"service_account"` (`null` when not admitted as a member). The gateway intersects route permissions with `credential_permissions` identically across all configurations (`*` is never a wildcard on credential permissions). `rate_limit_tier` is the resolved root's tier on kind routes or the user's tier on user routes (`null` when unset). `expires_at` is the earliest RFC 3339 UTC expiration among the key and the counting bindings (`null` when none expire), used by the gateway to cap its admit cache TTL.
 
-An empty `chain` is a user route: `nodes`, `member_id` and `permissions` are empty, and `rate_limit_tier` is the user's `rate_limit_tier` (`null` when unset). For an un-narrowed user credential (unscoped JWT or unrestricted `user_key` with `allow_user_scope: true`, `allow_tree_scope: true`, and empty `allowed_roots`), `user_id` is the user's and `allowed_roots` is `null`. A valid service account, `member_key`, or personal `user_key` with `allow_user_scope: false` always answers `valid: true` with `user_id: null`, and the gateway refuses it with **403** on user routes. A personal `user_key` narrowed by `allowed_permissions`, `allowed_roots`, or `allow_tree_scope: false` (with `allow_user_scope: true`), or a JWT carrying the configured scope claim, answers `user_id: null` unless `allow_scoped_user: true` is sent (so older gateways stay fail-closed during rolling upgrades); with `allow_scoped_user: true`, admit returns `user_id`, `credential_permissions`, and `allowed_roots` (`[]` when `allow_tree_scope: false`, the root IDs when `allowed_roots` is non-empty, or `null` when unrestricted). The gateway forwards `X-Plat5-Allowed-Roots` and `X-Plat5-Credential-Permissions` strictly to built-in `identity`, and allows narrowed credentials only on `user` routes that declare a matching permission (refusing un-permissioned `user` routes with **403**). Routes with per-method `require_jwt: true` (valid on both `kind` and `user` scopes) additionally require `jwt_authenticated: true` and `credential_permissions: null` (interactive unscoped JWT only; any API key or scoped JWT is refused with **403**). On a tree route `user_id` and `allowed_roots` are always `null`.
+An empty `chain` is a user route: `nodes`, `member_id`, and `permissions` are empty, and `rate_limit_tier` is the user's `rate_limit_tier` (`null` when unset). For an un-narrowed user credential (unscoped JWT or unrestricted `user_key` with `allow_user_scope: true`, `allow_tree_scope: true`, and empty `allowed_roots`), `user_id` is the user's id and `allowed_roots` is `null`. A valid service account, `member_key`, or personal `user_key` with `allow_user_scope: false` always returns `valid: true` with `user_id: null`, which the gateway rejects with **403** on user routes.
+
+A personal `user_key` narrowed by `allowed_permissions`, `allowed_roots`, or `allow_tree_scope: false` (with `allow_user_scope: true`), or a JWT carrying the configured scope claim, returns `user_id: null` unless `allow_scoped_user: true` is sent (keeping older gateways fail-closed during rolling upgrades). With `allow_scoped_user: true`, admit returns `user_id`, `credential_permissions`, and `allowed_roots` (`[]` when `allow_tree_scope: false`, the root IDs when `allowed_roots` is non-empty, or `null` when unrestricted). The gateway forwards `X-Plat5-Allowed-Roots` and `X-Plat5-Credential-Permissions` only to built-in `identity`, and permits narrowed credentials only on `user` routes declaring a matching permission (rejecting un-permissioned `user` routes with **403**).
+
+Routes with per-method `require_jwt: true` (valid on both `kind` and `user` scopes) also require `jwt_authenticated: true` and `credential_permissions: null` (interactive unscoped JWT only; any API key or scoped JWT returns **403**). On a tree route, `user_id` and `allowed_roots` are always `null`.
 
 Every field is in every answer, so the gateway never sees a missing one. With `valid: false`, `key_id`, `key_type`, `member_id`, `user_id`, `credential_permissions`, and `allowed_roots` are `null`, `jwt_authenticated` is `false`, and `allowed_cidrs`, `root_allowed_cidrs`, `nodes`, and `permissions` are empty. `key_type` is `"user_key"`, `"member_key"`, or `"service_account_key"` for a key, `null` for a JWT. `credential_permissions` is the credential's permission allowlist when narrowed by key `allowed_permissions` or JWT `scope_claim` (`null` when unscoped). `invalidation_cursor` is the commit-ordered head of identity's invalidation log as of this read, and `config_revision` is the control-plane revision identity used to resolve permissions.
 
@@ -91,7 +95,7 @@ GET /internal/admit-invalidations?after=9b3c…:1042:41&config_revision=7
 
 - Without `after`: answers immediately with `head`, `config_revision`, `reset: false`, and empty `events` (initial sync).
 - With `after` (and optional `config_revision`): waits up to 25 seconds until either an invalidation past `after` commits or identity's `config_revision` differs from the caller's. Nothing in that time is **204**.
-- Reads stay off traces and request metrics, like health checks. Postgres unavailable: **503**.
+- Excluded from traces and request metrics, like health checks. Postgres unavailable: **503**.
 
 ### Plan counts
 
@@ -101,7 +105,7 @@ POST /internal/plan
 → { "kinds": { "folder": { "nodes": 5, "sample": ["01jbx…"] } } }
 ```
 
-The control plane calls it on a dry run and again on the apply, only when the plan removes a kind or changes a kind's parent ([`concepts/config.md`](../../concepts/config.md#blocked-changes)). A plan that does neither never calls identity. `nodes` counts the kind's live and deleted nodes, purged never. `sample` is up to five of the counted nodes' ids, live ones first, in id order. Every kind in the request has an entry, zeros included. All counts come from one snapshot. A body identity can't read (a kind name empty) is **422**.
+The control plane calls it on dry runs and applies only when the plan removes a kind or changes a kind's parent ([`concepts/config.md`](../../concepts/config.md#blocked-changes)). A plan that does neither never calls identity. `nodes` counts live and deleted nodes of each kind (never purged). `sample` returns up to five counted node ids, live first, in id order. Every requested kind has an entry, including zeros. All counts come from one snapshot. An invalid body (such as an empty kind name) returns **422**.
 
 ### Lifecycle events
 
@@ -140,13 +144,13 @@ A field an event doesn't carry is absent, not `null`. A node or member event nev
 
 A **422** is `VALIDATION_ERROR` in the [error envelope](../standards.md#error-responses), naming the param. A **409** `CURSOR_AHEAD` carries `details.reason` (`ahead` or `timeline_mismatch` with `details.timeline`; [standards](../standards.md#standard-codes)).
 
-`events` are in ascending commit-visibility order (`(txid, id)`). Treat `id` as an opaque cursor string: never parse or do arithmetic on it. `has_more` is `true` when more events matching `types` follow the last one in `events`; ask again at once with its `id` as `after`.
+`events` are in ascending commit-visibility order (`(txid, id)`). Treat `id` as an opaque cursor string: never parse or modify it. `has_more` is `true` when more matching events follow the last item in `events`; poll again immediately with its `id` as `after`.
 
-With or without `after`, a read with nothing to answer waits until an event past `after` (or any event, without one) that matches `types` exists, for up to 25 seconds. Nothing in that time is **204**, and the reader asks again with the same `after`. So a **200** always has at least one event, and a reader needs no pacing of its own: after a 200 or a 204 it asks again at once. An event reaches waiting readers on every identity replica within about a second.
+With or without `after`, a read with no matching events waits up to 25 seconds for one to commit. If none arrives, it returns **204** and the reader polls again with the same `after`. Every **200** contains at least one event, so readers need no backoff of their own — poll again immediately after a **200** or **204**. Committed events reach waiting readers on every identity replica within about a second.
 
-An `after` past the newest event (`details.reason: "ahead"`) or carrying a mismatched database `timeline_id` (`details.reason: "timeline_mismatch"`, e.g. after a PITR restore) returns **409** `CURSOR_AHEAD` at once. The reader resets its cursor and starts over from the log's first event ([lifecycle](../../concepts/lifecycle.md#following-the-log)).
+An `after` cursor past the newest event (`details.reason: "ahead"`) or carrying a mismatched database `timeline_id` (`details.reason: "timeline_mismatch"`, e.g. after a PITR restore) returns **409** `CURSOR_AHEAD` immediately. The reader resets its cursor and replays from the first event ([lifecycle](../../concepts/lifecycle.md#following-the-log)).
 
-Reads stay off traces and request metrics, like health checks. A 5xx is still logged. Postgres unavailable: **503** `SERVICE_UNAVAILABLE`.
+Excluded from traces and request metrics, like health checks (5xx responses are still logged). Postgres unavailable: **503** `SERVICE_UNAVAILABLE`.
 
 ### Access evaluation
 
@@ -260,7 +264,7 @@ POST /access/v1/search/resource
 | A body identity can't read: not sent as `application/json`, or not a JSON object; a `subject`, `resource` or `action` missing, after defaults; a `subject.type` other than `member`; an id that isn't a lowercase ULID; an empty `resource.type` or `action.name`; a field of the wrong type; an unknown `evaluations_semantic`; more than 100 items; or invalid `scope.node_id`, `page.limit` (outside 1–1000) or `page.token` | **400** `INVALID_REQUEST`, in the [error envelope](../standards.md#error-responses). `message` says which field, with its path (`evaluations[2].subject.id`) |
 | Postgres or external authorizer unavailable | **503** `SERVICE_UNAVAILABLE`. No decision: the caller acts as if it were `false`, and retries later |
 
-AuthZEN gives an error status and a message string, with no shape for the body; the message is the envelope's `message`. An `X-Request-ID` on the request comes back on the response, as AuthZEN asks.
+AuthZEN specifies an error status and message without a body schema; Plat5 returns its standard error envelope with the detail in `message`, and echoes `X-Request-ID` on the response.
 
 ## Control plane feeds
 
@@ -274,7 +278,7 @@ On `INTERNAL_PORT`. Each is one read, at one head, in one Postgres snapshot. Eac
 
 ### Service route manifest (`GET /internal/routes`)
 
-Both `identity` and `audit` expose `GET /internal/routes` on their `INTERNAL_PORT` (off traces/metrics, matching health probes) so other front doors can auto-discover their service API routes without hand-maintained route lists:
+Both `identity` and `audit` expose `GET /internal/routes` on `INTERNAL_PORT` (excluded from traces and metrics, matching health probes) so other front doors can auto-discover their service API routes without maintaining manual route lists:
 
 ```json
 {
@@ -306,9 +310,9 @@ GET /internal/gateway?after=42&replica=gw-1&loaded=42&refused=43&reason=…
 GET /internal/identity?after=42&replica=id-1&loaded=42
 ```
 
-`replica` is the replica's id (`service.instance.id` from `OTEL_RESOURCE_ATTRIBUTES`, else the hostname), `loaded` the revision it serves (`0` before its first), and `refused` and `reason`, sent while the newest revision it was served is one it refused, why. The control plane keeps the latest report per `(reader, replica)` for [`GET /status`](control-plane.md#reader-status).
+`replica` is the replica's id (`service.instance.id` from `OTEL_RESOURCE_ATTRIBUTES`, falling back to hostname), `loaded` is the active revision (`0` before first load), and `refused` + `reason` report the latest revision the replica rejected and why. The control plane keeps the latest report per `(reader, replica)` for [`GET /status`](control-plane.md#reader-status).
 
-Feed reads stay off traces and request metrics, like health checks. A 5xx is still logged. Each control-plane process polls the head in Postgres every second, so an apply through any replica reaches readers of every replica within about a second.
+Excluded from traces and request metrics, like health checks (5xx responses are still logged). Each control-plane replica polls Postgres every second, so an apply through any replica reaches readers within about a second.
 
 How readers boot and keep state: [config](../../concepts/config.md#how-a-change-reaches-readers).
 
@@ -379,7 +383,7 @@ A gateway refusal after admit (a permission **403**, a **400** on a param, a **5
 
 ### Export
 
-Deployment-wide long-polled cursor feed of finalized audit events in strictly monotonic commit order, for external SIEM shipping and WORM archival (`GET {AUDIT_URL}/internal/events`). Follows the same long-poll contract as identity's [lifecycle events](#lifecycle-events) (off traces and request metrics; only a 5xx is logged).
+Deployment-wide long-polled cursor feed of finalized audit events in strictly monotonic commit order, for external SIEM shipping and WORM archival (`GET {AUDIT_URL}/internal/events`). Follows the same long-poll contract as identity's [lifecycle events](#lifecycle-events) (excluded from traces and request metrics; 5xx responses are logged).
 
 ```
 GET /internal/events?after=7a4f…:2010:40&limit=100

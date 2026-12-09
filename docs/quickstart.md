@@ -14,13 +14,13 @@ Run Plat5 with a starter API and both consoles on your laptop, create a project,
 
    macOS and Linux. On Windows, run it in WSL2.
 
-2. **Create your app.** Run the interactive wizard to start a new project (choosing integrations and starter templates) or copy a standalone example (`tasks-saas`, `topaz-documents`, `enterprise-sso`). To try the full Tasks SaaS demo with API and both consoles right away, pass `--example tasks-saas`:
+2. **Create your app.** Start from the `tasks-saas` example to run the starter API and both consoles right away:
 
    ```bash
    plat5 init my-app --example tasks-saas -y
    ```
 
-   Or run `plat5 init my-app` with no flags for the interactive wizard, or `plat5 init my-app -y` for bare Plat5 with the default `organization → project` starting `plat5.yml`. Keep the default modules (`auth`, `observability`, `operator`).
+   For other setups, run `plat5 init my-app` for the interactive wizard, `plat5 init my-app -y` for bare Plat5 with the default `organization → project` `plat5.yml`, or pass `--example topaz-documents` or `--example enterprise-sso`. Keep the default modules (`auth`, `observability`, `operator`).
 
 3. **Start it.** The first start downloads the images, which takes a few minutes.
 
@@ -51,9 +51,9 @@ Run Plat5 with a starter API and both consoles on your laptop, create a project,
    Open http://localhost:3001 and sign in as dev@example.com / password.
    ```
 
-   *(A "tree" in Plat5 is one root organization and everything under it.)* `plat5 status` prints this summary again.
+   *(A "tree" in Plat5 is one root node and everything under it.)* Run `plat5 status` anytime to print this summary again.
 
-4. **Create a project.** Use the personal key from the summary. Projects are Plat5's: the starter's `plat5.yml` declares them, and Plat5 serves the routes.
+4. **Create a project.** Use the personal key from the summary. The starter's `plat5.yml` declares `project` as a kind, so Plat5 serves the route:
 
    ```bash
    KEY=plat5-uk-1-…  # the personal key
@@ -62,9 +62,9 @@ Run Plat5 with a starter API and both consoles on your laptop, create a project,
      -d '{"display_name":"Web"}'
    ```
 
-   Its slug is `web`, from the name. You reach it as the organization's admin: the starter doesn't give a project's creator a role of its own.
+   Its slug is `web`, derived from `display_name`. You reach it through your organization role—the starter doesn't assign a separate project role to the creator.
 
-5. **Call your API inside it.** The request says `/orgs/dev/projects/web/tasks`. Your API receives `/projects/<the project's id>/tasks`, with your member id in `X-Plat5-Member-Id`: Plat5 found the project, checked your role there, and filled in the id.
+5. **Call your API inside it.** Send requests to `/orgs/dev/projects/web/tasks`. Plat5 resolves the project, checks your role, and forwards `/projects/<project_id>/tasks` with your member id in `X-Plat5-Member-Id`:
 
    ```bash
    curl -s -X POST http://localhost:5400/orgs/dev/projects/web/tasks \
@@ -74,7 +74,7 @@ Run Plat5 with a starter API and both consoles on your laptop, create a project,
    curl -s http://localhost:5400/orgs/dev/projects/web/tasks -H "Authorization: Bearer $KEY"
    ```
 
-6. **Read the audit log.** The project and the task you just created are in it. Your API didn't write a line of audit code.
+6. **Read the audit log.** Both the project and the task you created are already recorded—your API wrote no audit code.
 
    ```bash
    curl -s http://localhost:5400/orgs/dev/audit-events -H "Authorization: Bearer $KEY"
@@ -82,20 +82,20 @@ Run Plat5 with a starter API and both consoles on your laptop, create a project,
 
 7. **Look around.**
 
-   - **The customer console** at `http://localhost:3001`. Sign in as `dev@example.com` / `password`: the same user, the Dev organization, and your project. Invite members, give them a role on the organization or on one project, and mint keys.
-   - **Grafana** at `http://localhost:5403`. Find the trace for your request, from the gateway into your API, beside the logs of every container.
-   - **The admin console** at `http://localhost:5412`. Sign in as `operator@example.com` / `password`: the operator side, where your team reaches every organization and project, with its own audit log of what operators did.
+   - **Customer console** at `http://localhost:3001`. Sign in as `dev@example.com` / `password` to see the Dev organization and your project, invite members, assign roles at the org or project level, and mint keys.
+   - **Grafana** at `http://localhost:5403`. Inspect the trace from the gateway into your API alongside container logs.
+   - **Admin console** at `http://localhost:5412`. Sign in as `operator@example.com` / `password` to reach every organization and project from the operator side, with its own audit log.
 
 ## What just happened
 
-- Your API never saw a credential or validated a JWT. Plat5 checked the key, resolved `/orgs/dev/projects/web` to node ULIDs, checked your role there, applied the rate limit, recorded the request in the audit log, and forwarded `/projects/<project_id>/tasks` with `X-Plat5-Member-Id`. Your API scoped its SQL query to `project_id` and returned the tasks.
-- One credential reaches every organization its user is in. The path says which one, and the gateway checks the caller's access there. Someone without a role on the project, or on the organization above it, gets a **403** that doesn't say whether it exists.
-- `plat5.yml` declares your kinds, roles, and built-in `identity: true` / `audit: true` routes; `services/api.yml` declares your API's routes and required permissions. Edit either, then run `plat5 plan` to review the diff and `plat5 apply` to roll it out live.
+- Your API never saw a credential or validated a JWT. Plat5 checked the key, resolved `/orgs/dev/projects/web` to node ULIDs, verified your role, applied rate limits, recorded the audit event, and forwarded `/projects/<project_id>/tasks` with `X-Plat5-Member-Id`. Your API scoped its SQL query to `project_id` and returned the tasks.
+- One credential reaches every organization its user belongs to. The path selects the node, and the gateway checks access there. A caller without a role on the project or its parent organization gets a **403** that does not reveal whether the node exists.
+- `plat5.yml` declares your kinds, roles, and built-in `identity: true` / `audit: true` routes; `services/api.yml` declares your API's routes and required permissions. Edit either, run `plat5 plan` to review the diff, and `plat5 apply` to roll it out live.
 
 ## Next
 
-- `plat5 stop` stops everything. Your data is kept for next time.
-- To run the API on your machine with your debugger: `plat5 start -x app`, then run it the way the starter's README says.
+- `plat5 stop` stops everything and keeps your data.
+- To run the API locally with a debugger: `plat5 start -x app`, then follow the starter's README.
 - [Write a service](./guides/write-a-service.md) to add your own routes.
-- [The model](./concepts/model.md) explains organizations, projects, and the rest as levels you declare, and [access](./concepts/access.md) explains how a request is decided.
-- Explore the playbooks for [Enterprise B2B SaaS](./playbooks/enterprise-b2b.md), [Record-level auth with Topaz](./playbooks/record-level-auth-topaz.md), and [Public portals & subdomains](./playbooks/public-and-subdomain-saas.md).
+- [The model](./concepts/model.md) covers declared kinds and trees; [access](./concepts/access.md) covers how requests are decided.
+- Read the playbooks for [Enterprise B2B SaaS](./playbooks/enterprise-b2b.md), [Record-level auth with Topaz](./playbooks/record-level-auth-topaz.md), and [Public portals & subdomains](./playbooks/public-and-subdomain-saas.md).

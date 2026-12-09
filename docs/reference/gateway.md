@@ -13,7 +13,7 @@ The Plat5 gateway (`services/gateway/`). How it decides a request: [access](../c
 
 ## Credentials
 
-Every credential is `Authorization: Bearer`. Three dot-separated segments is a JWT, verified locally against JWKS; a JWT that fails is **401** without an identity call. Anything else is sent to admit as a key, as presented: the gateway doesn't know the key format.
+Every credential arrives in `Authorization: Bearer`. Three dot-separated segments are treated as a JWT and verified locally against JWKS; a failing JWT returns **401** without calling identity. Anything else is forwarded to admit verbatim as a key — the gateway does not parse key formats.
 
 ## Admit
 
@@ -46,9 +46,9 @@ In-process per replica, backed by identity's invalidation feed (`GET {IDENTITY_I
 Routes, kinds, rate limits and defaults come from the control plane (`CONTROL_PLANE_URL`, required to boot). The gateway reads `GET {CONTROL_PLANE_URL}/internal/gateway`.
 
 - **Boot.** Binds `/health/live`, `/health/ready`, and `/metrics` on `INTERNAL_PORT` right away and loads the first snapshot in the background (`/health/ready` returns **503** with `checks.config_ready: false`, and public routes answer **503**, until the first snapshot arrives).
-- **Running.** Long-polls with `?after={revision}` and swaps them whole on each change.
+- **Running.** Long-polls with `?after={revision}` and swaps the entire snapshot on each change.
 - **Control plane down.** Keeps serving the last snapshot.
-- **Invalid snapshot.** Refused whole: keeps the current snapshot, logs an error, counts it, and reports the revision and reason on its next poll.
+- **Invalid snapshot.** Rejected whole: keeps the current snapshot, logs an error, increments the counter, and reports the revision and reason on the next poll.
 - **Reporting.** Every long poll carries the replica id and loaded revision ([feeds](api/internal.md#control-plane-feeds)).
 
 ## Rate limits
@@ -75,13 +75,13 @@ Controlled by `AUDIT_MODE` (`sync`, `async`, or `off`, default `sync`). In `sync
 
 What an audit event records as `ip`, and what `public` routes and the failed-auth limiter key on.
 
-The TCP peer, unless the peer is in `TRUSTED_PROXIES` (comma-separated addresses and CIDRs). Then `X-Forwarded-For` is walked from the right, past trusted proxies, and the first address that isn't one is the client. Nothing left of an untrusted hop is read. An entry that isn't an address stops the walk at the last trusted proxy.
+Defaults to the TCP peer address. When the peer matches `TRUSTED_PROXIES` (comma-separated IPs and CIDRs), the gateway walks `X-Forwarded-For` from right to left past trusted proxies and takes the first untrusted address as the client IP. Anything left of an untrusted hop is ignored; a malformed entry stops the walk at the last trusted proxy.
 
-`TRUSTED_PROXIES` empty (the default): `X-Forwarded-For` is ignored.
+When `TRUSTED_PROXIES` is empty (the default), `X-Forwarded-For` is ignored.
 
 ## Paths
 
-A param value of `.` or `..`, or one holding `/`, `?` or `#` once decoded, is **400**: it would change the path the upstream sees. The query string is forwarded as sent.
+A decoded path param equal to `.` or `..`, or containing `/`, `?`, or `#`, returns **400** so it cannot alter the upstream path. Query strings are forwarded verbatim.
 
 ## Request bodies
 
@@ -121,7 +121,7 @@ Each `allowed` runs the gateway's own route match, admit (using the admit cache)
 
 - **Credential.** Missing, malformed, or locally refused JWT → **401**. Any admit answering `valid: false` makes the whole call **401** (counted once by the failed-auth limiter when enabled). A batch that needs no admit (all `public` or unmatched) never calls identity.
 - **Rate limit.** When rate limiting is enabled and `defaults.rate_limit` is set, counted once per call against `defaults.rate_limit` per admitted credential (or by client IP when the batch needs no admit), with `X-RateLimit-*` on 200 and 429.
-- **Not audited**, and nothing is forwarded. A new user's first check that hits admit creates them, like any first request.
+- **Not audited**, and nothing is forwarded. A new user's first check that reaches admit provisions the user, like any first request.
 - **Validation & batch caps.** Bad JSON, `checks` outside 1–100, or bad `method`/`path` → **422** `VALIDATION_ERROR`. Two anti-amplification batch caps also return **422** `VALIDATION_ERROR`: expanding a batch into more than `MAX_BATCH_EVALUATIONS` (`100`) external authorizer evaluations (e.g. via multi-action routes), or exceeding `MAX_UNCACHED_NOT_ADMITTED` (`10`) uncached `NotAdmitted` lookups in a single call (counted once against the failed-auth IP limiter when enabled, which returns **429** `RATE_LIMITED` if the IP limit is exceeded). Body over 256 KiB → **413** `PAYLOAD_TOO_LARGE`. Other methods on `/access/routes` → **404**.
 
 ## TLS termination and upstream Host
@@ -135,7 +135,7 @@ TLS terminates at the edge or load balancer, not the gateway. Services behind th
 
 ## Outbound authorizer
 
-When top-level `authorizer` is configured (standalone or combined with Plat5-stored `roles`; [`plat5.yml` authorizer](config/plat5-yml.md#authorizer)), every permission-gated kind route consults that external OpenID AuthZEN 1.0 PDP (using the route's `resource: { type, id }` template when set, or the route's target node). Decisions fail closed (**503** on timeout/error), respect credential scope narrowing, and batch into one `/access/v1/evaluations` call during `POST /access/routes`. `AUTHORIZER_CACHE_TTL` and `AUTHORIZER_NEGATIVE_CACHE_TTL` control response caching (`0s` by default for immediate consistency).
+When top-level `authorizer` is configured (standalone or combined with Plat5-stored `roles`; [`plat5.yml` authorizer](config/plat5-yml.md#authorizer)), every permission-gated kind route consults that external OpenID AuthZEN 1.0 PDP (using the route's `resource: { type, id }` template when set, or the route's target node). Decisions fail closed (**503** on timeout/error), respect credential permission narrowing, and batch into one `/access/v1/evaluations` call during `POST /access/routes`. `AUTHORIZER_CACHE_TTL` and `AUTHORIZER_NEGATIVE_CACHE_TTL` control response caching (`0s` by default for immediate consistency).
 
 ## CORS
 
@@ -158,11 +158,17 @@ On public proxy responses (errors included, not `/health` or `/metrics`), each a
 
 ## JWKS
 
-Configured via multi-issuer `IDP_CONFIG_FILE` or single-issuer `AUTH_*` shorthand (mutually exclusive; [`reference/idp.md`](idp.md)). For each issuer, `jwks_uri` / `AUTH_JWKS_URI` is optional: when omitted, the gateway discovers `jwks_uri` from `{issuer}/.well-known/openid-configuration`, falling back to `{issuer}/.well-known/oauth-authorization-server`. Set an explicit `jwks_uri` when the issuer doesn't serve discovery metadata or when the gateway reaches JWKS over a container-internal URL that differs from `issuer`. An empty cache retries every 2s until loaded; a loaded cache refreshes every 15 minutes (clamped to `JWKS_MAX_STALE_TTL / 2`, minimum 2s, when `JWKS_MAX_STALE_TTL` is short) and on demand on an unknown `kid`, with a 30s cooldown. `JWKS_MAX_STALE_TTL` (default `24h`, minimum `1s`) bounds how long cached JWKS remain trusted when an issuer's JWKS endpoint is unreachable: once exceeded, cached keys expire (JWT requests attempt an on-demand refresh and fail closed with **503** if unreachable), `checks.jwks_ready` turns `false`, and `/health/ready` returns **503** until the JWKS refresh succeeds. Tokens must use an allowed asymmetric algorithm (`RS256/384/512`, `PS256/384/512`, `ES256/384`, `EdDSA`), carry valid `exp`, `nbf` (if present), and `iss` claims (60s clock-skew leeway), and match an explicit configured audience (wildcard `*` is forbidden).
+Configured via multi-issuer `IDP_CONFIG_FILE` or single-issuer `AUTH_*` shorthand (mutually exclusive; [`reference/idp.md`](idp.md)). For each issuer, `jwks_uri` / `AUTH_JWKS_URI` is optional: when omitted, the gateway discovers it from `{issuer}/.well-known/openid-configuration`, falling back to `{issuer}/.well-known/oauth-authorization-server`. Set an explicit `jwks_uri` when the issuer serves no discovery metadata or when JWKS is reached over a container-internal URL that differs from `issuer`.
+
+An empty cache retries every 2s until loaded. A loaded cache refreshes every 15 minutes (clamped to `JWKS_MAX_STALE_TTL / 2`, minimum 2s) and on demand for an unknown `kid` (30s cooldown). `JWKS_MAX_STALE_TTL` (default `24h`, minimum `1s`) bounds how long cached JWKS stay trusted during an issuer outage: once exceeded, cached keys expire (JWT requests trigger an on-demand refresh and fail closed with **503** if unreachable), `checks.jwks_ready` turns `false`, and `/health/ready` returns **503** until refresh succeeds.
+
+Tokens must use an allowed asymmetric algorithm (`RS256/384/512`, `PS256/384/512`, `ES256/384`, `EdDSA`), carry valid `exp`, `nbf` (if present), and `iss` claims (60s clock-skew leeway), and match an explicit configured audience (wildcard `*` is forbidden).
 
 ## Boot and ready
 
-The gateway binds its internal health/metrics port immediately at boot so orchestrators can probe `/health/live` (**200**) while it waits for its first control-plane snapshot and JWKS. `/health/ready` is **200** when both `checks.config_ready` and `checks.jwks_ready` are `true`, otherwise **503** (and public requests before the first snapshot return **503**). `checks.jwks_ready` requires every configured issuer to hold a JWKS refreshed within `JWKS_MAX_STALE_TTL` (default `24h`), so an IdP JWKS outage lasting longer than `JWKS_MAX_STALE_TTL` fails `/health/ready` with **503** until refreshed. The JSON body still reports `checks.valkey_ready` for visibility when `RATE_LIMIT_ENABLED=true`, but a Valkey outage does not fail readiness (rate limiting fails open). The control plane and audit aren't part of ready after initial load: while the control plane is down, the gateway serves its last snapshot; while audit is down, audited routes return **503** in `sync` mode (or queue in `async` mode) and unaudited routes keep working.
+The gateway binds its internal health/metrics port immediately at boot so orchestrators can probe `/health/live` (**200**) while it loads its first control-plane snapshot and JWKS. `/health/ready` returns **200** when both `checks.config_ready` and `checks.jwks_ready` are `true`, and **503** otherwise (public requests before the first snapshot also return **503**). `checks.jwks_ready` requires every configured issuer to have a JWKS refreshed within `JWKS_MAX_STALE_TTL` (default `24h`), so a longer IdP outage fails `/health/ready` with **503** until refreshed.
+
+When `RATE_LIMIT_ENABLED=true`, `/health/ready` reports `checks.valkey_ready` for visibility, but a Valkey outage never fails readiness (rate limiting fails open). After initial load, control-plane and audit outages do not affect readiness: the gateway serves its last snapshot while the control plane is down; while audit is down, audited routes return **503** in `sync` mode (or queue in `async` mode) and unaudited routes keep serving.
 
 ## Errors
 

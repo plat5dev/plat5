@@ -40,7 +40,7 @@ Invalid values for `OTEL_*` variables fail boot with an error naming the variabl
 
 ## For your services (opt-in)
 
-The gateway sets `X-Request-ID` and `traceparent` on every forwarded request. Your services can follow two lightweight conventions to get end-to-end observability across the gateway and your code:
+The gateway sets `X-Request-ID` and `traceparent` on every forwarded request. Follow two conventions in your services for end-to-end observability across the gateway and your handlers:
 
 - **Log `X-Request-ID` as `request_id`** → tie a single request together across gateway logs, audit events, error responses, and your service logs.
 - **Read and propagate `traceparent`** (via any OpenTelemetry SDK) → see a single distributed trace from the edge through the gateway and into your handlers and databases.

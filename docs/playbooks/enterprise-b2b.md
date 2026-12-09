@@ -1,12 +1,12 @@
 # Playbook: Enterprise B2B SaaS
 
-A complete configuration pattern for multi-tenant B2B products moving upmarket: `organization → project → environment`, customer-defined custom roles, per-org SSO/MFA and IP guardrails, scoped keys, reversible member suspension, JIT bindings, and plan-tiered rate limits.
+A configuration pattern for multi-tenant B2B products moving upmarket: `organization → project → environment`, customer-defined custom roles, per-org SSO/MFA and IP guardrails, narrowed keys, reversible member suspension, JIT bindings, and plan-tiered rate limits.
 
-Every control lives in Plat5's config and identity API — backend services stay SDK-free for perimeter auth, tenancy, and policy.
+Every control lives in Plat5's config and identity API—backend services stay SDK-free for perimeter auth, tenancy, and policy.
 
 ## 1. Gateway environment
 
-Forward the JWT claims your IdP puts on SSO/MFA sessions and scoped OAuth tokens ([env](../reference/env.md#gateway), or configure multiple issuers in `IDP_CONFIG_FILE`, [idp](../reference/idp.md)):
+Forward the JWT claims your IdP puts on SSO/MFA sessions and narrowed OAuth tokens ([env](../reference/env.md#gateway), or configure multiple issuers in `IDP_CONFIG_FILE`, [idp](../reference/idp.md)):
 
 ```bash
 AUTH_ISSUER=https://idp.example.com
@@ -125,7 +125,7 @@ PATCH /orgs/acme/security-policy
 }
 ```
 
-- Both personal API keys (`allow_personal_keys: false`, `-uk-1-`) and org-scoped human member keys (`allow_member_keys: false`, `-mk-1-`, which defaults to `true`) are immediately rejected in `acme`, ensuring human callers must present an SSO/MFA JWT because `required_idp_claims` evaluates JWTs only (while org-owned service-account keys `-sa-1-` remain allowed unless `allow_service_account_keys` is also set to `false`).
+- Setting `allow_personal_keys: false` (`-uk-1-`) and `allow_member_keys: false` (`-mk-1-`, default `true`) immediately blocks human API keys in `acme`. Because `required_idp_claims` evaluates JWTs only, this ensures human callers must present an SSO/MFA JWT; service-account keys (`-sa-1-`) remain allowed unless `allow_service_account_keys` is also set to `false`.
 - Any JWT whose `idp_connection` isn't `okta-acme` or whose `amr` doesn't match is refused with **403** in `acme`, while still working normally in other orgs.
 - Requests from outside `allowed_cidrs` are refused at the gateway with **403**.
 
@@ -183,7 +183,7 @@ POST /user/keys
 }
 ```
 
-Creating, updating, or revoking user and member keys requires an interactive unscoped JWT (`require_jwt: true`), so an existing API key cannot mint new keys. Narrowed personal keys cannot call user routes (**403**) and can never exceed the intersection of the member's bindings and `allowed_permissions`.
+Creating, updating, or revoking user and member keys requires an interactive un-narrowed JWT (`require_jwt: true`), so an existing API key cannot mint new keys. Narrowed personal keys cannot call user routes (**403**) and never exceed the intersection of the member's bindings and `allowed_permissions`.
 
 ### Set an org's rate-limit tier
 

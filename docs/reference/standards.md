@@ -1,6 +1,6 @@
 # Runtime standards
 
-Shared HTTP conventions used by Plat5's runtime services (`gateway`, `control-plane`, `identity`, `audit`): error envelopes, list pagination and opaque event cursors, and health probes. Your services can adopt the error envelope and list pagination patterns to give clients one uniform contract across every route.
+Shared HTTP conventions used by Plat5's runtime services (`gateway`, `control-plane`, `identity`, `audit`): error envelopes, list pagination and opaque event cursors, and health probes. Your services can adopt the error envelope and list pagination patterns to give clients a uniform contract across every route.
 
 ## Error responses
 
@@ -49,7 +49,7 @@ Plat5's runtime services return errors in one JSON envelope. Your services can f
 | `INTERNAL_ERROR` | 500 | `api_error` | `null` |
 | `SERVICE_UNAVAILABLE` | 502 / 503 | `api_error` | `null` |
 
-Domain-specific `409` codes returned by individual Plat5 APIs are documented with those endpoints (such as `PLAN_STALE` on the control plane, `INVITE_NOT_REDEEMABLE` / `NODE_PURGED` / `PARENT_DELETED` / `GRACE_EXPIRED` / `SLUG_NOT_RELEASABLE` / `KEY_REVOKED` / `LAST_IDP_LINK` on identity). Your services are free to define their own `code` strings.
+Domain-specific `409` codes returned by individual Plat5 APIs are documented with those endpoints (such as `PLAN_STALE` on the control plane, `INVITE_NOT_REDEEMABLE` / `NODE_PURGED` / `PARENT_DELETED` / `GRACE_EXPIRED` / `SLUG_NOT_RELEASABLE` / `KEY_REVOKED` / `LAST_IDP_LINK` on identity). Your services can define their own `code` values.
 
 On internal event feeds (identity's lifecycle log and audit's export feed), **`409` `CURSOR_AHEAD`** carries a structured `details.reason`:
 
@@ -102,7 +102,7 @@ When `has_more` is `true`, pass the last item's `id` as `starting_after`.
 
 ### Filtered lists
 
-Node lists through the gateway return only what the caller can see ([access](../concepts/access.md#lists)). `?status=deleted` lists deleted nodes instead of live ones. A filtered page can come back with fewer than `limit` items while `has_more` is `true`; keep walking until it's `false`.
+Node lists through the gateway return only what the caller can see ([access](../concepts/access.md#lists)). `?status=deleted` lists deleted nodes instead of live ones. A filtered page can return fewer than `limit` items while `has_more` is `true`; keep paging until `has_more` is `false`.
 
 ### Event and export cursors
 
@@ -112,7 +112,7 @@ Identity's internal lifecycle log (`GET /internal/events`), identity's admit inv
 <timeline_id>:<xid8>:<seq>
 ```
 
-- Treat cursors as opaque strings: persist the last event's `id` (lifecycle log / admit invalidations) or `seq` (audit export) and pass it unchanged as `after` on the next poll. Never parse or do arithmetic on cursors.
+- Treat cursors as opaque strings: persist the last event's `id` (lifecycle log / admit invalidations) or `seq` (audit export) and pass it unchanged as `after` on the next poll. Never parse or modify cursors.
 - Queries filter by `txid < pg_snapshot_xmin(pg_current_snapshot())` so concurrent transactions commit lock-free without ever skipping an in-flight event.
 - If the database timeline changed (PITR restore), the cursor is ahead of the head, or audit retention pruned past the cursor:
   - Lifecycle and audit export feeds fail immediately with **409** `CURSOR_AHEAD` carrying `details.reason` (`timeline_mismatch`, `ahead`, or `pruned`).
@@ -121,7 +121,7 @@ Identity's internal lifecycle log (`GET /internal/events`), identity's admit inv
 
 ## Health checks
 
-Every Plat5 runtime service exposes two endpoints on its `INTERNAL_PORT` for orchestrator probes, off traces and request metrics, with `Cache-Control: no-store`:
+Every Plat5 runtime service exposes two endpoints on its `INTERNAL_PORT` for orchestrator probes, excluded from traces and request metrics, with `Cache-Control: no-store`:
 
 - `GET /health/live` — Liveness. Returns **200** `{"status":"healthy"}` while the process is running (bound immediately at boot, before waiting on the first control-plane snapshot).
 - `GET /health/ready` — Readiness. Returns **200** `{"status":"healthy","checks":{...}}` when all gating checks pass and the process is not draining; otherwise **503** `{"status":"unhealthy","checks":{...}}`.

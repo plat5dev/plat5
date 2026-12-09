@@ -64,7 +64,10 @@ GET /nodes/{node_id}/audit-events
 GET /users/{user_id}/audit-events
 ```
 
-On audit's public port. The first is a node's log: every event whose `nodes` or `named_node_ids` contain it, or whose `created_id` is it, so the node and everything below it. In it, a named event's `actor.member_id` is `named_member_id`, its `actor.user_id` is `null`, and `actor_member_id` filters on the named member: a user id never appears outside the user's own log. The second is a user's own log: the user-route events whose actor is that user.
+Served on audit's public port:
+
+- **Node log** (`GET /nodes/{node_id}/audit-events`): every event where `node_id` appears in `nodes`, `named_node_ids`, or `created_id` (covering the node and its descendants). For named events, `actor.member_id` is `named_member_id`, `actor.user_id` is `null`, and `actor_member_id` filters on the named member — a user id never appears outside the user's own log.
+- **User log** (`GET /users/{user_id}/audit-events`): user-route events acted on by that user.
 
 Built-in audit routes (`audit: true`) publish them: `GET …/audit-events` at every kind with `audit:read`, and `GET /user/audit-events` for the caller's own ([built-in services](../config/plat5-yml.md#audits-routes)). Reading a project's history takes `audit:read` at the project, or at the org.
 
@@ -80,12 +83,12 @@ Built-in audit routes (`audit: true`) publish them: `GET …/audit-events` at ev
 | `params[<name>]` | A route param's value. Several names AND |
 | `occurred_after`, `occurred_before` | RFC 3339. After is inclusive, before is exclusive |
 
-Filters AND. An unknown query param or a malformed value is **422**.
+Multiple filters are ANDed. An unknown query param or malformed value returns **422**.
 
 ```json
 { "audit_events": [ ... ], "has_more": false }
 ```
 
-Order is `id` **descending**: newest first. This is the one Plat5 list that runs newest first.
+Ordered by `id` **descending** (newest first) — the only Plat5 list in reverse chronological order.
 
-Audit doesn't know which nodes exist. A node with no events is an empty list, not **404**.
+Audit does not track node existence; a node with no events returns an empty list, not **404**.

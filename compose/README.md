@@ -1,6 +1,6 @@
 # Plat5 Compose
 
-Self-contained Docker Compose stacks for local development (`docker-compose.yml`, layering `docker-compose.dev.yml` and `.env.dev` onto `docker-compose.prod.yml`) and hardened production (`docker-compose.prod.yml`).
+Self-contained Docker Compose stacks for local development (`docker-compose.yml`, which layers `docker-compose.dev.yml` and `.env.dev` onto `docker-compose.prod.yml`) and hardened production (`docker-compose.prod.yml`).
 
 ```bash
 # Local dev (hot reload; binds 127.0.0.1:5400 gateway, 127.0.0.1:5402 control-plane, ADMIN_TOKEN=dev-admin-token)

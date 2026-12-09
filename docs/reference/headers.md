@@ -20,7 +20,7 @@ The same values the upstream placeholders use, so a service can read them either
 
 Never sent to domain services: the caller's permissions, role, or allowed roots, or a user id on a kind route.
 
-**Recommended use:** store the member id as an owner or author when a feature needs one, and key per-user data by the user id on user routes; never decide access by the caller ([`concepts/model.md`](../concepts/model.md#where-a-field-goes)). Access is Plat5's, and the one place Plat5 reads the caller to decide it is built-in `identity` (for permission ceilings and filtered node/membership lists).
+**Recommended use:** store the member id as an owner or author when a feature needs one, and key per-user data by the user id on user routes; never make authorization decisions from caller headers ([`concepts/model.md`](../concepts/model.md#where-a-field-goes)). Plat5 owns access control; only built-in `identity` inspects caller headers (for permission ceilings and filtered node/membership lists).
 
 ### Gateway to built-in `identity` only
 
@@ -35,7 +35,7 @@ When forwarding a request to built-in `identity` (`service: "identity"`), the ga
 
 | Header | Direction | Why |
 |--------|-----------|-----|
-| Every `X-Plat5-*` | Request, before the gateway's own are set | A client can't name a node, a member, a user, or forge `X-Plat5-Signature` |
+| Every `X-Plat5-*` | Request, before the gateway's own are set | Prevents clients from spoofing nodes, members, users, or `X-Plat5-Signature` |
 | `Authorization` | Request | Consumed by the gateway; never leaked to services |
 | `Content-Digest` | Request (when `UPSTREAM_SIGNING_KEY` is set) | Replaced with the gateway's own SHA-256 digest of the forwarded body |
 | `X-Plat5-Audit-*` | Response | What the service tells audit ([`concepts/audit.md`](../concepts/audit.md#what-a-service-adds)). Stripped on every route, audit on or off |
@@ -73,7 +73,7 @@ X-Plat5-Signature: v2,plane=customer,kid=<kid>,t=<unix_seconds>,sig=<base64url_n
 | Part | Meaning |
 |------|---------|
 | `v2` | Signature protocol version |
-| `plane` | Originating plane: `customer` for Plat5's customer gateway, `operator` for Plat5 Operator. Verifiers keep customer and operator public keys in completely separate key rings (`UPSTREAM_SIGNING_PUBLIC_KEYS` vs `OPERATOR_SIGNING_PUBLIC_KEYS`) so a key from one plane can never verify requests claiming the other |
+| `plane` | Originating plane: `customer` for Plat5's customer gateway, `operator` for Plat5 Operator. Verifiers keep customer and operator public keys in separate key rings (`UPSTREAM_SIGNING_PUBLIC_KEYS` vs `OPERATOR_SIGNING_PUBLIC_KEYS`) so a key from one plane can never verify requests claiming the other |
 | `kid` | Key identifier (`1–64` of `[A-Za-z0-9._-]`), defaulting to the first 16 lowercase hex chars of `SHA-256(public_key)`, enabling zero-downtime key rotation |
 | `t` | UTC Unix timestamp in seconds (decimal integer). Verifiers reject timestamps outside **±60s** skew |
 | `sig` | 64-byte Ed25519 signature encoded as base64url without padding (`RFC 4648 §5`) |
@@ -84,7 +84,7 @@ When signing is enabled, the gateway strips any client-supplied `Content-Digest`
 
 - **Empty & fixed-length bodies (`Content-Length`):** Digested whenever `0 <= Content-Length <= 65536` (and `<= max_body_bytes`), including 0-byte requests. Bodies larger than `64 KiB` (`65536` bytes) are streamed through without `Content-Digest` (the `<Content-Digest>` line in the canonical payload is empty).
 - **Chunked bodies (`Transfer-Encoding`):** Pre-buffered and digested only when the route's service has `max_body_bytes <= 65536` (`64 KiB`). Routes on services with `max_body_bytes > 65536` stream chunked bodies through without `Content-Digest`.
-- **Built-in services & verifier requirements:** Built-in `identity` and `audit` services default `max_body_bytes` to `64 KiB` (`65536` bytes), so both empty, fixed-length, and chunked bodies forwarded to `identity` and `audit` are always digested. Verifiers require `Content-Digest` whenever `0 <= len(body) <= 65536` (closing empty-body-to-streamed-body injection), and whenever `Content-Digest` is present (for any body size) recompute `SHA-256(body)` and compare in constant time — so custom services that require `Content-Digest` on chunked requests should keep `max_body_bytes <= 65536`.
+- **Built-in services & verifier requirements:** Built-in `identity` and `audit` services default `max_body_bytes` to `64 KiB` (`65536` bytes), so empty, fixed-length, and chunked bodies forwarded to `identity` and `audit` are always digested. Verifiers require `Content-Digest` whenever `0 <= len(body) <= 65536` (preventing empty-body-to-streamed-body injection), and whenever `Content-Digest` is present (for any body size) recompute `SHA-256(body)` and compare in constant time — so custom services that require `Content-Digest` on chunked requests should keep `max_body_bytes <= 65536`.
 
 ### Canonical payload
 

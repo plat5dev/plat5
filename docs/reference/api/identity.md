@@ -1,14 +1,14 @@
 # Identity service API
 
-What identity's [built-in routes](../config/plat5-yml.md#built-in-services) point at, and what any other front door calls. Every path is ids; nothing here resolves slugs. Concepts: [access](../../concepts/access.md), [lifecycle](../../concepts/lifecycle.md).
+The upstream API behind identity's [built-in routes](../config/plat5-yml.md#built-in-services) and non-gateway front doors. Concepts: [access](../../concepts/access.md), [lifecycle](../../concepts/lifecycle.md).
 
-The service is a function of the URL. Its own API addresses everything by id: `/nodes/{node_id}/…`, `/users/{user_id}/…`. Slugs exist only at the gateway; declarative `identity: true` in `plat5.yml` maps public paths onto these.
+Every path addresses resources by id (`/nodes/{node_id}/…`, `/users/{user_id}/…`); nothing here resolves slugs. Slugs exist only at the gateway, where `identity: true` in `plat5.yml` maps public paths onto these endpoints.
 
-Who may call is primarily the front door, backed by defense-in-depth checks inside identity:
+Authorization is primarily enforced at the front door, backed by defense-in-depth checks inside identity:
 
 - **Plane enforcement:** When `X-Plat5-Signature` v2 verification is enabled, operator-only routes (`GET /nodes`, `POST /nodes/{root_id}/members`, `GET/PATCH /nodes/{root_id}/rate-limit-tier`, `POST /nodes/{node_id}/release-slug`, `GET /members/{member_id}/user`, `GET /users`, `PATCH /users/{user_id}/status`, `GET/PATCH /users/{user_id}/rate-limit-tier`, `GET/POST/DELETE /users/{user_id}/idp-links`) require an operator-plane signature (`PlaneOperator`) and reject customer-plane signatures with **403** `FORBIDDEN`.
 - **Layer B permission ceilings:** On customer-plane privilege mutations (creating/updating bindings, creating/updating custom roles, adding group members, creating invites with roles/grants, creating service accounts with roles, and creating/updating API keys with `allowed_permissions`), identity compares what is being granted against the caller's effective permissions (and any `X-Plat5-Credential-Permissions` narrowing) and rejects privilege escalation with **403** `FORBIDDEN`. Operator-plane calls bypass customer ceilings.
-- **Credential scope headers:** Identity reads caller identity and narrowing headers as follows:
+- **Credential-narrowing headers:** Identity reads caller identity and narrowing headers as follows:
 
 | Route(s) | Reads | For |
 |----------|-------|-----|
@@ -126,7 +126,9 @@ A service account gets a member in its tree: its bindings can sit anywhere in it
 
 `expires_in` is how long the token works, a duration (`7d`, `8h`: a whole number and `s`, `m`, `h` or `d`), default `7d`, from `60s` to `30d`. `max_uses` omitted is 1, a number is that many, and `null` is unlimited. `grants` are `[{ node_id, role }]`: live nodes below the root, each once, each role bindable at that node's kind.
 
-A redeem adds the user as a member of the root if not yet in the tree, and when `roles` is configured binds what the member doesn't hold yet: `role` on the root (if set) and each grant on a node still live. Where the member already holds an unexpired binding for `(node_id, role)`, it stays as it is. A redeem that creates a member or binds anything is a use; one that changes nothing answers **200** and isn't a use. Unknown token: **404**. Redeemed, revoked or expired, an invite whose root is deleted, an invite whose target child grants are all deleted or whose referenced role is no longer valid, or a suspended user or member: **409** `INVITE_NOT_REDEEMABLE`, with `details.reason` (`redeemed`, `revoked`, `expired`, `node_deleted`, `targets_deleted`, `role_invalid`, `user_suspended`, or `member_suspended`). A deleted root's invite works again if the root is restored before the invite expires.
+Redeeming adds the user as a member of the root if not yet in the tree and, when `roles` is configured, binds any roles the member does not yet hold: `role` on the root (if set) and each grant on a live child node. Existing unexpired bindings for `(node_id, role)` are left unchanged. A redeem that creates a member or adds a binding counts as a use; one that changes nothing returns **200** without consuming a use.
+
+An unknown token returns **404**. An invite that is redeemed, revoked, or expired, whose root or target child grants are deleted, whose referenced role is no longer valid, or that targets a suspended user or member returns **409** `INVITE_NOT_REDEEMABLE` with `details.reason` (`redeemed`, `revoked`, `expired`, `node_deleted`, `targets_deleted`, `role_invalid`, `user_suspended`, or `member_suspended`). An invite on a deleted root becomes redeemable again if the root is restored before the invite expires.
 
 Tokens are `{brand}-i-1-{secret}` ([secrets](#secrets)), hashed at rest and shown once, like keys. Lists carry `token_prefix` (the wire prefix plus 4 characters). A token that isn't of the deployment's brand and shape is unknown: **404**. When `use_count` reaches `max_uses` the invite is `redeemed`. The host sends any email; identity never mails.
 
@@ -310,11 +312,11 @@ Identity mints four kinds of secret, all in one format:
 
 | Part | |
 |------|--|
-| `brand` | `SECRET_BRAND`. `[a-z][a-z0-9]*`, max 32. Default `plat5`; empty-but-set refuses boot |
-| `uk`, `mk`, `sa`, `i` | What the secret is: a user API key, a member API key, a service-account API key, or an invite token |
-| `1` | The format's version for that kind of secret |
+| `brand` | `SECRET_BRAND`. `[a-z][a-z0-9]*`, max 32. Default `plat5`; fails boot if set empty |
+| `uk`, `mk`, `sa`, `i` | Secret type: personal user API key, member API key, service-account API key, or invite token |
+| `1` | Format version for that secret type |
 | `secret` | 32 random bytes, base64url without padding (43 characters) |
 
-Both are hashed at rest (SHA-256 hex) and shown once. List responses carry `key_prefix` or `token_prefix` (the wire prefix plus 4 characters), never the secret. Changing the brand doesn't rewrite stored secrets: old keys stop authenticating and old invite tokens stop redeeming.
+All four are hashed at rest (SHA-256 hex) and shown once. List responses carry `key_prefix` or `token_prefix` (the wire prefix plus 4 characters), never the secret. Changing `SECRET_BRAND` does not rewrite stored secrets: old keys stop authenticating and old invite tokens stop redeeming.
 
 Storage: [`internals/identity-schema.md`](../../internals/identity-schema.md).

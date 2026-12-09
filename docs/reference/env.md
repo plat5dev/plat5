@@ -43,13 +43,13 @@ Internal ports (`INTERNAL_PORT`) take no token. Keep them inside the deployment'
 | `TRUSTED_PROXIES` | Comma-separated IPs/CIDRs of edge proxies in front of the gateway. Gates `X-Forwarded-For` client IP resolution, `X-Forwarded-Proto` scheme detection, **and** inbound W3C `traceparent` trace-context extraction (`traceparent` from untrusted TCP peers is ignored and a fresh root trace is started; [client IP](gateway.md#client-ip)) |
 | `CORS_ALLOWED_ORIGINS` | Optional comma-separated allowed browser origins (`http://host[:port]` or `https://host[:port]`, lowercase, no path, up to 100), or `*` alone. Unset or empty allows no cross-origin requests ([CORS](gateway.md#cors)) |
 | `CORS_ALLOWED_HEADERS` | Optional comma-separated lowercase request header names (up to 32) added to the gateway's base preflight allowlist |
-| `UPSTREAM_SIGNING_KEY` | Optional 32-byte Ed25519 seed encoded as base64url without padding. When set, every forwarded upstream request carries `X-Plat5-Signature` **v2** (`plane=customer`, authority + RFC 9530 `Content-Digest` SHA-256 body binding; [signing](headers.md#upstream-request-signing)); empty-but-set or invalid refuses boot |
-| `UPSTREAM_SIGNING_KEY_ID` | Optional `kid` (`1–64` of `[A-Za-z0-9._-]`) for `X-Plat5-Signature` v2. Defaults to the first 16 lowercase hex chars of `SHA-256(public_key)`. Refuses boot if set without `UPSTREAM_SIGNING_KEY` |
-| `AUTHORIZER_URL` | Optional base URL of an external OpenID AuthZEN 1.0 PDP (`http://` or `https://`, no credentials or query). Required whenever the active control-plane config enables `authorizer: { mode: authzen }` ([authorizer](config/plat5-yml.md#authorizer)); invalid URL refuses boot |
-| `AUTHORIZER_TOKEN` | Optional bearer token sent as `Authorization: Bearer <value>` to `AUTHORIZER_URL`. Refuses boot if non-empty without `AUTHORIZER_URL` |
+| `UPSTREAM_SIGNING_KEY` | Optional 32-byte Ed25519 seed encoded as base64url without padding. When set, every forwarded upstream request carries `X-Plat5-Signature` **v2** (`plane=customer`, authority + RFC 9530 `Content-Digest` SHA-256 body binding; [signing](headers.md#upstream-request-signing)). Fails boot if set empty or invalid |
+| `UPSTREAM_SIGNING_KEY_ID` | Optional `kid` (`1–64` of `[A-Za-z0-9._-]`) for `X-Plat5-Signature` v2. Defaults to the first 16 lowercase hex chars of `SHA-256(public_key)`. Fails boot if set without `UPSTREAM_SIGNING_KEY` |
+| `AUTHORIZER_URL` | Optional base URL of an external OpenID AuthZEN 1.0 PDP (`http://` or `https://`, no credentials or query). Required whenever the active control-plane config enables `authorizer: { mode: authzen }` ([authorizer](config/plat5-yml.md#authorizer)). Fails boot if invalid |
+| `AUTHORIZER_TOKEN` | Optional bearer token sent as `Authorization: Bearer <value>` to `AUTHORIZER_URL`. Fails boot if non-empty without `AUTHORIZER_URL` |
 | `AUTHORIZER_TIMEOUT` | HTTP timeout for each AuthZEN call, as a positive duration (`>= 1s`). Default `2s` |
-| `AUTHORIZER_CACHE_TTL` | How long the gateway caches positive (`decision: true`) AuthZEN answers (`0s` disables caching). Default `0s` |
-| `AUTHORIZER_NEGATIVE_CACHE_TTL` | How long the gateway caches negative (`decision: false`) AuthZEN answers (`0s` disables caching). Default `0s` |
+| `AUTHORIZER_CACHE_TTL` | Cache TTL for positive (`decision: true`) AuthZEN answers (`0s` disables caching). Default `0s` |
+| `AUTHORIZER_NEGATIVE_CACHE_TTL` | Cache TTL for negative (`decision: false`) AuthZEN answers (`0s` disables caching). Default `0s` |
 | `SSL_CERT_FILE` | Optional PEM CA bundle path trusted for `https://` service upstreams, `rediss://` Valkey TLS, JWKS/OIDC, AuthZEN PDPs, and OTLP collectors |
 
 The replica id reported to the control plane is `service.instance.id` from `OTEL_RESOURCE_ATTRIBUTES`, falling back to `HOSTNAME`.
@@ -83,12 +83,12 @@ Commands: `identity migrate [--strict]`, `identity serve`, `identity healthcheck
 | `DATABASE_URL` | required | Postgres; schema `identity` (schema owner role for `migrate`, least-privilege app role for `serve`) |
 | `APP_ROLE` | `identity_app` (`migrate`) | Postgres role granted runtime rights by `identity migrate` |
 | `CONTROL_PLANE_URL` | required | Control-plane internal URL (`/internal/identity`); public port waits for first config, `/health/*` binds immediately |
-| `SECRET_BRAND` | `plat5` | Prefix on minted user keys (`{brand}-uk-1-…`), member keys (`{brand}-mk-1-…`), service-account keys (`{brand}-sa-1-…`), and invite tokens (`{brand}-i-1-…`); empty-but-set refuses boot |
+| `SECRET_BRAND` | `plat5` | Prefix on minted user keys (`{brand}-uk-1-…`), member keys (`{brand}-mk-1-…`), service-account keys (`{brand}-sa-1-…`), and invite tokens (`{brand}-i-1-…`). Fails boot if set empty |
 | `UPSTREAM_SIGNING_PUBLIC_KEYS` | unset | Comma-separated Ed25519 public keys (`<kid>=<base64url_pubkey>` or bare `<base64url_pubkey>`) for verifying `plane=customer` `X-Plat5-Signature` v2 requests on `PORT` ([signing](headers.md#upstream-request-signing)) |
 | `OPERATOR_SIGNING_PUBLIC_KEYS` | unset | Comma-separated Ed25519 public keys (isolated ring) for verifying `plane=operator` `X-Plat5-Signature` v2 requests on `PORT` |
 | `REQUIRE_UPSTREAM_SIGNATURE` | `false` | Set `true` to require valid `X-Plat5-Signature` v2 (and `Content-Digest` for non-empty bodies) on `PORT`. Fails boot if `true` when no signing public keys are configured |
 | `AUTHORIZER_URL` | unset | Optional base URL of an external OpenID AuthZEN 1.0 PDP (`http://` or `https://`). Required whenever the active config enables `authorizer: { mode: authzen }` |
-| `AUTHORIZER_TOKEN` | unset | Optional bearer token sent as `Authorization: Bearer <value>` to `AUTHORIZER_URL`. Refuses boot if non-empty without `AUTHORIZER_URL` |
+| `AUTHORIZER_TOKEN` | unset | Optional bearer token sent as `Authorization: Bearer <value>` to `AUTHORIZER_URL`. Fails boot if non-empty without `AUTHORIZER_URL` |
 | `AUTHORIZER_TIMEOUT` | `2s` | HTTP timeout for each AuthZEN call (`>= 1s`) |
 
 `/health/ready` returns **503** when Postgres is unreachable, no config is loaded, or the process is draining.

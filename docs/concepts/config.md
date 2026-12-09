@@ -1,12 +1,12 @@
 # Config
 
-The deployment's desired state: settings, kinds, authorization (`roles` + `creator_role`, an external `authorizer`, or `authorizer` + `roles`), rate limits, and services, as one config. Each apply submits the whole config to the control plane: a dry run shows the plan, and the apply carries a precondition that makes a stale plan fail. The control plane validates the config as a whole, records it as a revision in Postgres with the bodies it serves, and serves them to the gateway and identity. It is Plat5's only supported write path for any of these.
+The deployment's desired state—settings, kinds, authorization (`roles` + `creator_role`, an external `authorizer`, or `authorizer` + `roles`), rate limits, and services—submitted as one config. Each apply sends the whole config to the control plane: a dry run returns the plan, and an apply carries a precondition that rejects stale plans. The control plane validates everything together, writes a revision in Postgres alongside the expanded feed bodies, and serves them to the gateway and identity. It is Plat5's only supported write path for deployment config.
 
 The runtime reads no config files from disk — it accepts JSON or YAML over the control plane's [admin API](../reference/api/control-plane.md). Teams managing config in Git typically use the [`plat5` CLI](https://github.com/plat5dev/cli) (`plat5.yml` plus one file per service); an API client or control UI can call `POST /apply` directly.
 
 ## Four-bucket config placement
 
-Plat5 splits configuration into four clean buckets so portable application design stays in Git and hot-applies through the control plane, while environment wiring and secrets never enter config revisions:
+Plat5 splits configuration into four buckets so portable application design stays in Git and hot-applies through the control plane, while environment wiring and secrets never enter config revisions:
 
 | Bucket | Lives in | Holds | Mutated by |
 |---|---|---|---|
@@ -39,7 +39,7 @@ The boundary between **process env / trust files** and **control-plane config** 
 | Secrets: `ADMIN_TOKEN`, `AUTH_CONFIG_FILE`, `UPSTREAM_SIGNING_KEY`, `AUTHORIZER_TOKEN` | Credentials never live in config revisions |
 | IdP trust anchors and claim mappings: `IDP_CONFIG_FILE` or single-issuer `AUTH_ISSUER`, `AUTH_JWKS_URI`, `AUTH_ALLOWED_AUDIENCES`, `AUTH_SUBJECT_CLAIM`, `AUTH_NAME_CLAIMS`, `AUTH_EMAIL_*`, `AUTH_SCOPE_CLAIM` | Trust root for authentication; kept outside the config API |
 | Environment plumbing: `CORS_ALLOWED_ORIGINS`, `CORS_ALLOWED_HEADERS`, `SECRET_BRAND`, `ADMIT_CACHE_TTL`, `ADMIT_NEGATIVE_CACHE_TTL`, `TRUSTED_PROXIES` | Per-environment or boot-time runtime parameters (e.g. `localhost` vs production origins; changing `SECRET_BRAND` invalidates minted keys) |
-| Per-tree tenant data | Owned by identity's API and Postgres |
+| Per-tree data | Owned by identity's API and Postgres |
 
 ## The config shape
 
@@ -150,9 +150,9 @@ Changes are ordered kinds, settings, roles, authorizer, rate limits, services, t
 | A kind removed | It has nodes |
 | A kind's parent changed | It has nodes |
 
-A kind's nodes are every node of it that isn't purged, deleted ones included, so a deleted node stays restorable for its whole grace and its kind waits for the purge. The line lists how many and up to five of their ids. Delete them first through the node routes, each restorable on its own.
+This counts every non-purged node of that kind, including soft-deleted ones, so deleted nodes stay restorable through their grace period. The blocked line reports the count and up to five sample ids. Delete them through the node routes and wait for purge before removing or reparenting the kind.
 
-The counts come from identity ([`reference/api/internal.md`](../reference/api/internal.md#plan-counts)), asked only when the plan removes a kind or changes a parent. A plan that does neither never calls identity, so a fresh stack's first apply works before identity is up.
+Identity supplies the counts ([`reference/api/internal.md`](../reference/api/internal.md#plan-counts)), queried only when a plan removes a kind or changes a parent. Plans that do neither never call identity, so a fresh stack's first apply works before identity is running.
 
 Everything else is safe:
 
@@ -182,7 +182,7 @@ Each apply writes one revision, in one Postgres transaction, with the plan's sum
 - **the source**: the whole config as sent, for readback and rollback;
 - **the served bodies**: the gateway's feed and identity's feed, expanded, with defaults filled in.
 
-A revision means one thing on every reader: the feeds serve its stored bodies and never expand them again, so a control-plane upgrade never silently alters what gateways serve for an existing revision without a plan. An apply whose plan has no changes writes nothing and answers the current revision. Revisions are kept. There is no restore endpoint: rolling back is fetching an older revision (`GET /revisions/{rev}`) and applying it through the same plan.
+A revision means the same thing to every reader: the feeds serve its stored bodies without re-expanding them, so a control-plane upgrade never silently alters what gateways serve for an existing revision. An apply with no changes writes nothing and returns the current revision. Revisions are kept, and there is no separate restore endpoint: to roll back, fetch an older revision (`GET /revisions/{rev}`) and apply it through the same plan.
 
 The current revision is the **head**. Writes are serialized on it, so head order is commit order, and readers long-poll it.
 

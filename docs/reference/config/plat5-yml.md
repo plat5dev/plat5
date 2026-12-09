@@ -139,7 +139,7 @@ Authorization in Plat5 is configured with two composable top-level blocks — **
 - **`authorizer` + `roles`** — `authorizer` + `roles` (with `bindable_at` and optional `includes`, **no** `permissions`, **no** `custom_roles`) + `creator_role`. Plat5 stores bindings, groups, invites, and `creator_role` (`kinds.<k>.bind_creator`), resolves the member's roles at the target node, and delegates policy evaluation to the external AuthZEN PDP (such as Cerbos or OPA).
 - **`authorizer` only** — no `roles`, `creator_role`, `custom_roles`, `roles_property`, `require_roles`, or `kinds.<k>.bind_creator`. The external PDP (such as Topaz, OpenFGA, or SpiceDB) owns both assignments/relationships and decisions.
 
-In all configurations, Plat5 handles authentication, slug-to-ULID resolution, membership, org security policies, credential scopes, rate limiting, and audit.
+In all configurations, Plat5 handles authentication, slug-to-ULID resolution, membership, org security policies, credential narrowing, rate limiting, and audit.
 
 Runtime PDP wiring (`AUTHORIZER_URL`, `AUTHORIZER_TOKEN`, `AUTHORIZER_TIMEOUT`, `AUTHORIZER_CACHE_TTL`, `AUTHORIZER_NEGATIVE_CACHE_TTL`) belongs to the gateway and identity process environment ([`reference/env.md`](../env.md)), never control-plane config revisions.
 
@@ -189,7 +189,7 @@ Plat5 calls `POST {url}/access/v1/evaluation` for a single action and `POST {url
 - **Action:** Each permission in the route's `permissions` (for kind list filtering in identity, the kind's `list_permission`). Gateway requests also include `action.properties: { "method": "<HTTP_METHOD>", "route": "<route_template>" }`.
 - **Context:** Gateway requests include `client_ip`, `request_id`, and matched route `params`.
 - **Fail closed:** Timeouts, transport errors, HTTP redirects, non-2xx responses, or invalid JSON return **503** `SERVICE_UNAVAILABLE`. A `decision: false` takes the same uniform **403** path (and failed-auth IP limiter) as built-in RBAC.
-- **Credential scopes:** If a key or JWT is scope-narrowed, only actions permitted by the credential's scopes can succeed; an external PDP can never widen a narrowed credential.
+- **Credential narrowing:** If a key or JWT has narrowed permissions, only actions permitted by that credential can succeed; an external PDP can never widen a narrowed credential.
 - **Caching:** `AUTHORIZER_CACHE_TTL` and `AUTHORIZER_NEGATIVE_CACHE_TTL` default to `0s` (immediate consistency, no cache). Set short TTLs (for example `2s`–`5s`) on high-traffic read endpoints when a few seconds of staleness is acceptable.
 
 ## Rate limits
@@ -224,13 +224,13 @@ defaults:
 
 ### On a route
 
-A route's `rate_limit` is a single policy name (shorthand for `[name]`) or a list of policy names. Omitted, the route uses `defaults.rate_limit` if set ([settings](#settings)), or is unlimited when `defaults.rate_limit` is omitted. A route that should be unlimited even when `defaults.rate_limit` is set says `rate_limit: false`.
+A route's `rate_limit` accepts a single policy name (shorthand for `[name]`) or a list. When omitted, the route inherits `defaults.rate_limit` ([settings](#settings)), or is unlimited if `defaults.rate_limit` is unset. Set `rate_limit: false` to opt a route out of `defaults.rate_limit`.
 
 Each policy `defaults.rate_limit` names must have no `count_at`: defaults apply to routes in every scope, and `user` or `public` routes have no node to count at (**422** otherwise).
 
 Every route that names a policy shares its bucket: two routes, in one service or two, share a limit by naming the same policy. Separate budgets with the same numbers are two policies.
 
-All of a route's policies are checked at once and counted only if every one passes, so a request one policy refuses spends nothing from the others. `X-RateLimit-*` report the tightest: the policy with the fewest requests remaining. A **429** carries the longest `Retry-After` among the policies exceeded.
+All policies on a route are checked together and incremented only if every one passes, so a rejected request spends nothing from the others. `X-RateLimit-*` headers report the tightest policy (fewest requests remaining), and **429** carries the longest `Retry-After` among exceeded policies.
 
 ### Buckets
 
@@ -316,7 +316,7 @@ Expanded in every authorization configuration (`roles` only, `authorizer` + `rol
 
 #### Layer B — Role & binding routes (when `roles` is configured)
 
-Expanded only when `roles` is declared (`roles` only or `authorizer` + `roles`); omitted completely in standalone `authorizer` mode:
+Expanded only when `roles` is declared (`roles` only or `authorizer` + `roles`); omitted in standalone `authorizer` mode:
 
 | Scope | Path | Methods and permissions | Upstream on identity |
 |---|---|---|---|
@@ -362,7 +362,7 @@ A node's events include everything below it ([`reference/api/audit.md`](../api/a
 | `<p>:bindings:read` / `:write` | The node | Listing or changing who has access here, service accounts and their keys included. On a root, also listing and removing members, managing groups, custom roles, security policy, and invites to join |
 | `audit:read` | The node or an ancestor | Reading audit for the node and below |
 
-**These are defaults, not rules.** Use `permission_separator` to switch `:` to `_`, `.`, or `-`, or use `identity.overrides` / `audit.overrides` to rename permissions, opt built-in `user` routes (such as `GET /user` or `GET /user/memberships`, which default to no `permissions` and fail closed for narrowed credentials) into `permissions` for scoped personal keys and JWTs, or drop routes via `exclude`. Identity's code depends on no permission name: lists use each kind's `list_permission` ([lists](../../concepts/access.md#lists)). Roles grant them like any permission; `*` grants all.
+**These are defaults, not rules.** Use `permission_separator` to switch `:` to `_`, `.`, or `-`, or use `identity.overrides` / `audit.overrides` to rename permissions, opt built-in `user` routes (such as `GET /user` or `GET /user/memberships`, which default to no `permissions` and fail closed for narrowed credentials) into `permissions` for narrowed personal keys and JWTs, or drop routes via `exclude`. Identity's code hardcodes no permission names: lists use each kind's `list_permission` ([lists](../../concepts/access.md#lists)). Roles grant them like any permission; `*` grants all.
 
 > **Common gotcha:** The default starting `plat5.yml` gives the `member` role only `<p>:read` (not `<p>:bindings:read`), so calling `GET /<roots>/{root}/members`, `GET …/bindings`, or `GET …/groups` as a `member` returns **403**. Either add `<p>:bindings:read` to the role in `plat5.yml`, override the route in `identity.overrides`, or use `POST /<roots>/{root}/members/lookup` (which requires only `any_member`) for author/assignee display names.
 

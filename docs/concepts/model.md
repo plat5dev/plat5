@@ -2,17 +2,17 @@
 
 > The concepts and principles everything else builds on. When another doc disagrees with this page, the other doc is wrong.
 
-Plat5 is the front door for multi-tenant APIs. It sits in front of your services and owns credentials (multi-issuer OIDC/JWTs and scoped API keys), isolation boundaries, per-root security policies, membership, perimeter and hierarchy access checks, rate limits, lifecycle events, and audit logs. Perimeter and hierarchy authorization live at the front door; domain-deep record-level list filtering and external PDP tuple writes compose cleanly in service code when needed, and SQL tenant scoping remains an explicit service responsibility (with optional database-level defense in depth such as PostgreSQL RLS).
+Plat5 sits in front of your services as the front door for multi-tenant APIs. It owns credentials (multi-issuer OIDC/JWTs and API keys), isolation boundaries, per-root security policies, membership, perimeter and hierarchy access checks, rate limits, lifecycle events, and audit logs. Services own their domain data and SQL scoping (with optional database-level defense in depth such as PostgreSQL RLS), plus record-level list filtering and external PDP tuple writes when needed.
 
-Every deployment declares one or more **kinds** forming a tree: a single root kind (such as `workspace` or `organization`) when your product's inner structure is flat or user-defined (such as arbitrarily nested folders or per-item share graphs owned by your services and an external AuthZEN PDP), or multiple nested kinds (`organization → project → …`) when you want Plat5 to own path routing and inherited access down those levels.
+Every deployment declares one or more **kinds** forming a tree. Declare a single root kind (such as `workspace` or `organization`) when your inner structure is flat or user-defined (like nested folders or share graphs owned by your services and an external AuthZEN PDP). Declare nested kinds (`organization → project → …`) when you want Plat5 to own path routing and inherited access down those levels.
 
-On every request the gateway answers three questions: who is calling (the credential), which node the request is about (the path), and whether the caller is allowed to call the route on that node or record (from built-in RBAC bindings, Plat5-stored roles forwarded to an external AuthZEN 1.0 authorizer, or a standalone external AuthZEN authorizer). It then forwards the request with node ids and the caller's member id. Slugs never reach a service.
+On every request, the gateway answers three questions: who is calling (the credential), which node the request targets (the path), and whether the caller may call the route on that node or record (via built-in RBAC bindings, Plat5-stored roles forwarded to an external AuthZEN 1.0 authorizer, or a standalone external AuthZEN authorizer). It then forwards the request with node ids and the caller's member id. Slugs never reach a service.
 
 ## Concepts
 
 | Concept | What it is |
 |---|---|
-| **Root kind** | A top-level kind with no parent (`organization`, `workspace`, …). Each root node is a **tenant / isolation boundary** owning members, groups, invites, custom roles, security policy, rate-limit tier, and a deployment-wide slug namespace (with tombstones on purge). Deployments may declare `1..N` root kinds ([`plat5.yml` kinds](../reference/config/plat5-yml.md#kinds)) |
+| **Root kind** | A top-level kind with no parent (`organization`, `workspace`, …). Each root node is an **isolation boundary** owning members, groups, invites, custom roles, security policy, rate-limit tier, and a deployment-wide slug namespace (with tombstones on purge). Deployments may declare `1..N` root kinds ([`plat5.yml` kinds](../reference/config/plat5-yml.md#kinds)) |
 | **Child kind** | A nested kind with one parent kind (`project`, `environment`, …). Child nodes form **nested scopes** inside their root's tree, inherit access downward, and release their slug per `(parent_id, kind)` on purge |
 | **Node** | One instance of a kind: `id`, `kind`, `parent_id`, `root_id`, `slug`, `display_name`, `status`. Everything else about a node is service data keyed by its id (roots also have optional `security-policy` and `rate-limit-tier` sub-resources) |
 | **Chain** | A node and its ancestors, root first. Each kind has one chain of kinds, so each node has one canonical chain |
@@ -33,7 +33,7 @@ On every request the gateway answers three questions: who is calling (the creden
 
 ## Ids and slugs
 
-Every id of a resource Plat5 stores in its database is a ULID, lowercase, with no type prefix: `01jbx9q3t5vk8m2n4p6r7s8t9w`. Those ids are stored, returned and accepted only in that form; an uppercase id isn't canonical and matches nothing. Config-defined entities (kinds, predefined roles, rate-limit policies) are identified by their configured slug rather than a ULID. Other ids take the form that fits them: a lifecycle event's `id` is a number from the log's sequence, a `request_id` is a UUIDv4, and an audit event's `created_id` is whatever the service sent. Secrets keep a prefix so leak scanners can find them: personal user API keys (`{brand}-uk-1-…`), member API keys (`{brand}-mk-1-…`), service account API keys (`{brand}-sa-1-…`), and invite tokens (`{brand}-i-1-…`).
+Every database resource id in Plat5 is a lowercase ULID with no type prefix (`01jbx9q3t5vk8m2n4p6r7s8t9w`). Ids are stored, returned, and accepted only in lowercase; uppercase ids match nothing. Config-defined entities (kinds, predefined roles, rate-limit policies) use their configured slug instead. Other ids match their purpose: lifecycle event `id`s are sequence numbers, `request_id` is a UUIDv4, and audit `created_id` is whatever the service sends. Secrets keep a prefix for leak scanners: personal user API keys (`{brand}-uk-1-…`), member API keys (`{brand}-mk-1-…`), service account API keys (`{brand}-sa-1-…`), and invite tokens (`{brand}-i-1-…`).
 
 Every node has a slug, fixed at creation. Fixed rules, not config:
 
@@ -65,7 +65,7 @@ A path segment that starts with a digit is read as a node id, anything else as a
 |---|---|
 | Who is this? | The IdP or identity, from the credential |
 | Which node? | The path, resolved by the gateway from slugs or ids |
-| May they call this route on this node? | The gateway: org security policy, credential scopes, and either built-in bindings (node + ancestors) or the external AuthZEN authorizer |
+| May they call this route on this node? | The gateway: org security policy, credential permissions, and either built-in bindings (node + ancestors) or the external AuthZEN authorizer |
 | Does this member hold this permission on this node, outside a request or for someone other than the caller? | Identity, asked by the service, from built-in bindings or the external AuthZEN authorizer ([access](access.md#outside-a-request)) |
 | Which nodes can they see? | Plat5, filtering node lists by each kind's `list_permission` (via built-in bindings or the external authorizer) |
 | May they touch this record inside a node? | A route's `resource` template evaluated against the external AuthZEN authorizer at the gateway, and/or the service's state rules |
@@ -85,7 +85,7 @@ When a service is tempted to store a member id, ask what should happen to it if 
 
 Data about the user themselves, the same in every tree (a profile, a setting), is keyed by the user id and served on user routes. Tree data is keyed by member ids, never a user id.
 
-**Record the member id when logic depends on who did it; never decide access from it yourself.** The gateway decided for the caller; for anyone else, or outside a request, ask identity ([access](access.md#outside-a-request)). Separation of duties ("you can't approve your own change") is a service comparing two member ids on two records: a state rule, not an access check. Product features never read audit.
+**Record the member id when logic depends on who did it; never decide access from it yourself.** The gateway decides for the caller; for anyone else, or outside a request, ask identity ([access](access.md#outside-a-request)). Separation of duties ("you can't approve your own change") is a state rule comparing two member ids on two records, not an access check. Product features never read audit.
 
 ## Next
 

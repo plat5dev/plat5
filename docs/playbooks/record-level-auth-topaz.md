@@ -1,12 +1,12 @@
 # Playbook: External authorization with Topaz (AuthZEN 1.0)
 
-How to pair Plat5's multi-tenant runtime with [Topaz](https://www.topaz.sh/) (or any OpenID AuthZEN 1.0 PDP such as Cerbos or OpenFGA with an AuthZEN adapter) for ReBAC/ABAC — **without** losing zero-auth services, uniform edge **403**s, node list filtering, or `POST /access/routes`.
+Pair Plat5 with [Topaz](https://www.topaz.sh/) (or any OpenID AuthZEN 1.0 PDP such as Cerbos or OpenFGA with an AuthZEN adapter) for ReBAC/ABAC—while keeping zero-auth services, uniform edge **403**s, node list filtering, and `POST /access/routes`.
 
-This playbook uses **full-external `authorizer` mode** (top-level `authorizer` without `roles`), because Topaz stores both relationships and policy. (Policy engines without their own role store, such as Cerbos or OPA, can alternatively combine `authorizer` with Plat5-stored `roles` — see [`plat5.yml` authorizer](../reference/config/plat5-yml.md#authorizer).) Whenever `authorizer` is set, the PDP decides every permission-gated route, node list filter (`list_permission`), and identity `/access/v1/*` check across all kinds, while Plat5 still handles authentication, tree membership, org security policies, suspension, credential scope narrowing, rate limits, and audit.
+This pattern uses **full-external `authorizer` mode** (top-level `authorizer` without `roles`), because Topaz stores both relationships and policy. (Policy engines without a role store, such as Cerbos or OPA, can combine `authorizer` with Plat5-stored `roles`; see [`plat5.yml` authorizer](../reference/config/plat5-yml.md#authorizer).) Whenever `authorizer` is set, the PDP decides every permission-gated route, node list filter (`list_permission`), and identity `/access/v1/*` check across all kinds. Plat5 still handles authentication, tree membership, org security policies, suspension, credential permission narrowing, rate limits, and audit.
 
 ## 1. Topaz manifest (`topaz/manifest.yaml`)
 
-Define types matching Plat5's AuthZEN payloads (`member` subjects, node kinds, and your record types). Topaz permission identifiers cannot contain `:`, so set top-level `permission_separator: "_"` in `plat5.yml` and use underscore-separated permission names (`organization_read`, `project_read`, `docs_read`, …) across your Topaz manifest, `plat5.yml`, and service route files (the control plane expands `identity: true` and `audit: true` with `_` natively; the standalone `topaz-documents` example in [`plat5dev/templates`](https://github.com/plat5dev/templates) puts the whole stack together via `plat5 init my-docs --example topaz-documents`):
+Define types matching Plat5's AuthZEN payloads (`member` subjects, node kinds, and your record types). Because Topaz permission identifiers cannot contain `:`, set top-level `permission_separator: "_"` in `plat5.yml` and use underscore-separated permission names (`organization_read`, `project_read`, `docs_read`, …) across your Topaz manifest, `plat5.yml`, and service route files. The control plane expands `identity: true` and `audit: true` with `_` natively; for a complete runnable stack, see the `topaz-documents` example in [`plat5dev/templates`](https://github.com/plat5dev/templates) (`plat5 init my-docs --example topaz-documents`):
 
 ```yaml
 model:
@@ -115,7 +115,7 @@ docs:
               resource: { type: document, id: "{project.id}:{doc_id}" }
 ```
 
-Using `{project.id}:{doc_id}` (or globally unique ULIDs) as `resource.id` guarantees tenant-scoped object IDs inside Topaz.
+Using `{project.id}:{doc_id}` (or globally unique ULIDs) as `resource.id` keeps object IDs scoped to their project inside Topaz.
 
 Identity automatically queries Topaz on node lists (`GET /orgs/{org}/projects` using each kind's `list_permission`) and `/access/v1/*` calls. In external `authorizer` mode, creating a root/member/invite/service account creates the `member` without requiring a `role` (passing `role` or `grants` returns **422**), and built-in RBAC endpoints (`/bindings`, `/groups`, `/roles`, `/permissions`) return **404**.
 
@@ -123,7 +123,7 @@ Identity automatically queries Topaz on node lists (`GET /orgs/{org}/projects` u
 
 Your `docs` service still does **no perimeter or single-record auth checks** on individual document endpoints — the gateway already enforced Topaz before forwarding. Your service owns domain-deep integration with Topaz:
 
-1. **Bootstraps root and project relations in Topaz:** in external `authorizer` mode, creating an organization creates the creator's `member` row but writes no role in Plat5. The cleanest synchronous pattern is to **wrap `POST /orgs` and `POST /orgs/{organization}/projects` in your own service** ([wrapping identity routes](../guides/write-a-service.md#wrapping-identity-routes-for-custom-orchestration)): declare those routes in `services/docs.yml` (which automatically takes precedence over `identity: true`), call identity's service API (`POST /roots/organization`, `POST /nodes/{org_id}/children/project`), read `creator_member_id` directly from the `POST /roots/organization` JSON response body, write `(subject: member:<member_id>, relation: admin, object: organization:<org_id>)` (and `(subject: organization:<org_id>, relation: organization, object: project:<project_id>)` for inheritance) to Topaz's directory, forward identity's `X-Plat5-Audit-*` response headers back to the gateway, and return **201** — so the creator's very next request succeeds immediately with no async race.
+1. **Bootstraps root and project relations in Topaz:** In external `authorizer` mode, creating a root creates the creator's `member` row but writes no role in Plat5. To avoid async races, **wrap `POST /orgs` and `POST /orgs/{organization}/projects` in your own service** ([wrapping identity routes](../guides/write-a-service.md#wrapping-identity-routes-for-custom-orchestration)): declare those routes in `services/docs.yml` (which takes precedence over `identity: true`), call identity's service API (`POST /roots/organization`, `POST /nodes/{org_id}/children/project`), and read `creator_member_id` from the `POST /roots/organization` JSON response body. Write `(subject: member:<member_id>, relation: admin, object: organization:<org_id>)` (and `(subject: organization:<org_id>, relation: organization, object: project:<project_id>)` for inheritance) to Topaz's directory, forward identity's `X-Plat5-Audit-*` headers back to the gateway, and return **201**—so the creator's next request succeeds immediately.
 2. **Writes record relations to Topaz on create/share/unshare** using `X-Plat5-Member-Id` and the document ID:
    - On `POST /projects/{project_id}/documents`: create the document in your DB and write `(subject: member:<X-Plat5-Member-Id>, relation: owner, object: document:<project_id>:<doc_id>)` to Topaz's directory.
    - On `POST /projects/{project_id}/documents/{doc_id}/shares`: write/delete the `viewer`/`editor` relation in Topaz.
@@ -163,7 +163,7 @@ authorizer:
 
 With one root kind and an external AuthZEN PDP:
 
-- **Plat5 owns the workspace boundary and edge:** JWT and API key verification, scope narrowing, workspace membership and suspension, per-workspace security policies (IP allowlists, required IdP claims, key restrictions), rate-limit tiers, fail-closed audit, lifecycle events, and batched `POST /access/routes` UI checks.
+- **Plat5 owns the workspace boundary and edge:** JWT and API key verification, permission narrowing, workspace membership and suspension, per-workspace security policies (IP allowlists, required IdP claims, key restrictions), rate-limit tiers, fail-closed audit, lifecycle events, and batched `POST /access/routes` UI checks.
 - **Your service and PDP own the inner graph:** folder trees, reparenting/moves, inheritance, and per-item shares live in your database and Topaz/OpenFGA, enforced at the gateway through route `resource: { type, id }` templates (for example `resource: { type: page, id: "{workspace.id}:{page_id}" }`).
 - **Public links and cross-workspace views:** unauthenticated "anyone with the link" endpoints use `scope: public`, and cross-workspace views (such as "shared with me") use `scope: user` (which receives `X-Plat5-User-Id`).
 

@@ -1,10 +1,10 @@
 # Audit
 
-Who did what. Each root owns a log, and so does each user, for their user routes. The gateway records each audited request with the chain of nodes it addressed; the **audit** service stores it and serves it back by node, or by user.
+Who did what. Each root owns an audit log, and each user owns one for their user routes. The gateway records each audited request with the chain of nodes it addressed; the **audit** service stores events and serves them back by node or by user.
 
 ## The model
 
-Plat5 provides a **two-tier audit model** backed by one append-only store and one SIEM export feed:
+Plat5 uses a **two-tier audit model** backed by one append-only store and one SIEM export feed:
 
 1. **Gateway perimeter audit (`source: "gateway"`, zero-code default):** The gateway automatically records every audited HTTP request with the admitted actor (`member` or `user`, including `jwt`, `user_key`, `member_key`, or `service_account_key`), node chain, route, params, origin, and outcome. Services can optionally enrich events via `X-Plat5-Audit-*` response headers.
 2. **Opt-in transactional service outbox (`source: "service"`):** Services that need strict ACID transactional audit (for example, financial mutations written in the same DB transaction as an `audit_outbox` row), background-job audit (`actor.type: "system"`), or sanitized customer-visible support actions (`actor.type: "support"`) can ship finalized events directly to `POST {AUDIT_URL}/internal/events` (idempotent on `idempotency_key`, `outcome: "recorded"`). Both tiers share the same per-node logs, query API, and `GET /internal/events` SIEM export stream.
@@ -33,7 +33,7 @@ Plat5 provides a **two-tier audit model** backed by one append-only store and on
 
 Two settings, independent of each other:
 
-- **Whether and how the gateway writes events** is wiring, in the gateway's env: `AUDIT_MODE` (`sync`, `async`, or `off`, default `sync`) and `AUDIT_URL` ([env](../reference/env.md#gateway)). It stays out of the config, so the admin token can't turn audit off or weaken its delivery mode. Events already written mean the same either way.
+- **Whether and how the gateway writes events** lives in the gateway's process env: `AUDIT_MODE` (`sync`, `async`, or `off`, default `sync`) and `AUDIT_URL` ([env](../reference/env.md#gateway)). Keeping it out of config ensures the admin token can't disable audit or weaken its delivery mode. Events already written mean the same either way.
 - **Whether audit's read routes are published** at the gateway is the declarative top-level `audit:` block in `plat5.yml` (`audit: true` or `audit: { ... }`, expanded by the control plane). Leaving `audit:` omitted or `false` hides the reads; the gateway still writes events.
 
 | | `AUDIT_MODE=sync` (default) | `AUDIT_MODE=async` | `AUDIT_MODE=off` |
@@ -46,7 +46,7 @@ Two settings, independent of each other:
 
 The gateway logs the mode at boot. Turning audit on doesn't backfill.
 
-Audit is for reporting and compliance. A product feature never reads it: audit can be off, it's behind a permission, and it may get retention. A feature that needs to know who did something records the member id itself ([`concepts/model.md`](model.md#where-a-field-goes)).
+Audit is for reporting and compliance, not product features—audit can be off, requires a permission, and is subject to retention. A feature that needs to know who acted records the member id itself ([`concepts/model.md`](model.md#where-a-field-goes)).
 
 ## Which log
 
@@ -136,7 +136,9 @@ Any id the service returns is added as a log key, unchecked: the event is in the
 
 `X-Plat5-Audit-Nodes` is the node ids of the chain the route changed, root first, comma-separated, at most 32. `X-Plat5-Audit-Member` is the user's member in that tree. Each id has the same rules as `Created`. On a 2xx to an audited user route, they become `named_node_ids` and `named_member_id`, and the event is in each named node's log too: a read of one returns it, with the named member as the actor and no user id. Anywhere else, or one without the other, they're ignored, with a warning.
 
-So on a user route the service names the chain and the member, and that member is who acted in a read of those nodes' logs. The gateway checks neither that the ids form a chain nor that the member is in that tree: the service is trusted, as it is with `Created`. Note that because `X-Plat5-Audit-Nodes` and `X-Plat5-Audit-Created` are attached during the asynchronous outcome `PATCH` after the upstream responds, a gateway crash or queue overflow after forwarding can leave a user-route event `pending` in the user's log without the named-node index entries; workflows requiring strictly atomic node-log indexing should use the opt-in `POST /internal/events` outbox API.
+The service names the chain and member on user routes, and that member appears as the actor when reading those nodes' logs. As with `Created`, the gateway trusts the service and checks neither that the ids form a chain nor that the member belongs to that tree.
+
+Because `X-Plat5-Audit-Nodes` and `X-Plat5-Audit-Created` are attached during the asynchronous outcome `PATCH` after the upstream responds, a gateway crash or queue overflow after forwarding can leave a user-route event `pending` in the user's log without the named-node index entries. Workflows requiring strictly atomic node-log indexing should use the opt-in `POST /internal/events` outbox API.
 
 The event's fields and the read API: [`reference/api/audit.md`](../reference/api/audit.md). Deployment-wide pull export (`GET /internal/events`): [`reference/api/internal.md`](../reference/api/internal.md#export). Storage, `Owner`/`Writer` DB roles, and partition pruning (`audit prune`): [`internals/audit-storage.md`](../internals/audit-storage.md).
 

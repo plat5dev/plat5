@@ -4,7 +4,7 @@ Plat5's gateway accepts signed JWT access tokens from one or more issuers (OAuth
 
 ## Gateway configuration
 
-Configure JWT trust in one of **two mutually exclusive modes** (setting both refuses boot):
+Configure JWT trust in one of **two mutually exclusive modes** (setting both fails boot):
 
 1. **Multi-issuer file (`IDP_CONFIG_FILE`, recommended for production and IdP migrations):** A read-only YAML/JSON file validated against `schema/idp_auth.json` (`plat5 validate --idp-config <file>`). Declares 1–32 trusted issuers, each with its own `audiences`, `jwks_uri`, and claim mappings:
 
@@ -45,7 +45,7 @@ Each token is checked for an allowed asymmetric signature algorithm (`RS256/384/
 
 ## Claim lookup (URI, colon, and nested claims)
 
-All claim keys (`subject_claim`, `name_claims`, `email_claim`, `email_verified_claim`, `scope_claim`, and `policy_claims`) are resolved **exact top-level key first**, then dot-separated nested JSON path traversal. That means URI-namespaced claims (`https://app.example/roles`) and colon-namespaced claims (`cognito:groups`) work directly without escaping, while nested objects (`org.sso`, `user.id`) traverse cleanly.
+All claim keys (`subject_claim`, `name_claims`, `email_claim`, `email_verified_claim`, `scope_claim`, and `policy_claims`) resolve **exact top-level key first**, then dot-separated nested JSON path traversal. URI-namespaced claims (`https://app.example/roles`) and colon-namespaced claims (`cognito:groups`) work directly without escaping, while nested objects (`org.sso`, `user.id`) traverse cleanly.
 
 ## Subject claim
 
@@ -72,7 +72,7 @@ A user also has a read-only `email` field (projected onto `GET /user` and every 
 
 - By default, the gateway forwards `email_claim` (default `email`, lowercased and trimmed) to admit **only when `email_verified_claim` (default `email_verified`) is strictly boolean `true`**.
 - Set `trust_email_claim: true` / `AUTH_TRUST_EMAIL_CLAIM=true` only for IdPs that guarantee verified emails without emitting an `email_verified` claim.
-- Set `email_claim: ""` / `AUTH_EMAIL_CLAIM=off` to disable email syncing completely.
+- Set `email_claim: ""` / `AUTH_EMAIL_CLAIM=off` to disable email syncing.
 - `email` is IdP-attested and read-only in Plat5 — there is no `PATCH` endpoint for email.
 
 ## Zero-downtime IdP migration
@@ -81,7 +81,7 @@ Because users are linked to `(issuer, subject)` rows in `idp_links` rather than 
 
 1. Switch the gateway to `IDP_CONFIG_FILE` containing **both** the old issuer and the new issuer.
 2. Link each existing user's new `(issuer, subject)` via identity's internal/operator API (`POST /users/{user_id}/idp-links { issuer, subject }`, [`reference/api/identity.md`](api/identity.md#users)).
-3. Cut clients over to sign in against the new IdP — existing users authenticate into the exact same `user_id` and `member_id`s across every tree.
+3. Cut clients over to sign in against the new IdP — existing users authenticate into the same `user_id` and `member_id`s across every tree.
 4. Once all traffic uses the new issuer, unlink old links (`DELETE /users/{user_id}/idp-links/{link_id}`) if desired and remove the old issuer from `IDP_CONFIG_FILE`.
 
 Requests may also authenticate with API keys on the same `Authorization: Bearer` header. The gateway still requires at least one valid JWT issuer (`IDP_CONFIG_FILE` or `AUTH_ISSUER` + `AUTH_ALLOWED_AUDIENCES`) to boot.

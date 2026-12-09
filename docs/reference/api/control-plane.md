@@ -57,7 +57,7 @@ Validation, auth and empty-body failures use the Plat5 envelope ([error response
 
 ## Dry run
 
-A dry run answers the plan ([config](../../concepts/config.md#the-plan)) plus `services`: every service in the planned config, expanded by the running control plane exactly as the gateway feed would serve them after the apply ([feeds](internal.md#control-plane-feeds)), each with its `url`, `timeouts`, `max_body_bytes` and `routes`. It's the config as it would be after the apply, not the change. `plat5 routes list` prints its routes.
+A dry run returns the plan ([config](../../concepts/config.md#the-plan)) plus `services`: every service in the planned config, expanded as the gateway feed would serve it after apply ([feeds](internal.md#control-plane-feeds)), with `url`, `timeouts`, `max_body_bytes`, and `routes`. This reflects the resulting post-apply config, not a diff. `plat5 routes list` prints these routes.
 
 ```json
 { "revision": 41, "summary": { … }, "changes": [ … ],
@@ -81,4 +81,4 @@ GET /status
 }
 ```
 
-`revision` is the head. Each gateway and identity replica that long-polled in the last 60 seconds is listed under its reader key, by its replica id ([`reference/api/internal.md`](internal.md#control-plane-feeds)), with the revision it has loaded and the last one it refused, if any, with the reason. Sorted by replica id. A replica that stops polling drops off the list after 60 seconds.
+`revision` is the current head. Each gateway and identity replica that polled within the last 60 seconds appears under its reader key, sorted by replica id ([`reference/api/internal.md`](internal.md#control-plane-feeds)), with its loaded revision and the last revision it refused (plus reason), if any. Replicas that stop polling drop off after 60 seconds.

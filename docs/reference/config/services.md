@@ -47,7 +47,7 @@ With the kinds in [`plat5.yml` (kinds)](plat5-yml.md#kinds), the versions route 
 | `url` | `string` | Upstream, `http://host[:port]` (default port `80`) or `https://host[:port]` (default port `443`), no path or query, from the **gateway's** network view. Credentials in the URL, a port outside 1–65535, or any other form is **422** |
 | `timeouts` | `{connect, read}?` | Upstream timeouts, each a duration. One left out uses `defaults.timeouts` ([settings](plat5-yml.md#settings)) |
 | `max_body_bytes` | `integer?` | The largest request body forwarded to this service. Larger is **413**. Omitted uses `defaults.max_body_bytes` |
-| `scopes` | `map<scope, scope block>` | One block per scope: a kind name, `user`, or `public`. At least one route in all |
+| `scopes` | `map<scope, scope block>` | One block per scope: a kind name, `user`, or `public`. At least one route across all scopes |
 
 ### Scope fields
 
@@ -112,11 +112,15 @@ Apply-time **422**:
 
 Permissions follow role hygiene: `[a-z0-9:._-]+`, max 64 chars, max 32 per route, unique. Permissions are opaque: `catalog:write` does not imply `project:read`. A single permission may be written as a string shorthand (`permissions: docs:read`), which expands canonically to `["docs:read"]`.
 
-After admit, and before the rate limit, in built-in RBAC mode the caller's permissions on the node (the union of the roles of its bindings on the node and its ancestors) must hold `*` or one of the route's; in external `authorizer` mode, the gateway queries the external AuthZEN PDP for any of the route's permissions (using the route's `resource` template when set, or the route's target node). Otherwise the gateway answers **403** "permission denied, or it may not exist" with `details.permissions`. `[a, b]` means a or b. `any_member` admits any active member of the tree (a Layer A tenancy check; an external authorizer is not consulted): to restrict an org-level route to members with a specific permission, require that permission (such as `organization:read`). A route can't require `*` itself. `[]` is **422**: write `any_member`. Roles and bindings: [`concepts/access.md`](../../concepts/access.md).
+After admit and before rate limiting, built-in RBAC checks that the caller's effective permissions on the node (the union of bindings on the node and its ancestors) include `*` or one of the route's permissions. In external `authorizer` mode, the gateway queries the AuthZEN PDP for any of the route's permissions (using the route's `resource` template when set, or the target node). Otherwise, the gateway returns **403** ("permission denied, or it may not exist") with `details.permissions`.
+
+`[a, b]` means `a` or `b`. `any_member` admits any active member of the tree (a Layer A check; an external authorizer is not consulted) — to require a specific permission on an org-level route, name it explicitly (such as `organization:read`). A route cannot require `*`, and `[]` is **422** (use `any_member`). Roles and bindings: [`concepts/access.md`](../../concepts/access.md).
 
 A route permission that no role grants is legal in built-in RBAC mode: only `*` grants it, which is deliberate for routes meant for admins alone.
 
-On a **`user`** route, `permissions` is optional (a single permission string or non-empty list; never `any_member`, and cannot be combined with `require_jwt: true`). Un-narrowed user credentials (unscoped JWTs and unrestricted personal `user_key`s with `allow_user_scope: true`) pass every non-`require_jwt` `user` route regardless of `permissions`. A personal `user_key` narrowed by `allowed_permissions` (with `allow_user_scope: true`, regardless of `allow_tree_scope` or `allowed_roots`) or a scoped JWT may call a `user` route **only** when the route declares `permissions` and the credential's `allowed_permissions` / scopes share at least one permission (exact match; `*` is never a wildcard). Un-permissioned `user` routes refuse narrowed credentials with **403**. `user`-scope permissions are checked solely against credential permissions (never node bindings or an external `authorizer`) and do not enter root custom-role `permission_catalog`.
+On a **`user`** route, `permissions` is optional (a single permission string or non-empty list; never `any_member`, and cannot be combined with `require_jwt: true`). Un-narrowed user credentials (unscoped JWTs and unrestricted personal `user_key`s with `allow_user_scope: true`) pass every non-`require_jwt` `user` route regardless of `permissions`.
+
+A personal `user_key` narrowed by `allowed_permissions` (with `allow_user_scope: true`, regardless of `allow_tree_scope` or `allowed_roots`) or a scoped JWT may call a `user` route **only** when the route declares `permissions` and the credential's allowed permissions share at least one exact match (`*` is never a wildcard). Un-permissioned `user` routes reject narrowed credentials with **403**. `user`-scope permissions are checked solely against credential permissions (never node bindings or an external `authorizer`) and do not enter root custom-role `permission_catalog`.
 
 ## `audit`
 
@@ -132,11 +136,11 @@ In `public` → **422**. With audit off for the deployment, the gateway ignores 
 
 ## Matching
 
-The gateway matches the expanded public paths of every service. Two routes with the same method and the same **shape** (each param matches any other param, a literal only the same literal) are **422** at apply, naming both field paths, within one service or across services. When a request matches several shapes, a literal segment beats a param, segment by segment from the left: `/orgs/{organization}/projects` beats `/orgs/{organization}/{thing}`.
+The gateway matches expanded public paths across all services. Two routes with the same method and **shape** (any param matches any param; a literal matches only the same literal) fail apply with **422**, naming both field paths, whether in one service or across services. When multiple shapes match a request, literal segments beat params left to right: `/orgs/{organization}/projects` beats `/orgs/{organization}/{thing}`.
 
 `OPTIONS` isn't a route method (**422**): the gateway answers every `OPTIONS` as a CORS preflight.
 
-No route may match `/access/routes`, in any method: the gateway answers [route checks](../gateway.md#route-checks) there. A route that does is **422** at apply, naming it.
+No route may match `/access/routes` for any method — the gateway reserves it for [route checks](../gateway.md#route-checks) and rejects conflicts with **422** at apply.
 
 ## Validation
 
