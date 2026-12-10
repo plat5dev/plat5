@@ -1,6 +1,6 @@
 module github.com/plat5dev/plat5/identity
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/gofiber/contrib/v3/otel v1.1.3

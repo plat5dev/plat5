@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gofiber/fiber/v3"
 	"github.com/plat5dev/plat5/identity/access"
+	apierrors "github.com/plat5dev/plat5/identity/errors"
 	"github.com/plat5dev/plat5/identity/feed"
 	"github.com/plat5dev/plat5/identity/members"
 	"github.com/plat5dev/plat5/identity/metrics"
@@ -573,7 +575,11 @@ func TestEvaluationUserSubject(t *testing.T) {
 				len(r.Subject.Properties) == 0 && len(r.Resource.Properties) == 0
 		},
 	}
-	e.access.WithPDP(pdp)
+	e.access = e.access.WithPDP(pdp)
+	e.internal = fiber.New(fiber.Config{ErrorHandler: apierrors.FiberErrorHandler})
+	ah := access.NewHandler(e.access, e.src)
+	ah.MountInternal(e.internal.Group("/internal"))
+	ah.MountAccess(e.internal.Group("/access/v1"))
 	snap, err := feed.ParseWithAuthorizer([]byte(`{
 		"revision": 2,
 		"required_features": ["optional_tenancy"],

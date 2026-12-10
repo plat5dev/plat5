@@ -89,10 +89,11 @@ func TestTier1MemberSuspensionBindingsKeysAndTiers(t *testing.T) {
 	if a.body["valid"] != true || a.body["member_id"] != nil {
 		t.Fatalf("scoped key should be denied in disallowed org: %v", a.body)
 	}
-	// Blocked on user route (user_id: null).
+	// On user routes (default allow_user_scope: true), identity returns user_id and
+	// credential_permissions so the gateway enforces route credential_permissions / AuthZEN.
 	a = e.admit(admitBody(fmt.Sprintf(`"credential":%q`, narrowKey), false))
-	if a.body["valid"] != true || a.body["user_id"] != nil {
-		t.Fatalf("scoped key must not get user_id on user route: %v", a.body)
+	if a.body["valid"] != true || a.body["user_id"] != alice || !slices.Equal(scopesOf(a), []string{"project:read"}) {
+		t.Fatalf("scoped key admit on user route: %v", a.body)
 	}
 	// Expired key -> valid: false.
 	e.clock.advance(2 * time.Hour)
