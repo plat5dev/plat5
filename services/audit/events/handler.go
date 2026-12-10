@@ -94,10 +94,13 @@ func (h *Handler) MountInternal(router fiber.Router) {
 }
 
 // MountPublic registers the reads. Declarative audit: true in plat5.yml
-// publishes them as …/audit-events at every kind and /user/audit-events.
+// publishes node logs (when tenancy is configured) and /user/audit-events.
+// /resources/:type/:id/audit-events is mounted on audit's service port for
+// explicit operator/customer routing.
 func (h *Handler) MountPublic(router fiber.Router) {
 	router.Get("/nodes/:node_id/audit-events", h.ListNode)
 	router.Get("/users/:user_id/audit-events", h.ListUser)
+	router.Get("/resources/:type/:id/audit-events", h.ListResource)
 }
 
 // PostEvent ingests an opt-in transactional outbox or background-job audit
@@ -191,6 +194,7 @@ type eventResponse struct {
 	Status        *int              `json:"status"`
 	Details       json.RawMessage   `json:"details"`
 	CreatedID     *string           `json:"created_id"`
+	Resource      *string           `json:"resource"`
 	NamedNodeIDs  []string          `json:"named_node_ids"`
 	NamedMemberID *string           `json:"named_member_id"`
 }
@@ -246,6 +250,7 @@ func toResponse(e *Event) eventResponse {
 		Status:        e.Status,
 		Details:       details,
 		CreatedID:     e.CreatedID,
+		Resource:      e.Resource,
 		NamedNodeIDs:  named,
 		NamedMemberID: e.NamedMemberID,
 	}
@@ -278,6 +283,24 @@ func (h *Handler) ListUser(c fiber.Ctx) error {
 		return err
 	}
 	f.Log = UserLogKey(userID)
+	return h.list(c, f)
+}
+
+// ListResource is one page of a `<type>:<id>` resource's log, newest first.
+func (h *Handler) ListResource(c fiber.Ctx) error {
+	resType := httpx.PathParam(c, "type")
+	if !validResourceType(resType) {
+		return apierr.FieldError("type", "type must be 1 to 64 printable non-whitespace ASCII characters without '/' or ':'")
+	}
+	resID := httpx.PathParam(c, "id")
+	if !validResourceID(resID) {
+		return apierr.FieldError("id", "id must be 1 to 256 printable non-whitespace ASCII characters without '/'")
+	}
+	f, err := parseFilter(c)
+	if err != nil {
+		return err
+	}
+	f.Log = ResourceLogKey(resType + ":" + resID)
 	return h.list(c, f)
 }
 
@@ -476,6 +499,12 @@ func parseFilter(c fiber.Ctx) (Filter, error) {
 			f.RequestID = filterText(&bad, key, value)
 		case "created_id":
 			f.CreatedID = filterText(&bad, key, value)
+		case "resource":
+			if err := validateResource("resource", &value); err != nil {
+				bad.add(key, "resource must be '<type>:<id>' using printable non-whitespace ASCII without '/' (type 1-64 chars without ':', id 1-256 chars)")
+				continue
+			}
+			f.Resource = value
 		case "occurred_after", "occurred_before":
 			t, err := time.Parse(time.RFC3339Nano, value)
 			if err != nil {

@@ -1,18 +1,15 @@
 # `plat5.yml` reference
 
-The root deployment configuration applied to the control plane: settings, kinds, roles and/or external authorizer, rate limits, declarative built-in `identity` / `audit` routes, and your services. Concept: [config](../../concepts/config.md). Service route definitions: [services](services.md). Control-plane Admin API OIDC auth: [control-plane auth](control-plane-auth.md).
+The root deployment configuration applied to the control plane: settings, optional multi-tenant `tenancy:` (`kinds`, `roles`, `creator_role`, `custom_roles`, `deletion_grace`, `reserved_slugs`, `policy_claims`), optional external `authorizer`, rate limits, declarative built-in `identity` / `audit` routes, and your services. Concept: [config](../../concepts/config.md). Service route definitions: [services](services.md). Control-plane Admin API OIDC auth: [control-plane auth](control-plane-auth.md).
 
 > **IDE authoring schema:** Point your editor (VS Code YAML, JetBrains, YAML Language Server) at [`schema/plat5-file.json`](../../../schema/plat5-file.json) (`https://plat5.com/schema/plat5-file.json`). It matches `schema/config.json` while allowing top-level `services` to be either a list of relative service YAML file paths (such as `["services/api.yml"]`) or an inline service map.
 
 ## Settings
 
-Deployment-wide settings beside `kinds`, `roles` (or `authorizer`), `rate_limits`, and `services`. All fields here are optional.
+Deployment-wide settings beside `tenancy`, `authorizer`, `rate_limits`, and `services`. All fields here are optional.
 
 ```yaml
-deletion_grace: 30d
 permission_separator: ":"
-reserved_slugs: [new, settings, api, admin]
-policy_claims: [acr, amr]
 defaults:
   rate_limit: [standard]
   timeouts: { connect: 10s, read: 30s }
@@ -21,10 +18,7 @@ defaults:
 
 | Field | Rule |
 |-------|------|
-| `deletion_grace` | How long a deleted node stays restorable before it's purged. One value for every kind. A duration: a whole number and `s`, `m`, `h`, or `d` (`30d`, `12h`). Default `30d`. A change applies to new deletes only |
 | `permission_separator` | Separator joining permission segments in built-in `identity` and `audit` routes (`:` default, or `_`, `.`, `-`). Example: `:` produces `organization:read`, `_` produces `organization_read` |
-| `reserved_slugs` | Slugs no node may take, deployment-wide |
-| `policy_claims` | Logical JWT claim keys (exact top-level key or dot-separated path, e.g. `amr`, `acr`, `org.sso`, `https://app.example/roles`, `cognito:groups`) extracted by the gateway for root security policy `required_idp_claims` checks. Identity rejects `required_idp_claims` keys not listed here. Applies to JWTs only; set `allow_personal_keys: false`, `allow_member_keys: false`, and/or `allow_service_account_keys: false` on the root security policy to restrict API keys as well |
 | `defaults` | What a route or service gets for a field it leaves out |
 | `defaults.rate_limit` | One or more policies from `rate_limits` (single policy name or list), unique, none with `count_at`: what a route without `rate_limit` uses, and what the gateway counts `/access/routes` against ([on a route](#on-a-route)). Omitted: routes without `rate_limit` are unlimited |
 | `defaults.timeouts` | `{ connect, read }`, each a duration. Default `10s` and `30s` |
@@ -34,23 +28,46 @@ A route's own `rate_limit`, and a service's own `timeouts` and `max_body_bytes`,
 
 IdP trust anchors and claim mappings (`IDP_CONFIG_FILE` or single-issuer `AUTH_*`) and module switches (`AUDIT_MODE`, `RATE_LIMIT_ENABLED`) live in the gateway's environment ([`reference/env.md`](../env.md#gateway)), never in control-plane config revisions.
 
-## Kinds
+## Tenancy
 
-The tree's levels. Every node in identity is one of these kinds. Concept: [the model](../../concepts/model.md).
+Optional multi-tenant tree configuration (`tenancy:`). Omit `tenancy:` for a user-first deployment without multi-tenant trees (`scope: user` and `scope: public` routes only, optionally backed by top-level `authorizer`). When `tenancy:` is set, `tenancy.kinds` is required and the deployment must configure at least one of `tenancy.roles` or top-level `authorizer`.
 
 ```yaml
-kinds:
-  organization:
-    path: /orgs/{organization}
-    list_permission: organization:read
-  project:
-    parent: organization
-    path: /projects/{project}
-    list_permission: project:read
-  environment:
-    parent: project
-    path: /envs/{environment}
-    list_permission: project:read   # listed to whoever can read its project
+tenancy:
+  deletion_grace: 30d
+  reserved_slugs: [new, settings, api, admin]
+  policy_claims: [acr, amr]
+  kinds: { … }
+  roles: { … }
+  creator_role: admin
+```
+
+| Field | Rule |
+|-------|------|
+| `tenancy.deletion_grace` | How long a deleted node stays restorable before it's purged. One value for every kind. A duration: a whole number and `s`, `m`, `h`, or `d` (`30d`, `12h`). Default `30d`. A change applies to new deletes only |
+| `tenancy.reserved_slugs` | Slugs no node may take, deployment-wide |
+| `tenancy.policy_claims` | Logical JWT claim keys (exact top-level key or dot-separated path, e.g. `amr`, `acr`, `org.sso`, `https://app.example/roles`, `cognito:groups`) extracted by the gateway for root security policy `required_idp_claims` checks. Identity rejects `required_idp_claims` keys not listed here. Applies to JWTs only; set `allow_personal_keys: false`, `allow_member_keys: false`, and/or `allow_service_account_keys: false` on the root security policy to restrict API keys as well |
+| `tenancy.kinds` | Required when `tenancy` is set ([kinds](#kinds)) |
+| `tenancy.roles`, `tenancy.creator_role`, `tenancy.custom_roles` | Built-in RBAC or Plat5-managed roles forwarded to `authorizer` ([roles](#roles)) |
+
+### Kinds
+
+The tree's levels under `tenancy.kinds`. Every node in identity is one of these kinds. Concept: [the model](../../concepts/model.md).
+
+```yaml
+tenancy:
+  kinds:
+    organization:
+      path: /orgs/{organization}
+      list_permission: organization:read
+    project:
+      parent: organization
+      path: /projects/{project}
+      list_permission: project:read
+    environment:
+      parent: project
+      path: /envs/{environment}
+      list_permission: project:read   # listed to whoever can read its project
 ```
 
 | Field | Rule |
@@ -66,27 +83,28 @@ Plat5 derives no permission names from a kind: routes name theirs literally. A k
 
 Each kind has one chain of kinds, so each node has one public path. Slugs are unique only within their parent, which is why the pieces nest in parent order. The kind's param, `{project}`, takes a slug or an id; it never reaches a service. Slug shape, uniqueness, and reuse are fixed rules, not config ([`concepts/model.md`](../../concepts/model.md#ids-and-slugs)).
 
-## Roles
+### Roles
 
-What each role grants and where it can be bound. Concept: [access](../../concepts/access.md#roles-and-bindings). Identity follows each change without a restart.
+What each role grants and where it can be bound under `tenancy.roles`. Concept: [access](../../concepts/access.md#roles-and-bindings). Identity follows each change without a restart.
 
 ```yaml
-roles:
-  admin:
-    permissions: ["*"]
-    bindable_at: [organization, project, environment]
-  member:
-    permissions: [organization:read]
-    bindable_at: [organization]
-  developer:
-    includes: [member]
-    permissions: [project:read, project:write, project:bindings:read]
-    bindable_at: [organization, project, environment]
-  viewer:
-    includes: [member]
-    permissions: [project:read]
-    bindable_at: [organization, project, environment]
-creator_role: admin
+tenancy:
+  roles:
+    admin:
+      permissions: ["*"]
+      bindable_at: [organization, project, environment]
+    member:
+      permissions: [organization:read]
+      bindable_at: [organization]
+    developer:
+      includes: [member]
+      permissions: [project:read, project:write, project:bindings:read]
+      bindable_at: [organization, project, environment]
+    viewer:
+      includes: [member]
+      permissions: [project:read]
+      bindable_at: [organization, project, environment]
+  creator_role: admin
 ```
 
 An example role set for `organization > project > environment`, where an environment's routes require `project:*` permissions and its `list_permission` is `project:read`. It's honest about grants: whoever holds `bindings:write` can grant any role, so the one role that holds it is `admin`, with `*`. `admin` also shapes the tree, creating and deleting projects and environments; `developer` and `viewer` work inside it.
@@ -133,22 +151,24 @@ When `custom_roles` is enabled (`custom_roles: true` or `custom_roles: { permiss
 
 Optional external **OpenID AuthZEN 1.0** policy decision point (PDP) such as Topaz, Cerbos, OpenFGA (with AuthZEN adapter), or a custom PDP.
 
-Authorization in Plat5 is configured with two composable top-level blocks — **`roles`** and **`authorizer`** (at least one must be set):
+Authorization in Plat5 composes cleanly across user-first and multi-tenant deployments:
 
-- **`roles` only** — `roles` (with `permissions`) + `creator_role`. Plat5 stores role bindings and evaluates decisions.
-- **`authorizer` + `roles`** — `authorizer` + `roles` (with `bindable_at` and optional `includes`, **no** `permissions`, **no** `custom_roles`) + `creator_role`. Plat5 stores bindings, groups, invites, and `creator_role` (`kinds.<k>.bind_creator`), resolves the member's roles at the target node, and delegates policy evaluation to the external AuthZEN PDP (such as Cerbos or OPA).
-- **`authorizer` only** — no `roles`, `creator_role`, `custom_roles`, `roles_property`, `require_roles`, or `kinds.<k>.bind_creator`. The external PDP (such as Topaz, OpenFGA, or SpiceDB) owns both assignments/relationships and decisions.
+- **User-first without `authorizer`** (`tenancy` omitted, `authorizer` omitted) — pure core runtime: JWT/API key auth, `credential_permissions` narrowing, `require_jwt`, rate limits, upstream signing, and audit.
+- **User-first with `authorizer`** (`tenancy` omitted, `authorizer: { mode: authzen }`) — edge record-level AuthZEN enforcement on `scope: user` routes declaring `resource: { type, id }` + `permissions` (`subject: { type: "user", id: "<user_id>" }`).
+- **`tenancy.roles` only** — `tenancy.roles` (with `permissions`) + `tenancy.creator_role`. Plat5 stores role bindings and evaluates decisions.
+- **`authorizer` + `tenancy.roles`** — `authorizer` + `tenancy.roles` (with `bindable_at` and optional `includes`, **no** `permissions`, **no** `custom_roles`) + `tenancy.creator_role`. Plat5 stores bindings, groups, invites, and `creator_role`, resolves the member's roles at the target node, and delegates policy evaluation to the external AuthZEN PDP (such as Cerbos or OPA).
+- **`authorizer` + `tenancy` without `roles`** — no `roles`, `creator_role`, `custom_roles`, `roles_property`, `require_roles`, or `kinds.<k>.bind_creator`. The external PDP (such as Topaz, OpenFGA, or SpiceDB) owns both assignments/relationships and decisions.
 
-In all configurations, Plat5 handles authentication, slug-to-ULID resolution, membership, org security policies, credential narrowing, rate limiting, and audit.
+In all configurations, Plat5 handles authentication, admission, credential narrowing, rate limiting, upstream signing, and audit.
 
 Runtime PDP wiring (`AUTHORIZER_URL`, `AUTHORIZER_TOKEN`, `AUTHORIZER_TIMEOUT`, `AUTHORIZER_CACHE_TTL`, `AUTHORIZER_NEGATIVE_CACHE_TTL`) belongs to the gateway and identity process environment ([`reference/env.md`](../env.md)), never control-plane config revisions.
 
 ```yaml
-# External PDP owning both assignments and policy (e.g. Topaz / OpenFGA)
+# External PDP owning assignments and policy (user-first or multi-tenant, e.g. Topaz / OpenFGA)
 authorizer:
   mode: authzen
 
-# External PDP with Plat5-stored `roles` (e.g. Cerbos) — combine with top-level `roles` (without `permissions`) and `creator_role`
+# External PDP with Plat5-stored `tenancy.roles` (e.g. Cerbos)
 authorizer:
   mode: authzen
   roles_property: cerbos.roles
@@ -157,35 +177,38 @@ authorizer:
 
 | Field | Rule |
 |-------|------|
-| `authorizer` | External OpenID AuthZEN 1.0 PDP configuration. Combine with `roles` + `creator_role` (without `permissions` or `custom_roles`) so Plat5 stores bindings and passes resolved roles to the PDP, or omit `roles` to leave both assignments and policy to the PDP |
+| `authorizer` | External OpenID AuthZEN 1.0 PDP configuration. Works standalone (user-first without `tenancy`, or full-external `tenancy`) or combined with `tenancy.roles` + `tenancy.creator_role` (without `permissions` or `custom_roles`) |
 | `authorizer.mode` | External authorization protocol. Currently only `authzen` (OpenID AuthZEN 1.0) |
-| `authorizer.roles_property` | Optional property key inside AuthZEN `subject.properties` where Plat5 places the member's resolved role slugs when `authorizer` is combined with `roles`. Defaults to `roles`. Example: `cerbos.roles` produces `{"cerbos.roles": [...]}`. Valid only when `roles` is configured; cannot collide with `root_id` or `member_type` |
-| `authorizer.require_roles` | Optional adapter guardrail when `authorizer` is combined with `roles`. Default `false`: Plat5 always calls the AuthZEN PDP even when the member holds no roles at the node. Set `true` for PDPs (such as Cerbos) whose schema rejects empty role lists; Plat5 then denies locally without calling the PDP when resolved roles are empty. Valid only when `roles` is configured |
+| `authorizer.roles_property` | Optional property key inside AuthZEN `subject.properties` where Plat5 places the member's resolved role slugs on tree routes when `authorizer` is combined with `tenancy.roles`. Defaults to `roles`. Example: `cerbos.roles` produces `{"cerbos.roles": [...]}`. Valid only when `tenancy.roles` is configured; cannot collide with `root_id` or `member_type` |
+| `authorizer.require_roles` | Optional adapter guardrail on tree routes when `authorizer` is combined with `tenancy.roles`. Default `false`: Plat5 always calls the AuthZEN PDP even when the member holds no roles at the node. Set `true` for PDPs (such as Cerbos) whose schema rejects empty role lists; Plat5 then denies locally without calling the PDP when resolved roles are empty. Applies strictly to `scope: <kind>` routes (never `scope: user`). Valid only when `tenancy.roles` is configured |
 
 ### Record-level resources
 
-By default, the gateway checks every kind-scoped route against its scope node (`{ "type": "<scope_kind>", "id": "<leaf_node_id>" }`) using the route's `permissions` as AuthZEN action names. To check a specific record inside a node, set `resource: { type, id }` on the route or verb in a service file:
+On `scope: <kind>` routes, the gateway defaults to checking the scope node (`{ "type": "<scope_kind>", "id": "<leaf_node_id>" }`) unless `resource: { type, id }` is set. On `scope: user` routes, declaring both `resource: { type, id }` and `permissions` enables record-level AuthZEN enforcement at the edge:
 
 | Field | Rule |
 |-------|------|
-| `type` | AuthZEN `resource.type` name (e.g. `document`) |
-| `id` | AuthZEN `resource.id` template (e.g. `{doc_id}` or `{project.id}:{doc_id}`) |
+| `type` | AuthZEN `resource.type` name (e.g. `todo`, `document`) |
+| `id` | AuthZEN `resource.id` template (e.g. `{todo_id}`, `{user.id}`, or `{project.id}:{doc_id}`) |
 
 ```yaml
-- path: /documents/{doc_id}
-  resource: { type: document, id: "{project.id}:{doc_id}" }
+# scope: user
+- path: /todos/{todo_id}
+  resource: { type: todo, id: "{todo_id}" }
   methods:
-    GET:    { permissions: docs:read }
-    PATCH:  { permissions: docs:write }
-    DELETE: { permissions: docs:delete }
+    GET:    { permissions: todos_read }
+    PATCH:  { permissions: todos_write }
+    DELETE: { permissions: todos_delete }
 ```
 
 ### Wire contract
 
 Plat5 calls `POST {url}/access/v1/evaluation` for a single action and `POST {url}/access/v1/evaluations` for multi-permission OR routes (`evaluations_semantic: "permit_on_first_permit"`), `POST /access/routes` UI checks, and identity node-list filtering (`evaluations_semantic: "execute_all"`).
 
-- **Subject:** `{ "type": "member", "id": "<member_id>", "properties": { "root_id": "<root_id>", "member_type": "user" | "service_account" } }`. When `roles` is also configured, Plat5 places the member's resolved role slugs (including ancestor bindings, groups, and transitive `includes`) at `roles_property` (property key under `subject.properties`; default `roles`, e.g. `cerbos.roles` → `{"cerbos.roles": [...]}`), and short-circuits empty roles to deny only when `require_roles: true` is opted in.
-- **Resource:** Defaults to `{ "type": "<scope_kind>", "id": "<leaf_node_id>" }` (or the route's `resource: { type, id }` template filled with resolved IDs and route params), with `properties` carrying `root_id`, `<kind>_id` for each chain node, and `nodes`.
+- **Subject (kind routes):** `{ "type": "member", "id": "<member_id>", "properties": { "root_id": "<root_id>", "member_type": "user" | "service_account" } }`. When `tenancy.roles` is also configured, Plat5 places the member's resolved role slugs at `roles_property` (default `roles`), and short-circuits empty roles to deny only when `require_roles: true` is opted in.
+- **Subject (user routes):** `{ "type": "user", "id": "<user_id>" }` (no `properties`; never carries `root_id`, `member_type`, or `roles_property`).
+- **Resource (kind routes):** Defaults to `{ "type": "<scope_kind>", "id": "<leaf_node_id>" }` (or the route's `resource: { type, id }` template filled with resolved IDs and route params), with `properties` carrying `root_id`, `<kind>_id` for each chain node, and `nodes`.
+- **Resource (user routes):** `{ "type": "<resource.type>", "id": "<expanded resource.id>" }` (no `properties`).
 - **Action:** Each permission in the route's `permissions` (for kind list filtering in identity, the kind's `list_permission`). Gateway requests also include `action.properties: { "method": "<HTTP_METHOD>", "route": "<route_template>" }`.
 - **Context:** Gateway requests include `client_ip`, `request_id`, and matched route `params`.
 - **Fail closed:** Timeouts, transport errors, HTTP redirects, non-2xx responses, or invalid JSON return **503** `SERVICE_UNAVAILABLE`. A `decision: false` takes the same uniform **403** path (and failed-auth IP limiter) as built-in RBAC.
@@ -248,7 +271,7 @@ Fixed window: the first increment opens the window; the key's TTL is `window`. C
 
 ## Built-in services
 
-Declarative top-level `identity:` and `audit:` blocks in `plat5.yml` expose Plat5's built-in `identity` and `audit` service APIs through the gateway. The control plane expands them natively at plan/apply time from your `kinds`, authorization mode (`roles` / `authorizer`), and top-level `permission_separator` — no route generation step or separate `services/identity.yml` / `services/audit.yml` files are required.
+Declarative top-level `identity:` and `audit:` blocks in `plat5.yml` expose Plat5's built-in `identity` and `audit` service APIs through the gateway. The control plane expands them natively at plan/apply time from your optional `tenancy` block, authorization mode (`tenancy.roles` / `authorizer`), and top-level `permission_separator` — no route generation step or separate `services/identity.yml` / `services/audit.yml` files are required. When `tenancy:` is omitted, `identity: true` expands only the core user profile and personal API key routes (`/user`, `/user/keys`, `/user/keys/{key_id}`), and `audit: true` expands only `GET /user/audit-events`.
 
 ### Syntax
 
@@ -289,7 +312,7 @@ Expanded in every authorization configuration (`roles` only, `authorizer` + `rol
 |---|---|---|---|
 | `K` | `/` | `GET` `<p>:read`; `PATCH` `<p>:write`; `DELETE` `<p>:delete` | `/nodes/{K.id}` |
 | `K` | `/restore` | `POST` `<p>:delete`, with `allow_deleted: true` | `/nodes/{K.id}/restore` |
-| `P`, for a non-root `K` | `<collection>` | `GET` `any_member`, [filtered](../../concepts/access.md#lists); `POST` `<p>:create` | `/nodes/{P.id}/children/K` |
+| `P`, for a non-root `K` | `<collection>` | `GET` `any_member` + `credential_permissions: [<K.list_permission>]`, [filtered](../../concepts/access.md#lists); `POST` `<p>:create` | `/nodes/{P.id}/children/K` |
 | `K`, a root | `/membership` | `GET` `any_member` (caller's `Member`); `DELETE` `any_member` (leave tree) | `/nodes/{K.id}/members/{member.id}` |
 | `K`, a root | `/membership/keys` | `GET`, `POST` `any_member` (`require_jwt: true`) | `/nodes/{K.id}/members/{member.id}/keys` |
 | `K`, a root | `/membership/keys/{key_id}` | `PATCH`, `DELETE` `any_member` (`require_jwt: true`) | `/nodes/{K.id}/members/{member.id}/keys/{key_id}` |
@@ -306,13 +329,13 @@ Expanded in every authorization configuration (`roles` only, `authorizer` + `rol
 | `K`, a root | `/members/{member_id}/status` | `PATCH` `<p>:bindings:write` | `/nodes/{K.id}/members/{member_id}/status` |
 | `K`, a root | `/members/{member_id}/keys` | `GET` `<p>:bindings:read` | `/nodes/{K.id}/members/{member_id}/keys` |
 | `K`, a root | `/members/{member_id}/keys/{key_id}` | `DELETE` `<p>:bindings:write` | `/nodes/{K.id}/members/{member_id}/keys/{key_id}` |
-| `user`, for a root `K` | `<collection>` | `POST` | `/roots/K` |
+| `user`, for a root `K` (requires `tenancy`) | `<collection>` | `POST` | `/roots/K` |
 | `user` | `/user` | `GET`, `PATCH`, `DELETE` (`DELETE` has `require_jwt: true`) | `/users/{user.id}` |
-| `user` | `/user/nodes` | `GET` | `/users/{user.id}/nodes` |
-| `user` | `/user/memberships` | `GET` | `/users/{user.id}/memberships` |
+| `user` (requires `tenancy`) | `/user/nodes` | `GET` | `/users/{user.id}/nodes` |
+| `user` (requires `tenancy`) | `/user/memberships` | `GET` | `/users/{user.id}/memberships` |
 | `user` | `/user/keys` | `GET`, `POST` (`require_jwt: true`) | `/users/{user.id}/keys` |
 | `user` | `/user/keys/{key_id}` | `PATCH`, `DELETE` (`require_jwt: true`) | `/users/{user.id}/keys/{key_id}` |
-| `user` | `/user/invites/redeem` | `POST` | `/users/{user.id}/invites/redeem` |
+| `user` (requires `tenancy`) | `/user/invites/redeem` | `POST` | `/users/{user.id}/invites/redeem` |
 
 #### Layer B — Role & binding routes (when `roles` is configured)
 
@@ -362,7 +385,7 @@ A node's events include everything below it ([`reference/api/audit.md`](../api/a
 | `<p>:bindings:read` / `:write` | The node | Listing or changing who has access here, service accounts and their keys included. On a root, also listing and removing members, managing groups, custom roles, security policy, and invites to join |
 | `audit:read` | The node or an ancestor | Reading audit for the node and below |
 
-**These are defaults, not rules.** Use `permission_separator` to switch `:` to `_`, `.`, or `-`, or use `identity.overrides` / `audit.overrides` to rename permissions, opt built-in `user` routes (such as `GET /user` or `GET /user/memberships`, which default to no `permissions` and fail closed for narrowed credentials) into `permissions` for narrowed personal keys and JWTs, or drop routes via `exclude`. Identity's code hardcodes no permission names: lists use each kind's `list_permission` ([lists](../../concepts/access.md#lists)). Roles grant them like any permission; `*` grants all.
+**These are defaults, not rules.** Use `permission_separator` to switch `:` to `_`, `.`, or `-`, or use `identity.overrides` / `audit.overrides` to rename permissions, opt built-in `user` routes (such as `GET /user` or `GET /user/memberships`, which default to no `credential_permissions` and fail closed for narrowed credentials) into `credential_permissions` for narrowed personal keys and JWTs, or drop routes via `exclude`. Identity's code hardcodes no permission names: lists use each kind's `list_permission` ([lists](../../concepts/access.md#lists)). Roles grant them like any permission; `*` grants all.
 
 > **Common gotcha:** The default starting `plat5.yml` gives the `member` role only `<p>:read` (not `<p>:bindings:read`), so calling `GET /<roots>/{root}/members`, `GET …/bindings`, or `GET …/groups` as a `member` returns **403**. Either add `<p>:bindings:read` to the role in `plat5.yml`, override the route in `identity.overrides`, or use `POST /<roots>/{root}/members/lookup` (which requires only `any_member`) for author/assignee display names.
 

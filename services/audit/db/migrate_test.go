@@ -529,4 +529,29 @@ func TestSchemaHardeningConstraintsIndexesAndGuard(t *testing.T) {
 	if _, err := pool.Exec(ctx, `DELETE FROM audit_log_keys WHERE event_id = '01valid0'`); err == nil || !strings.Contains(err.Error(), "only added") {
 		t.Fatalf("audit_log_keys_guard must block DELETE: got %v", err)
 	}
+
+	// 5. audit_events_guard allows resource NULL -> non-NULL on pending->final UPDATE,
+	//    and blocks mutating resource when set at intent time.
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO audit_events (id, occurred_at, source, request_id, service, outcome, resource)
+		VALUES ('01res0', $1, 'gateway', 'req-res-guard-0', 'api', 'pending', 'todo:01a')
+	`, now); err != nil {
+		t.Fatalf("insert pending with resource: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		UPDATE audit_events SET outcome = 'responded', status = 200, resource = 'todo:01evil' WHERE id = '01res0'
+	`); err == nil || !strings.Contains(err.Error(), "only gain an outcome") {
+		t.Fatalf("guard must reject mutating non-null resource on update, got %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO audit_events (id, occurred_at, source, request_id, service, outcome)
+		VALUES ('01res1', $1, 'gateway', 'req-res-guard-1', 'api', 'pending')
+	`, now); err != nil {
+		t.Fatalf("insert pending without resource: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		UPDATE audit_events SET outcome = 'responded', status = 201, resource = 'todo:01b' WHERE id = '01res1'
+	`); err != nil {
+		t.Fatalf("guard must allow NULL -> non-NULL resource on pending->final update, got %v", err)
+	}
 }

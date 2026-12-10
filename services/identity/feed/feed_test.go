@@ -78,19 +78,60 @@ func TestParseResolvesIncludes(t *testing.T) {
 
 func TestParseRefuses(t *testing.T) {
 	for name, body := range map[string]string{
-		"no list permission": `{"kinds": {"organization": {}}}`,
-		"unknown parent":     `{"kinds": {"p": {"parent": "nope", "list_permission": "p:read"}}}`,
-		"bad kind name":      `{"kinds": {"Org": {"list_permission": "o:read"}}}`,
-		"bad grace":          `{"deletion_grace": "30 days", "kinds": {"o": {"list_permission": "o:read"}}}`,
-		"no kinds":           `{"kinds": {}}`,
-		"not json":           `{`,
-		"parent list":        `{"kinds": {"o": {"list_permission": "o:read"}, "p": {"parent": ["o"], "list_permission": "p:read"}}}`,
-		"unknown include":    `{"kinds": {"o": {"list_permission": "o:read"}}, "roles": {"r": {"includes": ["gone"], "permissions": [], "bindable_at": []}}}`,
-		"kind cycle":         `{"kinds": {"a": {"parent": "b", "list_permission": "a:read"}, "b": {"parent": "a", "list_permission": "b:read"}}}`,
-		"unknown feature":    `{"required_features": ["future_v99_feature"], "kinds": {"o": {"list_permission": "o:read"}}}`,
+		"no list permission":    `{"kinds": {"organization": {}}}`,
+		"unknown parent":        `{"kinds": {"p": {"parent": "nope", "list_permission": "p:read"}}}`,
+		"bad kind name":         `{"kinds": {"Org": {"list_permission": "o:read"}}}`,
+		"bad grace":             `{"deletion_grace": "30 days", "kinds": {"o": {"list_permission": "o:read"}}}`,
+		"roles without kinds":   `{"kinds": {}, "roles": {"admin": {"permissions": ["*"], "bindable_at": []}}}`,
+		"creator without kinds": `{"kinds": {}, "creator_role": "admin"}`,
+		"custom without kinds":  `{"kinds": {}, "custom_roles": {}}`,
+		"not json":              `{`,
+		"parent list":           `{"kinds": {"o": {"list_permission": "o:read"}, "p": {"parent": ["o"], "list_permission": "p:read"}}}`,
+		"unknown include":       `{"kinds": {"o": {"list_permission": "o:read"}}, "roles": {"r": {"includes": ["gone"], "permissions": [], "bindable_at": []}}}`,
+		"kind cycle":            `{"kinds": {"a": {"parent": "b", "list_permission": "a:read"}, "b": {"parent": "a", "list_permission": "b:read"}}}`,
+		"unknown feature":       `{"required_features": ["future_v99_feature"], "kinds": {"o": {"list_permission": "o:read"}}}`,
 	} {
 		if _, err := Parse([]byte(body)); err == nil {
 			t.Fatalf("%s: should be refused", name)
+		}
+	}
+}
+
+func TestParseOptionalTenancy(t *testing.T) {
+	// Pure user-first Layer 0 (no kinds, no authorizer).
+	s, err := Parse([]byte(`{
+		"revision": 1,
+		"required_features": ["optional_tenancy"],
+		"kinds": {}
+	}`))
+	if err != nil {
+		t.Fatalf("expected empty kinds to parse: %v", err)
+	}
+	if s.AuthzMode != "none" || len(s.Kinds) != 0 || s.ExternalAuthz() || s.ManagesRoles() {
+		t.Fatalf("unexpected Layer 0 snapshot: %+v", s)
+	}
+
+	// User-first with AuthZEN authorizer and no kinds.
+	env := &Authorizer{URL: "http://topaz:8383", Timeout: 2 * time.Second}
+	sAuthz, err := ParseWithAuthorizer([]byte(`{
+		"revision": 2,
+		"required_features": ["optional_tenancy"],
+		"authorizer": { "mode": "authzen" }
+	}`), env)
+	if err != nil {
+		t.Fatalf("expected user-first AuthZEN snapshot to parse: %v", err)
+	}
+	if sAuthz.AuthzMode != "external" || !sAuthz.ExternalAuthz() || sAuthz.ManagesRoles() || len(sAuthz.Kinds) != 0 {
+		t.Fatalf("unexpected user-first AuthZEN snapshot: %+v", sAuthz)
+	}
+
+	// User-first AuthZEN without kinds still refuses roles_property / require_roles.
+	for name, body := range map[string]string{
+		"roles_property": `{"revision": 3, "authorizer": {"mode": "authzen", "roles_property": "roles"}}`,
+		"require_roles":  `{"revision": 3, "authorizer": {"mode": "authzen", "require_roles": true}}`,
+	} {
+		if _, err := ParseWithAuthorizer([]byte(body), env); err == nil {
+			t.Fatalf("%s: expected error without kinds/roles", name)
 		}
 	}
 }
@@ -121,7 +162,7 @@ func TestFollowerLoadsAndFollows(t *testing.T) {
 		case "3":
 			if polls.Add(1) == 1 {
 				// A snapshot identity can't use: skipped, cursor moves past it.
-				_, _ = w.Write([]byte(`{"revision": 4, "kinds": {}}`))
+				_, _ = w.Write([]byte(`{"revision": 4, "kinds": {"organization": {}}}`))
 				return
 			}
 			w.WriteHeader(http.StatusNoContent)
@@ -483,7 +524,7 @@ func TestParseWave2AuthzModeRolesPropertyAndPerRootCreatorRole(t *testing.T) {
 	// 1. Flat-key roles_property allows dot-prefixed keys like root_id.roles and member_type.roles.
 	for _, prop := range []string{"root_id.roles", "member_type.roles"} {
 		s, err := ParseWithAuthorizer([]byte(`{
-			"revision": 4, "authz_mode": "external_with_roles", "deletion_grace": "30d",
+			"revision": 4, "deletion_grace": "30d",
 			"kinds": { "organization": { "list_permission": "organization:read" } },
 			"authorizer": { "mode": "authzen", "roles_property": "`+prop+`", "require_roles": true },
 			"roles": { "admin": { "bindable_at": ["organization"] } },
@@ -508,17 +549,9 @@ func TestParseWave2AuthzModeRolesPropertyAndPerRootCreatorRole(t *testing.T) {
 		t.Fatal("expected error for roles_property=member_type")
 	}
 
-	// 2. Mismatched authz_mode is rejected.
-	if _, err := Parse([]byte(`{
-		"revision": 1, "authz_mode": "external", "deletion_grace": "30d",
-		"kinds": { "organization": { "list_permission": "organization:read" } }
-	}`)); err == nil {
-		t.Fatal("expected authz_mode mismatch error")
-	}
-
-	// 3. Per-root creator_role + multi-root RootKindOf / SubtreeKinds / CreatorRoleFor.
+	// 2. Per-root creator_role + multi-root RootKindOf / SubtreeKinds / CreatorRoleFor.
 	sMulti, err := Parse([]byte(`{
-		"revision": 5, "authz_mode": "rbac", "deletion_grace": "30d",
+		"revision": 5, "deletion_grace": "30d",
 		"kinds": {
 			"organization": { "list_permission": "organization:read", "creator_role": "org_admin" },
 			"project": { "parent": "organization", "list_permission": "project:read" },
@@ -566,7 +599,7 @@ func TestParseWave2AuthzModeRolesPropertyAndPerRootCreatorRole(t *testing.T) {
 
 	// Standalone external authorizer rejects kinds.<root>.creator_role.
 	if _, err := ParseWithAuthorizer([]byte(`{
-		"revision": 1, "authz_mode": "external", "deletion_grace": "30d",
+		"revision": 1, "deletion_grace": "30d",
 		"kinds": { "organization": { "list_permission": "organization:read", "creator_role": "admin" } },
 		"authorizer": { "mode": "authzen" }
 	}`), env); err == nil {
@@ -577,7 +610,7 @@ func TestParseWave2AuthzModeRolesPropertyAndPerRootCreatorRole(t *testing.T) {
 func TestParseRequiredFeaturesAcceptsSupportedAndRefusesUnknown(t *testing.T) {
 	s, err := Parse([]byte(`{
 		"revision": 2,
-		"required_features": ["authorizer_require_roles", "per_root_creator_role", "policy_claims", "user_route_permissions"],
+		"required_features": ["authorizer_require_roles", "optional_tenancy", "per_root_creator_role", "policy_claims"],
 		"policy_claims": ["amr"],
 		"kinds": { "organization": { "list_permission": "organization:read" } }
 	}`))

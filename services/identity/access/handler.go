@@ -65,8 +65,7 @@ type AdmitRequest struct {
 		Kind string `json:"kind"`
 		Ref  string `json:"ref"`
 	} `json:"chain"`
-	AllowDeleted    bool `json:"allow_deleted"`
-	AllowScopedUser bool `json:"allow_scoped_user"`
+	AllowDeleted bool `json:"allow_deleted"`
 }
 
 type AdmitNode struct {
@@ -103,9 +102,8 @@ func (h *Handler) Admit(c fiber.Ctx) error {
 		return err
 	}
 	in := AdmitInput{
-		Credential:      req.Credential,
-		AllowDeleted:    req.AllowDeleted,
-		AllowScopedUser: req.AllowScopedUser,
+		Credential:   req.Credential,
+		AllowDeleted: req.AllowDeleted,
 	}
 	if req.IdP != nil {
 		claims := &IdPClaims{
@@ -444,13 +442,17 @@ func echoRequestID(c fiber.Ctx) {
 // evaluationIn is one evaluation as read: each part nil when it's absent.
 // context and properties are read past: accepted and ignored.
 type evaluationIn struct {
-	subject  *string // the member id
+	subject  *subjectIn
 	resource *resourceIn
 	action   *string // the permission
 }
 
+type subjectIn struct {
+	typ, id string
+}
+
 type resourceIn struct {
-	kind, nodeID string
+	typ, id string
 }
 
 // or fills e's missing parts from defaults. A part present replaces the
@@ -483,7 +485,34 @@ func (e evaluationIn) complete(path string) (Evaluation, error) {
 		}
 		return Evaluation{}, badRequest("%s needs a %s, in the item or at the top level.", path, missing.name)
 	}
-	return Evaluation{MemberID: *e.subject, Kind: e.resource.kind, NodeID: e.resource.nodeID, Permission: *e.action}, nil
+	prefix := ""
+	if path != "" {
+		prefix = path + "."
+	}
+	if e.subject.typ == SubjectTypeMember && !id.Valid(e.resource.id) {
+		return Evaluation{}, badRequest("%sresource.id must be a node id.", prefix)
+	}
+	return Evaluation{
+		SubjectType:  e.subject.typ,
+		SubjectID:    e.subject.id,
+		ResourceType: e.resource.typ,
+		ResourceID:   e.resource.id,
+		Permission:   *e.action,
+	}, nil
+}
+
+// isValidResourceSegment validates visible ASCII without '/' within maxLen.
+func isValidResourceSegment(s string, maxLen int) bool {
+	if len(s) == 0 || len(s) > maxLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x21 || b > 0x7e || b == '/' {
+			return false
+		}
+	}
+	return true
 }
 
 // readEvaluation reads subject, resource and action from an object, each
@@ -498,30 +527,39 @@ func readEvaluation(obj map[string]json.RawMessage, prefix string) (evaluationIn
 		if err != nil {
 			return e, err
 		}
-		if typ != "member" {
-			return e, badRequest("%ssubject.type must be \"member\".", prefix)
+		var what string
+		switch typ {
+		case SubjectTypeMember:
+			what = "a member id"
+		case SubjectTypeUser:
+			what = "a user id"
+		default:
+			return e, badRequest("%ssubject.type must be \"member\" or \"user\".", prefix)
 		}
-		memberID, err := idAt(s, prefix+"subject.id", "a member id")
+		subjectID, err := idAt(s, prefix+"subject.id", what)
 		if err != nil {
 			return e, err
 		}
-		e.subject = &memberID
+		e.subject = &subjectIn{typ: typ, id: subjectID}
 	}
 	if r, err := objectAt(obj["resource"], prefix+"resource"); err != nil {
 		return e, err
 	} else if r != nil {
-		kind, err := stringAt(r, prefix+"resource.type")
+		resType, err := stringAt(r, prefix+"resource.type")
 		if err != nil {
 			return e, err
 		}
-		if kind == "" {
-			return e, badRequest("%sresource.type must be a kind name.", prefix)
+		if !isValidResourceSegment(resType, 64) {
+			return e, badRequest("%sresource.type must be a valid resource type.", prefix)
 		}
-		nodeID, err := idAt(r, prefix+"resource.id", "a node id")
+		resID, err := stringAt(r, prefix+"resource.id")
 		if err != nil {
 			return e, err
 		}
-		e.resource = &resourceIn{kind: kind, nodeID: nodeID}
+		if !isValidResourceSegment(resID, 256) {
+			return e, badRequest("%sresource.id must be a valid resource id.", prefix)
+		}
+		e.resource = &resourceIn{typ: resType, id: resID}
 	}
 	if a, err := objectAt(obj["action"], prefix+"action"); err != nil {
 		return e, err

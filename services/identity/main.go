@@ -460,10 +460,12 @@ func newInternalApp(
 		orch.Post("/nodes/:node_id/restore", nodeHandler.Restore)
 	}
 
-	// POST /internal/plan only queries Postgres `nodes` (never reads config).
-	// Mount it before requireConfig so control-plane can still plan/apply a
-	// rollback when identity has not yet loaded a valid snapshot.
+	// POST /internal/plan and POST /internal/users/lookup only query Postgres
+	// (never read config). Mount them before requireConfig so control-plane can
+	// still plan/apply a rollback and internal services can resolve users even
+	// when identity has not yet loaded a snapshot.
 	nodeHandler.MountInternal(internalAPI)
+	memberHandler.MountInternal(internalAPI)
 	accessHandler.MountInternal(internalAPI.Group("", requireConfig))
 	accessHandler.MountAccess(traced("/access/v1").Group("", requireConfig))
 	return app

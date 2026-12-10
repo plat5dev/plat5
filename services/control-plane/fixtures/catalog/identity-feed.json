@@ -1,5 +1,4 @@
 {
-  "authz_mode": "rbac",
   "creator_role": "admin",
   "deletion_grace": "30d",
   "kinds": {

@@ -107,6 +107,7 @@ func setupWith(t *testing.T, config string) *env {
 	accessHandler := access.NewHandler(access.NewStore(pool, "plat5", e.store).WithClock(c.now), e.src)
 	accessHandler.MountInternal(e.internal.Group("/internal"))
 	nodes.NewHandler(nodeStore, e.src).MountInternal(e.internal.Group("/internal"))
+	NewHandler(e.store, e.src).MountInternal(e.internal.Group("/internal"))
 	accessHandler.MountAccess(e.internal.Group("/access/v1"))
 	return e
 }

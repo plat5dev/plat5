@@ -318,3 +318,44 @@ func TestParseIntentCompletedFinalFields(t *testing.T) {
 		t.Fatal("expected 422 for non-object details")
 	}
 }
+
+func TestValidateResource(t *testing.T) {
+	// Valid resource on intent, outcome, and service event.
+	intentBody := strings.Replace(userIntent, `"user_agent": null`, `"user_agent": null, "resource": "todo:01j9zx7t"`, 1)
+	in, _, err := ParseIntent("req-res-1", []byte(intentBody))
+	if err != nil || in.Resource == nil || *in.Resource != "todo:01j9zx7t" {
+		t.Fatalf("intent resource: %+v %v", in, err)
+	}
+	out, err := ParseOutcome("req-res-1", []byte(`{"outcome":"responded","status":201,"resource":"project:01p:sub"}`))
+	if err != nil || out.NamedResource == nil || *out.NamedResource != "project:01p:sub" {
+		t.Fatalf("outcome resource: %+v %v", out, err)
+	}
+	svcIn, _, err := ParseServiceEvent([]byte(`{
+		"idempotency_key": "k-res-1",
+		"occurred_at": "2026-10-08T18:30:00Z",
+		"service": "api",
+		"action": "todo.nudged",
+		"actor": {"type": "user", "user_id": "01u"},
+		"resource": "todo:01j9zx7t"
+	}`))
+	if err != nil || svcIn.Resource == nil || *svcIn.Resource != "todo:01j9zx7t" {
+		t.Fatalf("service event resource: %+v %v", svcIn, err)
+	}
+
+	for name, bad := range map[string]string{
+		"empty":        "",
+		"no colon":     "todo01",
+		"empty type":   ":01t",
+		"empty id":     "todo:",
+		"slash":        "todo:a/b",
+		"space":        "todo:a b",
+		"type too big": strings.Repeat("a", 65) + ":1",
+		"id too big":   "todo:" + strings.Repeat("a", 257),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := ParseOutcome("r", []byte(`{"outcome":"responded","status":200,"resource":"`+bad+`"}`)); fieldPaths(t, err)[0] != "resource" {
+				t.Fatalf("expected resource 422 for %q", bad)
+			}
+		})
+	}
+}

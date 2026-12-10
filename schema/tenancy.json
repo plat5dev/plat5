@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://plat5.com/schema/tenancy.json",
+  "title": "Tenancy",
+  "description": "Optional multi-tenant tree configuration: kinds, roles, creator_role, custom_roles, deletion_grace, reserved_slugs, and policy_claims.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["kinds"],
+  "properties": {
+    "deletion_grace": { "$ref": "settings.json#/properties/deletion_grace" },
+    "reserved_slugs": { "$ref": "settings.json#/properties/reserved_slugs" },
+    "policy_claims": { "$ref": "settings.json#/properties/policy_claims" },
+    "kinds": { "$ref": "kinds.json#/properties/kinds" },
+    "roles": { "$ref": "roles.json#/properties/roles" },
+    "creator_role": { "$ref": "roles.json#/properties/creator_role" },
+    "custom_roles": { "$ref": "roles.json#/properties/custom_roles" }
+  }
+}

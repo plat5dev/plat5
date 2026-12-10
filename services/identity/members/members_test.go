@@ -1,6 +1,7 @@
 package members
 
 import (
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -723,4 +724,38 @@ func TestListUserMemberships(t *testing.T) {
 	}
 	// Unknown user is 404.
 	e.expect(e.call("GET", "/users/"+id.New()+"/memberships", "", ""), 404, "unknown user")
+}
+
+func TestLookupUsersInternal(t *testing.T) {
+	e := setup(t)
+	alice := e.person("alice")
+	bob := e.person("bob")
+	carol := e.person("carol")
+	e.expect(e.call("PATCH", "/users/"+alice, "", `{"name": "Alice"}`), 200, "name alice")
+	e.expect(e.call("PATCH", "/users/"+bob, "", `{"name": "Bob"}`), 200, "name bob")
+	e.expect(e.call("PATCH", "/users/"+bob+"/status", "", `{"status": "suspended"}`), 200, "suspend bob")
+	e.expect(e.call("DELETE", "/users/"+carol, "", ""), 204, "delete carol")
+
+	unknown := id.New()
+	body := fmt.Sprintf(`{"user_ids":[%q, %q, %q, %q, %q]}`, alice, bob, carol, unknown, alice)
+	r := e.send(e.internal, "POST", "/internal/users/lookup", nil, body)
+	e.expect(r, 200, "lookup users")
+	got := r.list("users")
+	if len(got) != 2 {
+		t.Fatalf("got %d users (%v), want 2 (active alice + suspended bob; deleted/unknown omitted)", len(got), got)
+	}
+	byID := map[string]map[string]any{}
+	for _, u := range got {
+		byID[u["id"].(string)] = u
+	}
+	if byID[alice]["name"] != "Alice" || byID[alice]["status"] != StatusActive {
+		t.Fatalf("alice mismatch: %v", byID[alice])
+	}
+	if byID[bob]["name"] != "Bob" || byID[bob]["status"] != StatusSuspended {
+		t.Fatalf("bob mismatch: %v", byID[bob])
+	}
+
+	// Validation errors -> 422.
+	e.expect(e.send(e.internal, "POST", "/internal/users/lookup", nil, `{"user_ids":[]}`), 422, "empty user_ids")
+	e.expect(e.send(e.internal, "POST", "/internal/users/lookup", nil, `{"user_ids":["bad"]}`), 422, "invalid ulid")
 }

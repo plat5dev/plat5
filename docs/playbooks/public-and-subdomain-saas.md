@@ -7,27 +7,28 @@ Serve unauthenticated public endpoints (status pages, docs, webhooks), external 
 Declare your kinds and roles in `plat5.yml`:
 
 ```yaml
-kinds:
-  organization:
-    path: /orgs/{organization}
-    list_permission: organization:read
-  project:
-    parent: organization
-    path: /projects/{project}
-    list_permission: project:read
-    bind_creator: false
+tenancy:
+  kinds:
+    organization:
+      path: /orgs/{organization}
+      list_permission: organization:read
+    project:
+      parent: organization
+      path: /projects/{project}
+      list_permission: project:read
+      bind_creator: false
 
-roles:
-  admin:
-    permissions: ["*"]
-    bindable_at: [organization, project]
-  member:
-    permissions: [organization:read]
-    bindable_at: [organization]
-  editor:
-    permissions: [project:read, project:write]
-    bindable_at: [organization, project]
-creator_role: admin
+  roles:
+    admin:
+      permissions: ["*"]
+      bindable_at: [organization, project]
+    member:
+      permissions: [organization:read]
+      bindable_at: [organization]
+    editor:
+      permissions: [project:read, project:write]
+      bindable_at: [organization, project]
+  creator_role: admin
 
 identity: true
 audit: true

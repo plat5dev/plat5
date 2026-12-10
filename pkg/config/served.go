@@ -21,10 +21,16 @@ const (
 	// (forwarded by gateway and enforced by identity).
 	FeaturePolicyClaims = "policy_claims"
 
-	// FeatureUserRoutePermissions marks feed snapshots containing one or more
-	// `user`-scoped routes that declare `permissions` (enforced by gateway and
-	// admitted by identity via `allow_scoped_user`).
-	FeatureUserRoutePermissions = "user_route_permissions"
+	// FeatureCredentialPermissions marks gateway feed snapshots containing one or
+	// more routes that declare `credential_permissions`.
+	FeatureCredentialPermissions = "credential_permissions"
+
+	// FeatureUserRouteAuthorizer marks gateway feed snapshots containing one or
+	// more `user`-scoped routes that declare AuthZEN `resource` + `permissions`.
+	FeatureUserRouteAuthorizer = "user_route_authorizer"
+
+	// FeatureOptionalTenancy marks feed snapshots without `tenancy` (zero kinds).
+	FeatureOptionalTenancy = "optional_tenancy"
 
 	// FeaturePerRootCreatorRole marks identity feed snapshots where one or more
 	// root kinds declare a per-root `creator_role` override.
@@ -126,7 +132,7 @@ func ServedOf(checked *Checked) (*Served, error) {
 	if err != nil {
 		return nil, err
 	}
-	id, err := toJSONMap(identityBody(checked.Config, checked.Services, checked.RoutePermissions, checked.RoutePermissionRoots))
+	id, err := toJSONMap(identityBody(checked.Config, checked.RoutePermissions, checked.RoutePermissionRoots))
 	if err != nil {
 		return nil, err
 	}
@@ -181,10 +187,21 @@ func hasRequireJWTRoute(services map[string]ExpandedService) bool {
 	return false
 }
 
-func hasUserRoutePermissions(services map[string]ExpandedService) bool {
+func hasCredentialPermissionsRoute(services map[string]ExpandedService) bool {
 	for _, svc := range services {
 		for _, r := range svc.Routes {
-			if r.Scope == UserScope && r.Permissions != nil {
+			if len(r.CredentialPermissions) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasUserRouteAuthorizer(services map[string]ExpandedService) bool {
+	for _, svc := range services {
+		for _, r := range svc.Routes {
+			if r.Scope == UserScope && r.Resource != nil {
 				return true
 			}
 		}
@@ -200,18 +217,24 @@ func gatewayRequiredFeatures(c *Config, services map[string]ExpandedService) []s
 	if hasRequireJWTRoute(services) {
 		out = append(out, FeatureRouteRequireJWT)
 	}
-	if len(c.PolicyClaims) > 0 {
+	if len(c.PolicyClaims()) > 0 {
 		out = append(out, FeaturePolicyClaims)
 	}
-	if hasUserRoutePermissions(services) {
-		out = append(out, FeatureUserRoutePermissions)
+	if hasCredentialPermissionsRoute(services) {
+		out = append(out, FeatureCredentialPermissions)
+	}
+	if hasUserRouteAuthorizer(services) {
+		out = append(out, FeatureUserRouteAuthorizer)
+	}
+	if !c.HasTenancy() {
+		out = append(out, FeatureOptionalTenancy)
 	}
 	sort.Strings(out)
 	return out
 }
 
 func hasPerRootCreatorRole(c *Config) bool {
-	for _, k := range c.Kinds {
+	for _, k := range c.Kinds() {
 		if k.Root() && k.CreatorRole != "" {
 			return true
 		}
@@ -219,19 +242,19 @@ func hasPerRootCreatorRole(c *Config) bool {
 	return false
 }
 
-func identityRequiredFeatures(c *Config, services map[string]ExpandedService) []string {
+func identityRequiredFeatures(c *Config) []string {
 	var out []string
 	if c.Authorizer != nil && c.Authorizer.RequireRolesEnabled() {
 		out = append(out, FeatureAuthorizerRequireRoles)
 	}
-	if len(c.PolicyClaims) > 0 {
+	if len(c.PolicyClaims()) > 0 {
 		out = append(out, FeaturePolicyClaims)
-	}
-	if hasUserRoutePermissions(services) {
-		out = append(out, FeatureUserRoutePermissions)
 	}
 	if hasPerRootCreatorRole(c) {
 		out = append(out, FeaturePerRootCreatorRole)
+	}
+	if !c.HasTenancy() {
+		out = append(out, FeatureOptionalTenancy)
 	}
 	sort.Strings(out)
 	return out
@@ -250,10 +273,13 @@ func gatewayBody(c *Config, services map[string]ExpandedService) map[string]any 
 	if svcs == nil {
 		svcs = map[string]ExpandedService{}
 	}
+	kinds := c.Kinds()
+	if kinds == nil {
+		kinds = map[string]Kind{}
+	}
 	filled := c.Defaults.Filled()
 	out := map[string]any{
-		"authz_mode":  c.AuthzMode(),
-		"kinds":       c.Kinds,
+		"kinds":       kinds,
 		"services":    svcs,
 		"rate_limits": rl,
 		"defaults": map[string]any{
@@ -262,10 +288,10 @@ func gatewayBody(c *Config, services map[string]ExpandedService) map[string]any 
 			"max_body_bytes": filled.MaxBodyBytes,
 		},
 	}
-	if len(c.PolicyClaims) > 0 {
-		claims := append([]string(nil), c.PolicyClaims...)
-		sort.Strings(claims)
-		out["policy_claims"] = claims
+	if claims := c.PolicyClaims(); len(claims) > 0 {
+		cp := append([]string(nil), claims...)
+		sort.Strings(cp)
+		out["policy_claims"] = cp
 	}
 	if c.Authorizer != nil {
 		out["authorizer"] = servedAuthorizer(c, c.Authorizer)
@@ -297,8 +323,9 @@ func rateLimitTiers(c *Config) []string {
 }
 
 func declaredCustomPermissions(c *Config) map[string]servedPermission {
-	out := make(map[string]servedPermission, len(c.CustomRoles.Permissions))
-	for perm, meta := range c.CustomRoles.Permissions {
+	cr := c.CustomRoles()
+	out := make(map[string]servedPermission, len(cr.Permissions))
+	for perm, meta := range cr.Permissions {
 		bindable := append([]string(nil), meta.BindableAt...)
 		if bindable == nil {
 			bindable = []string{}
@@ -326,10 +353,11 @@ func permissionCatalog(c *Config, routePermissions map[string]bool, routePermRoo
 		usedRoots[perm][rootKind] = true
 	}
 
-	for p := range c.CustomRoles.Permissions {
+	cr := c.CustomRoles()
+	for p := range cr.Permissions {
 		allKeys[p] = true
 	}
-	for kName, k := range c.Kinds {
+	for kName, k := range c.Kinds() {
 		allKeys[k.ListPermission] = true
 		addUsedRoot(k.ListPermission, c.RootKindOf(kName))
 	}
@@ -341,7 +369,7 @@ func permissionCatalog(c *Config, routePermissions map[string]bool, routePermRoo
 			addUsedRoot(p, r)
 		}
 	}
-	for _, r := range c.Roles {
+	for _, r := range c.Roles() {
 		for _, p := range r.Permissions {
 			if p != "*" {
 				allKeys[p] = true
@@ -371,7 +399,7 @@ func permissionCatalog(c *Config, routePermissions map[string]bool, routePermRoo
 
 	out := make(map[string]servedPermission, len(allKeys))
 	for perm := range allKeys {
-		if meta, ok := c.CustomRoles.Permissions[perm]; ok {
+		if meta, ok := cr.Permissions[perm]; ok {
 			var bindable []string
 			if len(meta.BindableAt) > 0 {
 				bindable = append([]string(nil), meta.BindableAt...)
@@ -394,22 +422,25 @@ func permissionCatalog(c *Config, routePermissions map[string]bool, routePermRoo
 	return out
 }
 
-func identityBody(c *Config, services map[string]ExpandedService, routePermissions map[string]bool, routePermRoots map[string]map[string]bool) map[string]any {
-	reserved := c.ReservedSlugs
+func identityBody(c *Config, routePermissions map[string]bool, routePermRoots map[string]map[string]bool) map[string]any {
+	reserved := c.ReservedSlugs()
 	if reserved == nil {
 		reserved = []string{}
 	}
+	kinds := c.Kinds()
+	if kinds == nil {
+		kinds = map[string]Kind{}
+	}
 	out := map[string]any{
-		"authz_mode":           c.AuthzMode(),
 		"deletion_grace":       c.EffectiveDeletionGrace(),
 		"permission_separator": c.EffectivePermissionSeparator(),
 		"reserved_slugs":       reserved,
-		"kinds":                c.Kinds,
+		"kinds":                kinds,
 	}
-	if len(c.PolicyClaims) > 0 {
-		claims := append([]string(nil), c.PolicyClaims...)
-		sort.Strings(claims)
-		out["policy_claims"] = claims
+	if claims := c.PolicyClaims(); len(claims) > 0 {
+		cp := append([]string(nil), claims...)
+		sort.Strings(cp)
+		out["policy_claims"] = cp
 	}
 	if tiers := rateLimitTiers(c); len(tiers) > 0 {
 		out["rate_limit_tiers"] = tiers
@@ -418,12 +449,12 @@ func identityBody(c *Config, services map[string]ExpandedService, routePermissio
 		out["authorizer"] = servedAuthorizer(c, c.Authorizer)
 	}
 	if c.ManagesRoles() {
-		out["roles"] = c.Roles
-		if c.CreatorRole != "" {
-			out["creator_role"] = c.CreatorRole
+		out["roles"] = c.Roles()
+		if cr := c.CreatorRole(); cr != "" {
+			out["creator_role"] = cr
 		}
 		if c.Authorizer == nil {
-			if c.CustomRoles.Enabled {
+			if c.CustomRoles().Enabled {
 				out["custom_roles"] = servedCustomRoles{
 					Permissions: declaredCustomPermissions(c),
 				}
@@ -431,7 +462,7 @@ func identityBody(c *Config, services map[string]ExpandedService, routePermissio
 			out["permission_catalog"] = permissionCatalog(c, routePermissions, routePermRoots)
 		}
 	}
-	if feats := identityRequiredFeatures(c, services); len(feats) > 0 {
+	if feats := identityRequiredFeatures(c); len(feats) > 0 {
 		out["required_features"] = feats
 	}
 	return out
@@ -495,7 +526,7 @@ func servicesBody(c *Config, services map[string]ExpandedService) map[string]any
 			seenIdx[dk] = len(routes)
 			nodeParam := ""
 			userParam := ""
-			if _, isKind := c.Kinds[r.Scope]; isKind {
+			if _, isKind := c.Kinds()[r.Scope]; isKind {
 				nodeParam = r.Scope + ".id"
 			} else if r.Scope == UserScope && hasPathSegment(r.Upstream, "{user.id}") {
 				userParam = "user.id"

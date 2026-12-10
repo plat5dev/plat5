@@ -17,26 +17,28 @@ func (f countsFunc) PlanCounts(ctx context.Context, req plan.CountsRequest, reqI
 
 func baseFlat() map[string]any {
 	return map[string]any{
-		"kinds": map[string]any{
-			"organization": map[string]any{
-				"path":            "/orgs/{organization}",
-				"list_permission": "organization:read",
+		"tenancy": map[string]any{
+			"kinds": map[string]any{
+				"organization": map[string]any{
+					"path":            "/orgs/{organization}",
+					"list_permission": "organization:read",
+				},
+				"project": map[string]any{
+					"parent":          "organization",
+					"path":            "/projects/{project}",
+					"list_permission": "project:read",
+					"bind_creator":    false,
+				},
 			},
-			"project": map[string]any{
-				"parent":          "organization",
-				"path":            "/projects/{project}",
-				"list_permission": "project:read",
-				"bind_creator":    false,
+			"roles": map[string]any{
+				"admin": map[string]any{
+					"bindable_at": []any{"organization", "project"},
+					"permissions": []any{"*"},
+				},
 			},
+			"creator_role": "admin",
 		},
-		"roles": map[string]any{
-			"admin": map[string]any{
-				"bindable_at": []any{"organization", "project"},
-				"permissions": []any{"*"},
-			},
-		},
-		"creator_role": "admin",
-		"identity":     true,
+		"identity": true,
 		"services": map[string]any{
 			"api": map[string]any{
 				"url": "http://api:3000",
@@ -153,8 +155,9 @@ func TestPlanDiffsBlindSpotsAndErrorInterface(t *testing.T) {
 
 	// Removing a kind with live nodes blocks ApplyPlan and returns *plan.RefusedError via errors.As.
 	withoutProj := baseFlat()
-	delete(withoutProj["kinds"].(map[string]any), "project")
-	withoutProj["roles"].(map[string]any)["admin"].(map[string]any)["bindable_at"] = []any{"organization"}
+	ten := withoutProj["tenancy"].(map[string]any)
+	delete(ten["kinds"].(map[string]any), "project")
+	ten["roles"].(map[string]any)["admin"].(map[string]any)["bindable_at"] = []any{"organization"}
 	delete(withoutProj["services"].(map[string]any)["api"].(map[string]any)["scopes"].(map[string]any), "project")
 	withoutProj["services"].(map[string]any)["api"].(map[string]any)["scopes"].(map[string]any)["public"] = map[string]any{
 		"routes": []any{map[string]any{"path": "/health", "methods": []any{"GET"}}},
@@ -167,7 +170,7 @@ func TestPlanDiffsBlindSpotsAndErrorInterface(t *testing.T) {
 	})
 	_, err = plan.ApplyPlan(context.Background(), 1, s1, s2, &plan.Expect{Revision: 1}, fakeCounts, "req-6")
 	var refused *plan.RefusedError
-	if !errors.As(err, &refused) || refused.Kind != plan.RefusedInvalid || len(refused.Fields) != 1 || refused.Fields[0].Path != "kinds.project" {
+	if !errors.As(err, &refused) || refused.Kind != plan.RefusedInvalid || len(refused.Fields) != 1 || refused.Fields[0].Path != "tenancy.kinds.project" {
 		t.Fatalf("expected blocked kind *plan.RefusedError, got %v", err)
 	}
 }
@@ -195,11 +198,11 @@ func TestPlanGuardPolicyClaimsRemoval(t *testing.T) {
 	sEmpty := mustServed(t, fBase)
 
 	fTwo := baseFlat()
-	fTwo["policy_claims"] = []any{"amr", "idp_connection"}
+	fTwo["tenancy"].(map[string]any)["policy_claims"] = []any{"amr", "idp_connection"}
 	sTwo := mustServed(t, fTwo)
 
 	fOne := baseFlat()
-	fOne["policy_claims"] = []any{"idp_connection"}
+	fOne["tenancy"].(map[string]any)["policy_claims"] = []any{"idp_connection"}
 	sOne := mustServed(t, fOne)
 
 	// 1. Adding policy_claims does NOT call PlanCounts and emits no destructive warning.
@@ -261,7 +264,7 @@ func TestPlanGuardPolicyClaimsRemoval(t *testing.T) {
 	}
 	_, err = plan.ApplyPlan(context.Background(), 2, sTwo, sOne, &plan.Expect{Revision: 2}, inUseCounts, "req-rm-blocked-apply")
 	var refused *plan.RefusedError
-	if !errors.As(err, &refused) || refused.Kind != plan.RefusedInvalid || len(refused.Fields) != 1 || refused.Fields[0].Path != "policy_claims" {
+	if !errors.As(err, &refused) || refused.Kind != plan.RefusedInvalid || len(refused.Fields) != 1 || refused.Fields[0].Path != "tenancy.policy_claims" {
 		t.Fatalf("expected blocked policy_claims RefusedInvalid, got %v", err)
 	}
 
@@ -310,22 +313,32 @@ func TestPlanGuardAuthzModeSwitches(t *testing.T) {
 
 	extRolesFlat := baseFlat()
 	extRolesFlat["authorizer"] = map[string]any{"mode": "authzen", "roles_property": "roles"}
-	for _, r := range extRolesFlat["roles"].(map[string]any) {
+	for _, r := range extRolesFlat["tenancy"].(map[string]any)["roles"].(map[string]any) {
 		delete(r.(map[string]any), "permissions")
 	}
 	sExtRoles := mustServed(t, extRolesFlat)
 
 	extFlat := baseFlat()
-	delete(extFlat, "roles")
-	delete(extFlat, "creator_role")
-	delete(extFlat["kinds"].(map[string]any)["project"].(map[string]any), "bind_creator")
+	extTen := extFlat["tenancy"].(map[string]any)
+	delete(extTen, "roles")
+	delete(extTen, "creator_role")
+	delete(extTen["kinds"].(map[string]any)["project"].(map[string]any), "bind_creator")
 	extFlat["authorizer"] = map[string]any{"mode": "authzen"}
 	sExt := mustServed(t, extFlat)
 
-	// Initial apply in RBAC emits no authz_mode setting line or warning; initial apply in external is non-destructive add.
+	// Initial apply in none (user-only) emits no authz_mode setting line; initial apply in RBAC or external is a non-destructive add.
+	userOnlyFlat := map[string]any{"identity": true}
+	sNone := mustServed(t, userOnlyFlat)
+	pInitNone, err := plan.MakePlan(context.Background(), 0, nil, sNone, plan.NoCounts{}, "init-none")
+	if err != nil || findChange(pInitNone, plan.WhatSetting, "authz_mode") != nil || hasWarning(pInitNone, plan.WarningAuthzModeSwitch) {
+		t.Fatalf("initial user-only should omit authz_mode warning, got err=%v changes=%+v warnings=%+v", err, pInitNone.Changes, pInitNone.Warnings)
+	}
 	pInitRBAC, err := plan.MakePlan(context.Background(), 0, nil, sRBAC, plan.NoCounts{}, "init-rbac")
-	if err != nil || findChange(pInitRBAC, plan.WhatSetting, "authz_mode") != nil || hasWarning(pInitRBAC, plan.WarningAuthzModeSwitch) {
-		t.Fatalf("initial RBAC should omit authz_mode warning, got err=%v changes=%+v warnings=%+v", err, pInitRBAC.Changes, pInitRBAC.Warnings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ch := findChange(pInitRBAC, plan.WhatSetting, "authz_mode"); ch == nil || ch.Op != plan.OpAdd || ch.Destructive || hasWarning(pInitRBAC, plan.WarningAuthzModeSwitch) {
+		t.Fatalf("initial RBAC should be non-destructive add, got change=%+v warnings=%+v", ch, pInitRBAC.Warnings)
 	}
 	pInitExt, err := plan.MakePlan(context.Background(), 0, nil, sExt, plan.NoCounts{}, "init-ext")
 	if err != nil {

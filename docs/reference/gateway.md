@@ -19,7 +19,7 @@ Every credential arrives in `Authorization: Bearer`. Three dot-separated segment
 
 ```
 POST {IDENTITY_INTERNAL_URL}/internal/admit
-{ "credential" | "idp", "chain": [{ "kind", "ref" }], "allow_deleted", "allow_scoped_user"? }
+{ "credential" | "idp", "chain": [{ "kind", "ref" }], "allow_deleted" }
 → { "valid", "key_id", "key_type", "jwt_authenticated", "allowed_cidrs", "root_allowed_cidrs",
     "credential_permissions", "allowed_roots", "nodes": [{ "kind", "id" }], "member_id",
     "member_type", "user_id", "permissions", "roles", "rate_limit_tier", "expires_at",
@@ -116,8 +116,8 @@ Each `allowed` runs the gateway's own route match, admit (using the admit cache)
 |-----------|-----------|
 | None matches the path and method | `false` |
 | `public` | `true` |
-| `user` | `true` when admit returns a `user_id` and either the credential is unrestricted (and an interactive unscoped JWT when `require_jwt: true`) or the credential is narrowed (personal key with `allow_user_scope: true` and `allowed_permissions`, or scoped JWT) and matches one of the route's declared `permissions`; `false` otherwise |
-| A kind | `true` when admit accepts the caller on the chain (a deleted node only on an `allow_deleted` route), the root's `allowed_cidrs` permits the client IP, `require_jwt: true` (if set) is satisfied, and either built-in permissions or the configured top-level `authorizer` (batched) allows the route |
+| `user` | `true` when admit returns a `user_id`, `require_jwt: true` (if set) is satisfied, and either (a) on a route with `resource` + `permissions`, credential narrowing (if any) and the batched external AuthZEN `authorizer` (`subject: user:<user_id>`) allow the route, or (b) on a route without `resource`, the credential is unrestricted or matches one of the route's declared `credential_permissions`; `false` otherwise |
+| A kind | `true` when admit accepts the caller on the chain (a deleted node only on an `allow_deleted` route), the root's `allowed_cidrs` permits the client IP, `require_jwt: true` (if set) is satisfied, and either `any_member` (plus matching `credential_permissions` if narrowed), built-in permissions, or the configured top-level `authorizer` (batched) allows the route |
 
 - **Credential.** Missing, malformed, or locally refused JWT → **401**. Any admit answering `valid: false` makes the whole call **401** (counted once by the failed-auth limiter when enabled). A batch that needs no admit (all `public` or unmatched) never calls identity.
 - **Rate limit.** When rate limiting is enabled and `defaults.rate_limit` is set, counted once per call against `defaults.rate_limit` per admitted credential (or by client IP when the batch needs no admit), with `X-RateLimit-*` on 200 and 429.
@@ -135,7 +135,7 @@ TLS terminates at the edge or load balancer, not the gateway. Services behind th
 
 ## Outbound authorizer
 
-When top-level `authorizer` is configured (standalone or combined with Plat5-stored `roles`; [`plat5.yml` authorizer](config/plat5-yml.md#authorizer)), every permission-gated kind route consults that external OpenID AuthZEN 1.0 PDP (using the route's `resource: { type, id }` template when set, or the route's target node). Decisions fail closed (**503** on timeout/error), respect credential permission narrowing, and batch into one `/access/v1/evaluations` call during `POST /access/routes`. `AUTHORIZER_CACHE_TTL` and `AUTHORIZER_NEGATIVE_CACHE_TTL` control response caching (`0s` by default for immediate consistency).
+When top-level `authorizer` is configured (user-first without `tenancy`, standalone with `tenancy`, or combined with Plat5-stored `tenancy.roles`; [`plat5.yml` authorizer](config/plat5-yml.md#authorizer)), every permission-gated kind route and every `scope: user` route with `resource` + `permissions` consults that external OpenID AuthZEN 1.0 PDP. Decisions fail closed (**503** on timeout/error), respect credential permission narrowing, and batch into one `/access/v1/evaluations` call during `POST /access/routes`. `AUTHORIZER_CACHE_TTL` and `AUTHORIZER_NEGATIVE_CACHE_TTL` control response caching (`0s` by default for immediate consistency).
 
 ## CORS
 

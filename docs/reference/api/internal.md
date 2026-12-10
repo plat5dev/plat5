@@ -13,8 +13,7 @@ POST /internal/admit
 {
   "credential": "e10s-uk-1-…",         // or "e10s-mk-1-…", "e10s-sa-1-…", or "idp": { "issuer", "subject", "name"?, "email"?, "scopes"?, "claims"? }
   "chain": [ { "kind": "organization", "ref": "gruow" }, { "kind": "project", "ref": "gatheroom" } ],
-  "allow_deleted": false,
-  "allow_scoped_user": false
+  "allow_deleted": false
 }
 → 200
 {
@@ -44,9 +43,9 @@ POST /internal/admit
 3. **Root security policy & member.** For a personal `user_key` with `allow_tree_scope: false`, admit refuses access before touching any tree (`member_id: null`). Otherwise load the resolved root's security policy (`root_allowed_cidrs`, `allow_personal_keys`, `allow_member_keys`, `allow_service_account_keys`, `required_idp_claims`). For a personal `user_key` when `allow_personal_keys` is `false`, a human `member_key` when `allow_member_keys` is `false`, a `service_account_key` when `allow_service_account_keys` is `false`, or a JWT whose forwarded `idp.claims` fail `required_idp_claims`, admit refuses access in this tree (`member_id: null`, empty `nodes` and `permissions`). Otherwise find the caller's active, unsuspended member in the chain's tree (for a `member_key` or `service_account_key`, specifically that key's `member_id` in that root; for a `user_key`, checking `allowed_roots`).
 4. **Permissions & roles.** Whenever `roles` is configured, `roles` contains the member's sorted, deduplicated predefined role slugs held on the chain (direct bindings, group bindings, and transitive `includes`). Without `authorizer`, `permissions` is the union of those roles' permissions (plus custom roles when `custom_roles` is enabled, [`concepts/access.md`](../../concepts/access.md#resolution)). When `authorizer` is configured, `permissions` is empty and the gateway consults the external PDP (passing `roles` at `authorizer.roles_property` when `roles` is also configured; only short-circuiting empty `roles` to deny when `authorizer.require_roles: true` is opted in). `member_type` is `"user"` or `"service_account"` (`null` when not admitted as a member). The gateway intersects route permissions with `credential_permissions` identically across all configurations (`*` is never a wildcard on credential permissions). `rate_limit_tier` is the resolved root's tier on kind routes or the user's tier on user routes (`null` when unset). `expires_at` is the earliest RFC 3339 UTC expiration among the key and the counting bindings (`null` when none expire), used by the gateway to cap its admit cache TTL.
 
-An empty `chain` is a user route: `nodes`, `member_id`, and `permissions` are empty, and `rate_limit_tier` is the user's `rate_limit_tier` (`null` when unset). For an un-narrowed user credential (unscoped JWT or unrestricted `user_key` with `allow_user_scope: true`, `allow_tree_scope: true`, and empty `allowed_roots`), `user_id` is the user's id and `allowed_roots` is `null`. A valid service account, `member_key`, or personal `user_key` with `allow_user_scope: false` always returns `valid: true` with `user_id: null`, which the gateway rejects with **403** on user routes.
+An empty `chain` is a user route: `nodes`, `member_id`, and `permissions` are empty, and `rate_limit_tier` is the user's `rate_limit_tier` (`null` when unset). For any valid user credential with `allow_user_scope: true` (any JWT, or any personal `user_key` with `allow_user_scope: true` — including narrowed or root-restricted keys), admit returns `user_id`, `credential_permissions`, and `allowed_roots` (`[]` when `allow_tree_scope: false`, the root IDs when `allowed_roots` is non-empty, or `null` when unrestricted). A valid service account, `member_key`, or personal `user_key` with `allow_user_scope: false` always returns `valid: true` with `user_id: null`, which the gateway rejects with **403** on user routes.
 
-A personal `user_key` narrowed by `allowed_permissions`, `allowed_roots`, or `allow_tree_scope: false` (with `allow_user_scope: true`), or a JWT carrying the configured scope claim, returns `user_id: null` unless `allow_scoped_user: true` is sent (keeping older gateways fail-closed during rolling upgrades). With `allow_scoped_user: true`, admit returns `user_id`, `credential_permissions`, and `allowed_roots` (`[]` when `allow_tree_scope: false`, the root IDs when `allowed_roots` is non-empty, or `null` when unrestricted). The gateway forwards `X-Plat5-Allowed-Roots` and `X-Plat5-Credential-Permissions` only to built-in `identity`, and permits narrowed credentials only on `user` routes declaring a matching permission (rejecting un-permissioned `user` routes with **403**).
+The gateway forwards `X-Plat5-Allowed-Roots` and `X-Plat5-Credential-Permissions` only to built-in `identity`. On `scope: user` routes declaring `resource` + `permissions`, the gateway intersects `permissions` with `credential_permissions` and evaluates `subject: user:<user_id>` against the external AuthZEN `authorizer`. On `scope: user` routes without `resource`, narrowed credentials pass only when the route declares a matching `credential_permissions` entry (otherwise **403**).
 
 Routes with per-method `require_jwt: true` (valid on both `kind` and `user` scopes) also require `jwt_authenticated: true` and `credential_permissions: null` (interactive unscoped JWT only; any API key or scoped JWT returns **403**). On a tree route, `user_id` and `allowed_roots` are always `null`.
 
@@ -59,7 +58,7 @@ Identity resolves `chain` by kind name only and doesn't check it against its kin
 | Admit result | Status |
 |--------------|--------|
 | `valid: false`, or `allowed_cidrs` non-empty and doesn't contain the [client IP](../gateway.md#client-ip) | **401** |
-| `user_id: null` on a user route (service account, `member_key`, or `user_key` with `allow_user_scope: false`), a narrowed credential on an un-permissioned or mismatched `user` route, or a non-JWT / narrowed token on a `require_jwt: true` route | **403** |
+| `user_id: null` on a user route (service account, `member_key`, or `user_key` with `allow_user_scope: false`), a narrowed credential on an un-authorized `user` route without matching `credential_permissions`, an AuthZEN `user` route denial, or a non-JWT / narrowed token on a `require_jwt: true` route | **403** |
 | `root_allowed_cidrs` non-empty and doesn't contain the [client IP](../gateway.md#client-ip) | **403** |
 | `member_id: null` on a kind route | **403** |
 | Built-in `permissions` share none with the route (or external `authorizer` denies), and the route isn't `any_member` | **403** |
@@ -96,6 +95,25 @@ GET /internal/admit-invalidations?after=9b3c…:1042:41&config_revision=7
 - Without `after`: answers immediately with `head`, `config_revision`, `reset: false`, and empty `events` (initial sync).
 - With `after` (and optional `config_revision`): waits up to 25 seconds until either an invalidation past `after` commits or identity's `config_revision` differs from the caller's. Nothing in that time is **204**.
 - Excluded from traces and request metrics, like health checks. Postgres unavailable: **503**.
+
+### Batch user lookup
+
+Internal service-to-service display-name and status resolution for user-scoped services (`POST {IDENTITY_INTERNAL_URL}/internal/users/lookup`). Never exposed on the public port.
+
+```
+POST /internal/users/lookup
+{ "user_ids": ["01j9zx7u…", "01j9zx8v…"] }
+→ 200
+{
+  "users": [
+    { "id": "01j9zx7u…", "name": "Alice", "email": "alice@example.com", "status": "active" },
+    { "id": "01j9zx8v…", "name": "Bob",   "email": null,                "status": "suspended" }
+  ]
+}
+```
+
+- Accepts `1` to `100` lowercase ULIDs (deduplicated; invalid or out-of-range input returns **422**).
+- Returns matching `active` and `suspended` users ordered by `id`. Unknown or deleted user IDs are omitted cleanly (matching `DeleteAccount`'s hard-delete of `principals`).
 
 ### Plan counts
 
@@ -154,13 +172,13 @@ Excluded from traces and request metrics, like health checks (5xx responses are 
 
 ### Access evaluation
 
-Whether a member holds a permission on a node, for a service checking access outside a request, or about a member other than the caller ([access](../../concepts/access.md#outside-a-request)). The paths and shapes of the [AuthZEN Authorization API 1.0](https://openid.net/specs/authorization-api-1_0-final.html), on identity's `INTERNAL_PORT` only, at `/access/v1/…`. Never a gateway route.
+Whether a member holds a permission on a node—or, when top-level `authorizer` is configured, whether a user holds a permission on a resource—for a service checking access outside a request, or about a subject other than the caller ([access](../../concepts/access.md#outside-a-request)). The paths and shapes of the [AuthZEN Authorization API 1.0](https://openid.net/specs/authorization-api-1_0-final.html), on identity's `INTERNAL_PORT` only, at `/access/v1/…`. Never a gateway route.
 
 ```
 POST /access/v1/evaluation
 {
-  "subject": { "type": "member", "id": "01jby…" },
-  "resource": { "type": "project", "id": "01jbx…" },
+  "subject": { "type": "member", "id": "01jby…" },     // or { "type": "user", "id": "01j9z…" }
+  "resource": { "type": "project", "id": "01jbx…" },   // arbitrary <type>/<id> for "user" subjects
   "action": { "name": "project:read" },
   "context": { … }
 }
@@ -170,20 +188,25 @@ POST /access/v1/evaluation
 
 | Field | |
 |-------|--|
-| `subject` | `type` is `member`, `id` a member id. Never a user id |
-| `resource` | `type` is a kind name, `id` a node id |
-| `action` | `name` is a permission, as roles grant it |
+| `subject` | `type` is `"member"` (`id` a member ULID) or `"user"` (`id` a user ULID) |
+| `resource` | For `"member"`: `type` is a kind name, `id` a node ULID. For `"user"`: `type` (1–64 visible ASCII chars without `/`) and `id` (1–256 visible ASCII chars without `/`) |
+| `action` | `name` is a permission |
 | `context` | Optional. Accepted and ignored |
 
 `properties` on `subject`, `resource` or `action`, and any other field, are ignored.
 
 `decision` is `true` only when every step holds. Admit's resolution decides each one ([admit](#admit)):
 
-1. **Node.** The node exists, its kind is `resource.type`, and it and every node above it are live.
-2. **Member.** The member is active and unsuspended in the node's tree, and admit would accept its owner: a user who isn't suspended, or a service account whose node is live.
-3. **Permission.** In built-in RBAC mode, the union of the roles (predefined and, when `custom_roles` is enabled, custom) of the member's unexpired direct bindings and group bindings on the node and its ancestors grants `action.name`: `includes` resolved, `*` granting every permission ([resolution](../../concepts/access.md#resolution)). When top-level `authorizer` is configured ([authorizer](../config/plat5-yml.md#authorizer)), identity evaluates `(member, action.name, resource)` against the external AuthZEN PDP instead of built-in bindings, batching multiple items.
+- **For `subject.type: "member"`:**
+  1. **Node.** The node exists, its kind is `resource.type`, and it and every node above it are live.
+  2. **Member.** The member is active and unsuspended in the node's tree, and admit would accept its owner: a user who isn't suspended, or a service account whose node is live.
+  3. **Permission.** In built-in RBAC mode, the union of the roles (predefined and, when `custom_roles` is enabled, custom) of the member's unexpired direct bindings and group bindings on the node and its ancestors grants `action.name`: `includes` resolved, `*` granting every permission ([resolution](../../concepts/access.md#resolution)). When top-level `authorizer` is configured ([authorizer](../config/plat5-yml.md#authorizer)), identity evaluates `(member, action.name, resource)` against the external AuthZEN PDP instead of built-in bindings, batching multiple items.
+- **For `subject.type: "user"`:**
+  1. **Authorizer.** Top-level `authorizer` is configured (without `authorizer`, always `false`).
+  2. **User.** The user principal exists and has `status = "active"`.
+  3. **PDP.** Identity forwards `{ subject: { type: "user", id }, action: { name }, resource: { type, id } }` (no tree properties; `require_roles` never applies) to the external AuthZEN PDP.
 
-Anything else is `false`, never an error: a deleted, purged or unknown node, a `resource.type` that isn't the node's kind, a removed, suspended or unknown member, a member of another tree, or no binding/authorizer grant. Identity keeps no cache for these answers: each one reads the bindings as they are, and roles as identity has them ([config](../../concepts/config.md#how-a-change-reaches-readers)). An unavailable external authorizer answers **503** `SERVICE_UNAVAILABLE`.
+Anything else is `false`, never an error: a deleted, purged or unknown node, a `resource.type` that isn't the node's kind, a removed, suspended or unknown member or user, a member of another tree, or no binding/authorizer grant. Identity keeps no cache for these answers: each one reads the bindings as they are, and roles as identity has them ([config](../../concepts/config.md#how-a-change-reaches-readers)). An unavailable external authorizer answers **503** `SERVICE_UNAVAILABLE`.
 
 #### Batch
 
@@ -261,7 +284,7 @@ POST /access/v1/search/resource
 | Result | Response |
 |--------|----------|
 | Answered | **200**, whatever the decisions |
-| A body identity can't read: not sent as `application/json`, or not a JSON object; a `subject`, `resource` or `action` missing, after defaults; a `subject.type` other than `member`; an id that isn't a lowercase ULID; an empty `resource.type` or `action.name`; a field of the wrong type; an unknown `evaluations_semantic`; more than 100 items; or invalid `scope.node_id`, `page.limit` (outside 1–1000) or `page.token` | **400** `INVALID_REQUEST`, in the [error envelope](../standards.md#error-responses). `message` says which field, with its path (`evaluations[2].subject.id`) |
+| A body identity can't read: not sent as `application/json`, or not a JSON object; a `subject`, `resource` or `action` missing, after defaults; a `subject.type` other than `member` or `user` (or other than `member` on `/search/resource`); a malformed id; an invalid `resource.type`, `resource.id`, or empty `action.name`; a field of the wrong type; an unknown `evaluations_semantic`; more than 100 items; or invalid `scope.node_id`, `page.limit` (outside 1–1000) or `page.token` | **400** `INVALID_REQUEST`, in the [error envelope](../standards.md#error-responses). `message` says which field, with its path (`evaluations[2].subject.id`) |
 | Postgres or external authorizer unavailable | **503** `SERVICE_UNAVAILABLE`. No decision: the caller acts as if it were `false`, and retries later |
 
 AuthZEN specifies an error status and message without a body schema; Plat5 returns its standard error envelope with the detail in `message`, and echoes `X-Request-ID` on the response.
@@ -272,8 +295,8 @@ On `INTERNAL_PORT`. Each is one read, at one head, in one Postgres snapshot. Eac
 
 | Path | Reader | `200` body |
 |------|--------|------------|
-| `GET /internal/gateway` | gateway | `{ "revision", "kinds", "services", "rate_limits", "defaults", "policy_claims"?, "authorizer"? }`. **404** before the first apply. `kinds` carries the configured kind fields (gateway reads `parent`). `defaults` is `{ "rate_limit" }` (empty array when `defaults.rate_limit` is unset), used to rate-limit `POST /access/routes`. `policy_claims` is included when non-empty; `authorizer` (`{ "mode", "roles_property"?, "require_roles"? }`) is included when top-level `authorizer` is configured |
-| `GET /internal/identity` | identity | `{ "revision", "deletion_grace", "reserved_slugs", "policy_claims"?, "kinds", "rate_limit_tiers"?, "roles"?, "creator_role"?, "custom_roles"?, "permission_catalog"?, "authorizer"? }`. **404** before the first apply. `kinds` carries the configured kind fields (identity reads `parent`, `list_permission`, and `bind_creator`). In built-in RBAC mode, includes `roles`, `creator_role`, `permission_catalog`, and optional `custom_roles`; in `authorizer + roles` mode, includes `roles`, `creator_role`, and `authorizer` (`{ "mode": "authzen", "roles_property", "require_roles" }`); in standalone `authorizer` mode, includes `authorizer` (`{ "mode": "authzen" }`) without `roles` |
+| `GET /internal/gateway` | gateway | `{ "revision", "required_features"?, "kinds", "services", "rate_limits", "defaults", "policy_claims"?, "authorizer"? }`. **404** before the first apply. `kinds` is `{}` when `tenancy` is omitted. `defaults` is `{ "rate_limit" }` (empty array when `defaults.rate_limit` is unset), used to rate-limit `POST /access/routes`. `policy_claims` is included when non-empty; `authorizer` (`{ "mode", "roles_property"?, "require_roles"? }`) is included when top-level `authorizer` is configured |
+| `GET /internal/identity` | identity | `{ "revision", "required_features"?, "deletion_grace", "reserved_slugs", "policy_claims"?, "kinds", "rate_limit_tiers"?, "roles"?, "creator_role"?, "custom_roles"?, "permission_catalog"?, "authorizer"? }`. **404** before the first apply. `kinds` is `{}` when `tenancy` is omitted. Consumers derive authz behavior from `kinds`, `roles`, and `authorizer` |
 | `GET /internal/services` | other front doors (e.g. operator) | `{ "revision", "services": { "<name>": { "url", "timeouts", "routes": [{ "method", "upstream", "scope", "node_param"?, "user_param"?, "permissions" }] } } }`. Long-polled structured service catalog for non-gateway front doors; excludes `identity` and `audit` (which self-describe via `GET /internal/routes`). **404** before the first apply |
 
 ### Service route manifest (`GET /internal/routes`)
@@ -285,7 +308,8 @@ Both `identity` and `audit` expose `GET /internal/routes` on `INTERNAL_PORT` (ex
   "service": "audit",
   "routes": [
     { "path": "/nodes/{node_id}/audit-events", "methods": ["GET"], "node_param": "node_id" },
-    { "path": "/users/{user_id}/audit-events", "methods": ["GET"], "user_param": "user_id" }
+    { "path": "/users/{user_id}/audit-events", "methods": ["GET"], "user_param": "user_id" },
+    { "path": "/resources/{type}/{id}/audit-events", "methods": ["GET"] }
   ]
 }
 ```
@@ -299,7 +323,7 @@ The gateway's `services` are expanded: each service's `url`, and its own `timeou
   "allow_deleted": false }
 ```
 
-`rate_limit` is resolved (`defaults.rate_limit` for a route that names none, or `[]` when `defaults.rate_limit` is unset or the route says `false`), `audit` is the method default filled in (`false` in `public`, which is never audited), `resource` (`{ "type", "id" }`) is included only when set on a route/verb in external `authorizer` mode, `policy_claims` is included only when non-empty, and `permissions` is a list of strings or `"any_member"` (`null` outside a kind scope). Roles are served as written, with `includes`; identity resolves them. Other keys have defaults filled in: `deletion_grace` `30d`, `reserved_slugs` `[]`, and `rate_limits` `{}` (each policy including `tiers` when set).
+`rate_limit` is resolved (`defaults.rate_limit` for a route that names none, or `[]` when `defaults.rate_limit` is unset or the route says `false`), `audit` is the method default filled in (`false` in `public`, which is never audited), `resource` (`{ "type", "id" }`) is included when set on a route/verb in external `authorizer` mode, `policy_claims` is included only when non-empty, `permissions` is a list of strings or `"any_member"` (`null` on un-authorized `user` or `public` routes), and `credential_permissions` is included when declared on an un-authorized `user` or `any_member` route. Roles are served as written, with `includes`; identity resolves them. Other keys have defaults filled in: `deletion_grace` `30d`, `reserved_slugs` `[]`, and `rate_limits` `{}` (each policy including `tiers` when set).
 
 Without `after`, the answer is immediate. With `?after={revision}`, the control plane waits until the head is past `after`, for up to 25 seconds. Nothing newer in that time is **204**, and the reader asks again. A cursor ahead of the head (the store was reset) is answered at once.
 
@@ -323,7 +347,7 @@ How readers boot and keep state: [config](../../concepts/config.md#how-a-change-
 ```
 PUT /internal/events/{request_id}
 {
-  "occurred_at": "…", "nodes": [ … ],
+  "occurred_at": "…", "nodes": [ … ], "resource": "todo:01k…",
   "actor": { "type": "member", "member_id": "…", "user_id": null, "auth_type": "member_key", "key_id": "…", "ref": null },
   "service": "…", "method": "…", "route": "…", "params": { … },
   "ip": "…", "user_agent": "…"
@@ -354,21 +378,22 @@ POST /internal/events
   "actor": { "type": "system", "member_id": null, "user_id": null, "auth_type": null, "key_id": null, "ref": "billing-worker" },
   "request_id": null,
   "details": { "amount_cents": 4200 },
-  "created_id": "01jinv…"
+  "created_id": "01jinv…",
+  "resource": "invoice:01jinv…"
 }
 → 201 { "id": "01j…" }   // or 200 { "id": "01j…" } on idempotent retry within ±1 day
 ```
 
-Service events are written finalized (`source: "service"`, `outcome: "recorded"`, `finalized_seq` assigned immediately), indexed into every node log in `nodes` (plus `created_id`, `named_node_ids`, and `user:<user_id>` when applicable), immutable under the append-only trigger, and streamed on `GET /internal/events` in commit order alongside gateway events.
+Service events are written finalized (`source: "service"`, `outcome: "recorded"`, `finalized_seq` assigned immediately), indexed into every node log in `nodes` (plus `created_id`, `named_node_ids`, `user:<user_id>`, and `resource:<type>:<id>` when applicable), immutable under the append-only trigger, and streamed on `GET /internal/events` in commit order alongside gateway events.
 
 ### Outcome
 
 ```
 PATCH /internal/events/{request_id}
-{ "occurred_at": "…", "outcome": "responded", "status": 200, "details": { … }, "created_id": "…", "named_node_ids": ["…"], "named_member_id": "…" }
+{ "occurred_at": "…", "outcome": "responded", "status": 200, "details": { … }, "created_id": "…", "resource": "todo:01k…", "named_node_ids": ["…"], "named_member_id": "…" }
 ```
 
-`occurred_at` is optional; when sent (the gateway echoes the intent's timestamp), audit uses it to prune to the single monthly partition instead of scanning every partition. `named_node_ids` and `named_member_id` only for a user-route event, from the service's [named nodes](../../concepts/audit.md#named-nodes), and only with `responded`. Sent for a tree route's event, they're ignored.
+`occurred_at` is optional; when sent (the gateway echoes the intent's timestamp), audit uses it to prune to the single monthly partition instead of scanning every partition. `resource` is attached only on `responded` outcomes when the intent had `resource: null` (immutable once set at intent). `named_node_ids` and `named_member_id` only for a user-route event, from the service's [named nodes](../../concepts/audit.md#named-nodes), and only with `responded`. Sent for a tree route's event, they're ignored.
 
 | Result | Response |
 |--------|----------|

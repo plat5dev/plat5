@@ -70,14 +70,15 @@ Declare top-level `authorizer:` in `plat5.yml` instead of `roles` / `creator_rol
 ```yaml
 permission_separator: "_"
 
-kinds:
-  organization:
-    path: /orgs/{organization}
-    list_permission: organization_read
-  project:
-    parent: organization
-    path: /projects/{project}
-    list_permission: project_read
+tenancy:
+  kinds:
+    organization:
+      path: /orgs/{organization}
+      list_permission: organization_read
+    project:
+      parent: organization
+      path: /projects/{project}
+      list_permission: project_read
 
 authorizer:
   mode: authzen
@@ -147,15 +148,69 @@ POST /access/routes
 
 The gateway batches all checks into a single AuthZEN `POST /access/v1/evaluations` call and returns `{ "checks": [{ "allowed": true }, { "allowed": false }] }`.
 
-## 5. Single-root workspaces with arbitrary inner hierarchies
+## 5. User-first apps (zero `tenancy:`)
 
-You do **not** need a multi-level `kinds` tree in Plat5 when your product's primary structure is a user-created, arbitrarily nested, or movable hierarchy (such as nested folders, Notion-style pages, or Drive-style share graphs):
+If your product is personal, social, or P2P — where users own individual records and share specific items with friends or groups rather than working inside isolated org/workspace tenants — omit `tenancy:` completely:
 
 ```yaml
-kinds:
-  workspace:
-    path: /workspaces/{workspace}
-    list_permission: workspace_read
+# plat5.yml
+permission_separator: "_"
+
+authorizer:
+  mode: authzen
+
+defaults:
+  rate_limit: [standard]
+
+rate_limits:
+  standard: { requests: 100, window: 1s }
+
+identity: true
+audit: true
+
+services:
+  - services/api.yml
+```
+
+```yaml
+# services/api.yml
+api:
+  url: http://api:3000
+  scopes:
+    user:
+      path_prefix: /api
+      upstream_prefix: /api
+      routes:
+        # Collection routes (no resource → admitted user + optional credential_permissions narrowing)
+        - path: /todos
+          methods:
+            GET:  { credential_permissions: todos_read }
+            POST: { credential_permissions: todos_write }
+
+        # Record-level routes (enforced via AuthZEN PDP with subject: user:<user_id>)
+        - path: /todos/{todo_id}
+          resource: { type: todo, id: "{todo_id}" }
+          methods:
+            GET:    { permissions: todos_read }
+            PATCH:  { permissions: todos_write }
+            DELETE: { permissions: todos_delete }
+```
+
+With zero `tenancy:` and top-level `authorizer:`:
+
+- **Plat5 owns the edge:** OIDC/JWT & personal API key verification, credential narrowing, record-level AuthZEN enforcement (`subject: { type: "user", id: "<user_id>" }`), uniform **403**s, batched `POST /access/routes` UI checks, rate limits, upstream signing, auto-captured `resource: "todo:<todo_id>"` audit tagging (plus `X-Plat5-Audit-Resource` on creates), and `POST /internal/users/lookup` for batch display-name resolution.
+- **Your service & Topaz own the sharing graph:** write/delete tuples (`user`, `group`, `todo`, …) on create/share/unshare, and call Topaz (or `POST /access/v1/evaluation` with `subject.type: "user"` for background workers) for list filtering.
+
+## 6. Single-root workspaces with arbitrary inner hierarchies
+
+You do **not** need a multi-level `tenancy.kinds` tree in Plat5 when your product needs workspace isolation boundaries alongside user-created, arbitrarily nested, or movable hierarchies (such as nested folders, Notion-style pages, or Drive-style share graphs):
+
+```yaml
+tenancy:
+  kinds:
+    workspace:
+      path: /workspaces/{workspace}
+      list_permission: workspace_read
 
 authorizer:
   mode: authzen

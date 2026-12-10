@@ -27,6 +27,9 @@ pub use crate::time::rfc3339_millis;
 pub const DETAILS_HEADER: &str = "X-Plat5-Audit-Details";
 /// The id a create produced.
 pub const CREATED_HEADER: &str = "X-Plat5-Audit-Created";
+/// Resource identifier (`<type>:<id>`) set by a service on 2xx responses (e.g. creates)
+/// when the route does not already declare a static AuthZEN `resource` template.
+pub const RESOURCE_HEADER: &str = "X-Plat5-Audit-Resource";
 /// On a user route, the chain of nodes the service changed, root first, and the
 /// person's member in that tree.
 pub const NODES_HEADER: &str = "X-Plat5-Audit-Nodes";
@@ -37,6 +40,8 @@ pub const SERVICE_HEADER_PREFIX: &str = "x-plat5-audit-";
 pub const MAX_DETAILS_BYTES: usize = 4096;
 /// An id from a service header: one path segment of visible ASCII.
 pub const MAX_ID_BYTES: usize = 128;
+/// A `<type>:<id>` resource identifier: visible ASCII, no `/`, max 321 bytes (`64 + 1 + 256`).
+pub const MAX_RESOURCE_BYTES: usize = 321;
 pub const MAX_NAMED_NODES: usize = 32;
 pub const MAX_USER_AGENT_CHARS: usize = 512;
 
@@ -88,6 +93,8 @@ pub struct Intent {
     pub request_id: String,
     pub occurred_at: String,
     pub nodes: Vec<NodeRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
     pub actor: Actor,
     pub service: String,
     pub method: String,
@@ -164,6 +171,8 @@ pub struct Outcome {
     pub details: Option<Box<RawValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
     /// On a user route, the chain the service named and the member in it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub named_node_ids: Option<Vec<String>>,
@@ -185,6 +194,8 @@ pub struct AuditState {
     pub upstream_status: Option<u16>,
     pub details: Option<Box<RawValue>>,
     pub created_id: Option<String>,
+    /// Optional `<type>:<id>` resource reported by the upstream on 2xx responses.
+    pub resource: Option<String>,
     /// The chain and member a service named on a user route's 2xx.
     pub named: Option<(Vec<String>, String)>,
 }
@@ -204,6 +215,7 @@ pub fn outcome_for(state: AuditState, forwarded: bool, written_status: Option<u1
             status,
             details: None,
             created_id: None,
+            resource: None,
             named_node_ids: None,
             named_member_id: None,
         };
@@ -215,6 +227,7 @@ pub fn outcome_for(state: AuditState, forwarded: bool, written_status: Option<u1
         status,
         details: state.details,
         created_id: state.created_id,
+        resource: state.resource,
         named_node_ids,
         named_member_id,
     }
@@ -228,6 +241,26 @@ pub fn parse_id(value: &[u8]) -> Option<String> {
             .iter()
             .all(|b| (0x21..=0x7e).contains(b) && *b != b'/');
     ok.then(|| String::from_utf8_lossy(value).into_owned())
+}
+
+/// A `<type>:<id>` resource identifier header: visible ASCII without `/`,
+/// non-empty type and id separated by `:`, at most [`MAX_RESOURCE_BYTES`].
+pub fn parse_resource(value: &[u8]) -> Option<String> {
+    if value.is_empty() || value.len() > MAX_RESOURCE_BYTES {
+        return None;
+    }
+    if !value
+        .iter()
+        .all(|b| (0x21..=0x7e).contains(b) && *b != b'/')
+    {
+        return None;
+    }
+    let s = std::str::from_utf8(value).ok()?;
+    let (typ, id) = s.split_once(':')?;
+    if typ.is_empty() || typ.len() > 64 || id.is_empty() || id.len() > 256 {
+        return None;
+    }
+    Some(s.to_string())
 }
 
 /// The named-nodes header: comma-separated ids, at most [`MAX_NAMED_NODES`], or None.
@@ -469,8 +502,16 @@ impl Audit {
 
     /// Queue a completed audited request (`async` mode) as one event written final.
     /// Never waits.
-    pub fn send_completed(&self, intent: Intent, outcome: Outcome, parent: opentelemetry::Context) {
+    pub fn send_completed(
+        &self,
+        mut intent: Intent,
+        outcome: Outcome,
+        parent: opentelemetry::Context,
+    ) {
         let request_id = intent.request_id.clone();
+        if intent.resource.is_none() {
+            intent.resource = outcome.resource;
+        }
         let completed = Completed {
             intent,
             outcome: outcome.outcome,
@@ -725,6 +766,7 @@ mod tests {
                 upstream_status: Some(201),
                 details: parse_details(br#"{"a":1}"#),
                 created_id: Some("01o".into()),
+                resource: Some("todo:01t".into()),
                 named: Some(named.clone()),
             },
             true,
@@ -750,6 +792,7 @@ mod tests {
                 upstream_status: None,
                 details: None,
                 created_id: Some("x".into()),
+                resource: Some("todo:01t".into()),
                 named: Some(named),
             },
             true,
@@ -928,6 +971,7 @@ mod tests {
                 kind: "organization".into(),
                 id: "01o".into(),
             }],
+            resource: None,
             actor: Actor {
                 r#type: "member",
                 member_id: Some("01m".into()),
@@ -1123,6 +1167,7 @@ mod tests {
                 upstream_status: Some(201),
                 details: parse_details(br#"{"a":1}"#),
                 created_id: Some("01c".into()),
+                resource: Some("todo:01c".into()),
                 named: None,
             },
             true,

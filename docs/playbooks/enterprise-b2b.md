@@ -28,58 +28,59 @@ TRUSTED_PROXIES=10.0.0.0/8
 Declare `policy_claims`, enable `custom_roles` (with optional `permissions` catalog metadata), and define plan `tiers` on rate-limit policies:
 
 ```yaml
-deletion_grace: 30d
-reserved_slugs: [new, settings, api, admin]
-# Forward IdP claims to admit so orgs can enforce SSO / MFA policies
-policy_claims: [amr, idp_connection]
+tenancy:
+  deletion_grace: 30d
+  reserved_slugs: [new, settings, api, admin]
+  # Forward IdP claims to admit so orgs can enforce SSO / MFA policies
+  policy_claims: [amr, idp_connection]
 
-kinds:
-  organization:
-    path: /orgs/{organization}
-    list_permission: organization:read
-  project:
-    parent: organization
-    path: /projects/{project}
-    list_permission: project:read
-    bind_creator: false
-  environment:
-    parent: project
-    path: /envs/{environment}
-    list_permission: project:read
-    bind_creator: false
+  kinds:
+    organization:
+      path: /orgs/{organization}
+      list_permission: organization:read
+    project:
+      parent: organization
+      path: /projects/{project}
+      list_permission: project:read
+      bind_creator: false
+    environment:
+      parent: project
+      path: /envs/{environment}
+      list_permission: project:read
+      bind_creator: false
 
-roles:
-  admin:
-    permissions: ["*"]
-    bindable_at: [organization, project, environment]
-  member:
-    permissions: [organization:read]
-    bindable_at: [organization]
-  developer:
-    includes: [member]
-    permissions: [project:read, project:write, project:bindings:read]
-    bindable_at: [organization, project, environment]
-  viewer:
-    includes: [member]
-    permissions: [project:read]
-    bindable_at: [organization, project, environment]
-creator_role: admin
-
-# Let each organization create its own roles from the catalog below.
-custom_roles:
-  permissions:
-    project:read:
-      description: View projects, environments, and deployments
+  roles:
+    admin:
+      permissions: ["*"]
       bindable_at: [organization, project, environment]
-    project:write:
-      description: Create and update deployments
+    member:
+      permissions: [organization:read]
+      bindable_at: [organization]
+    developer:
+      includes: [member]
+      permissions: [project:read, project:write, project:bindings:read]
       bindable_at: [organization, project, environment]
-    audit:read:
-      description: Read organization and project audit logs
-      bindable_at: [organization, project]
-    # Keep privilege-bearing permissions out of custom roles if desired
-    organization:bindings:write:
-      assignable: false
+    viewer:
+      includes: [member]
+      permissions: [project:read]
+      bindable_at: [organization, project, environment]
+  creator_role: admin
+
+  # Let each organization create its own roles from the catalog below.
+  custom_roles:
+    permissions:
+      project:read:
+        description: View projects, environments, and deployments
+        bindable_at: [organization, project, environment]
+      project:write:
+        description: Create and update deployments
+        bindable_at: [organization, project, environment]
+      audit:read:
+        description: Read organization and project audit logs
+        bindable_at: [organization, project]
+      # Keep privilege-bearing permissions out of custom roles if desired
+      organization:bindings:write:
+        assignable: false
 
 rate_limits:
   api-org:

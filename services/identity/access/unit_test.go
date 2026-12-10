@@ -251,90 +251,106 @@ func TestAdmitResponseAlwaysIncludesEveryField(t *testing.T) {
 
 func TestIsUserRouteCredential(t *testing.T) {
 	cases := []struct {
-		name           string
-		p              admitPrincipal
-		idp            *IdPClaims
-		wantUnscoped   bool
-		wantWithScoped bool
+		name string
+		p    admitPrincipal
+		want bool
 	}{
 		{
-			name:           "unscoped JWT",
-			p:              admitPrincipal{kind: principalUser, userID: "01u", allowUserScope: true, allowTreeScope: true},
-			idp:            &IdPClaims{Issuer: "https://idp.test", Subject: "alice"},
-			wantUnscoped:   true,
-			wantWithScoped: true,
+			name: "unscoped JWT",
+			p:    admitPrincipal{kind: principalUser, userID: "01u", allowUserScope: true, allowTreeScope: true},
+			want: true,
 		},
 		{
-			name:           "scoped JWT",
-			p:              admitPrincipal{kind: principalUser, userID: "01u", allowUserScope: true, allowTreeScope: true},
-			idp:            &IdPClaims{Issuer: "https://idp.test", Subject: "alice", HasScopes: true, Scopes: []string{"project:read"}},
-			wantUnscoped:   false,
-			wantWithScoped: true,
+			name: "unrestricted personal user_key",
+			p:    admitPrincipal{kind: principalUser, userID: "01u", keyID: "01k", keyType: KeyTypeUser, allowUserScope: true, allowTreeScope: true},
+			want: true,
 		},
 		{
-			name:           "empty-scoped JWT",
-			p:              admitPrincipal{kind: principalUser, userID: "01u", allowUserScope: true, allowTreeScope: true},
-			idp:            &IdPClaims{Issuer: "https://idp.test", Subject: "alice", HasScopes: true, Scopes: []string{}},
-			wantUnscoped:   false,
-			wantWithScoped: true,
+			name: "permission-narrowed personal user_key",
+			p:    admitPrincipal{kind: principalUser, userID: "01u", keyID: "01k", keyType: KeyTypeUser, allowUserScope: true, allowTreeScope: true, allowedPermissions: []string{"project:read"}},
+			want: true,
 		},
 		{
-			name:           "unrestricted personal user_key",
-			p:              admitPrincipal{kind: principalUser, userID: "01u", keyID: "01k", keyType: KeyTypeUser, allowUserScope: true, allowTreeScope: true},
-			wantUnscoped:   true,
-			wantWithScoped: true,
+			name: "personal-only user_key (allow_tree_scope=false)",
+			p:    admitPrincipal{kind: principalUser, userID: "01u", keyID: "01k", keyType: KeyTypeUser, allowUserScope: true, allowTreeScope: false},
+			want: true,
 		},
 		{
-			name:           "permission-narrowed personal user_key",
-			p:              admitPrincipal{kind: principalUser, userID: "01u", keyID: "01k", keyType: KeyTypeUser, allowUserScope: true, allowTreeScope: true, allowedPermissions: []string{"project:read"}},
-			wantUnscoped:   false,
-			wantWithScoped: true,
+			name: "root-narrowed personal user_key with allow_user_scope=true",
+			p:    admitPrincipal{kind: principalUser, userID: "01u", keyID: "01k", keyType: KeyTypeUser, allowUserScope: true, allowTreeScope: true, allowedRoots: []string{"01r"}},
+			want: true,
 		},
 		{
-			name:           "personal-only user_key (allow_tree_scope=false)",
-			p:              admitPrincipal{kind: principalUser, userID: "01u", keyID: "01k", keyType: KeyTypeUser, allowUserScope: true, allowTreeScope: false},
-			wantUnscoped:   false,
-			wantWithScoped: true,
+			name: "roots-only personal user_key (allow_user_scope=false)",
+			p:    admitPrincipal{kind: principalUser, userID: "01u", keyID: "01k", keyType: KeyTypeUser, allowUserScope: false, allowTreeScope: true, allowedRoots: []string{"01r"}},
+			want: false,
 		},
 		{
-			name:           "root-narrowed personal user_key with allow_user_scope=true",
-			p:              admitPrincipal{kind: principalUser, userID: "01u", keyID: "01k", keyType: KeyTypeUser, allowUserScope: true, allowTreeScope: true, allowedRoots: []string{"01r"}},
-			wantUnscoped:   false,
-			wantWithScoped: true,
+			name: "user member_key",
+			p:    admitPrincipal{kind: principalUser, memberID: "01m", keyID: "01k", keyType: KeyTypeMember, allowTreeScope: true},
+			want: false,
 		},
 		{
-			name:           "root-and-permission-narrowed personal user_key with allow_user_scope=true",
-			p:              admitPrincipal{kind: principalUser, userID: "01u", keyID: "01k", keyType: KeyTypeUser, allowUserScope: true, allowTreeScope: true, allowedPermissions: []string{"project:read"}, allowedRoots: []string{"01r"}},
-			wantUnscoped:   false,
-			wantWithScoped: true,
-		},
-		{
-			name:           "roots-only personal user_key (allow_user_scope=false)",
-			p:              admitPrincipal{kind: principalUser, userID: "01u", keyID: "01k", keyType: KeyTypeUser, allowUserScope: false, allowTreeScope: true, allowedRoots: []string{"01r"}},
-			wantUnscoped:   false,
-			wantWithScoped: false,
-		},
-		{
-			name:           "user member_key",
-			p:              admitPrincipal{kind: principalUser, memberID: "01m", keyID: "01k", keyType: KeyTypeMember, allowTreeScope: true},
-			wantUnscoped:   false,
-			wantWithScoped: false,
-		},
-		{
-			name:           "service account key",
-			p:              admitPrincipal{kind: "service_account", memberID: "01m", keyID: "01k", keyType: KeyTypeServiceAccount, allowTreeScope: true},
-			wantUnscoped:   false,
-			wantWithScoped: false,
+			name: "service account key",
+			p:    admitPrincipal{kind: "service_account", memberID: "01m", keyID: "01k", keyType: KeyTypeServiceAccount, allowTreeScope: true},
+			want: false,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := isUserRouteCredential(&tc.p, tc.idp, false); got != tc.wantUnscoped {
-				t.Fatalf("isUserRouteCredential(allowScoped=false) = %v, want %v", got, tc.wantUnscoped)
-			}
-			if got := isUserRouteCredential(&tc.p, tc.idp, true); got != tc.wantWithScoped {
-				t.Fatalf("isUserRouteCredential(allowScoped=true) = %v, want %v", got, tc.wantWithScoped)
+			if got := isUserRouteCredential(&tc.p); got != tc.want {
+				t.Fatalf("isUserRouteCredential = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestReadEvaluationUserSubjectAndNonULIDResource(t *testing.T) {
+	uid := id.New()
+	obj, err := readObject([]byte(fmt.Sprintf(`{
+		"subject": {"type": "user", "id": %q},
+		"action": {"name": "todos_write"},
+		"resource": {"type": "todo", "id": "todo-123"}
+	}`, uid)))
+	if err != nil {
+		t.Fatalf("readObject: %v", err)
+	}
+	in, err := readEvaluation(obj, "")
+	if err != nil {
+		t.Fatalf("readEvaluation: %v", err)
+	}
+	ev, err := in.complete("")
+	if err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if ev.SubjectType != SubjectTypeUser || ev.SubjectID != uid || ev.ResourceType != "todo" || ev.ResourceID != "todo-123" || ev.Permission != "todos_write" {
+		t.Fatalf("unexpected evaluation: %+v", ev)
+	}
+
+	// BuildUserAuthzenRequest omits subject and resource properties.
+	req := BuildUserAuthzenRequest(uid, "todos_write", "todo", "todo-123")
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"properties"`) {
+		t.Fatalf("user AuthZEN request should omit properties, got %s", raw)
+	}
+
+	// Same non-ULID resource.id with subject.type="member" fails complete().
+	memberObj, err := readObject([]byte(fmt.Sprintf(`{
+		"subject": {"type": "member", "id": %q},
+		"action": {"name": "project:read"},
+		"resource": {"type": "project", "id": "not-a-ulid"}
+	}`, uid)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	min, err := readEvaluation(memberObj, "")
+	if err != nil {
+		t.Fatalf("readEvaluation(member): %v", err)
+	}
+	if _, err := min.complete(""); err == nil || !strings.Contains(err.Error(), "resource.id must be a node id.") {
+		t.Fatalf("expected member non-ULID resource.id error, got %v", err)
 	}
 }

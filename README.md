@@ -1,11 +1,12 @@
 # Plat5
 
-Open-source **platform runtime** for multi-tenant APIs. Plat5 sits in front of your services and owns authentication (multi-issuer `IDP_CONFIG_FILE` or single-issuer JWTs plus narrowed API keys), isolation boundaries, per-root security policies (IP allowlists, required IdP claims, key restrictions), access enforcement, tiered rate limits, lifecycle events, and two-tier tamper-resistant audit logs. Services stay plain HTTP: they receive verified node IDs and the caller's member ID — never an IdP credential or another root's ID — leaving perimeter auth to the gateway.
+Open-source **API platform runtime** for secure, compliant products. Plat5 sits in front of your services and owns authentication (multi-issuer `IDP_CONFIG_FILE` or single-issuer JWTs plus narrowed API keys), edge authorization, tiered rate limits, Ed25519 upstream request signing, lifecycle events, and two-tier tamper-resistant audit logs. Services stay plain HTTP — never validating IdP credentials or rebuilding perimeter auth.
 
-Configure as much or as little hierarchy and authorization in Plat5 as fits your product:
+Compose only the layers your product needs:
 
-- **One level or many:** declare a single root kind (such as `workspace` or `organization`) when your services or external policy engine own arbitrary inner hierarchies, or declare nested kinds (`organization → project → …`) for built-in slug routing and inherited access.
-- **Built-in RBAC or external AuthZEN 1.0:** use Plat5's built-in roles, groups, and custom roles; keep Plat5 roles while delegating policy decisions to an external AuthZEN 1.0 PDP (such as Cerbos or OPA); or let an external PDP (such as Topaz or OpenFGA) own both relationships and decisions, including record-level checks.
+- **Core user-first runtime (always on):** OIDC/JWT auth, personal API keys, credential narrowing (`credential_permissions`), rate limits, upstream signing, and audit — with zero multi-tenant boilerplate when you don't need trees.
+- **External AuthZEN 1.0 authorization (opt-in `authorizer`):** enforce record-level permissions at the edge on both `scope: user` routes (`subject: user:<id>`) and multi-tenant tree routes (`subject: member:<id>`) with any OpenID AuthZEN 1.0 PDP (such as Topaz, OpenFGA, Cerbos, or OPA).
+- **Multi-tenant trees (opt-in `tenancy:`):** declare `1..N` root kinds (`workspace`, `organization`, …) and optional nested child kinds (`organization → project → …`) for tenant isolation boundaries, slug routing, members, invites, org security policies, and built-in RBAC (`tenancy.roles`, groups, and custom roles) or AuthZEN + Plat5 roles.
 
 Point the gateway at any issuer of signed JWT access tokens ([`docs/reference/idp.md`](docs/reference/idp.md)), including Plat5 Auth if you run it separately.
 

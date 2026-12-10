@@ -141,7 +141,7 @@
         },
         "methods": {
           "title": "methods",
-          "description": "The verbs: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`. A list is a map with no overrides. In a map, each verb's `permissions`, `rate_limit`, `audit`, `require_jwt`, and `resource` override the route's.",
+          "description": "The verbs: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`. A list is a map with no overrides. In a map, each verb's `permissions`, `credential_permissions`, `rate_limit`, `audit`, `require_jwt`, and `resource` override the route's.",
           "oneOf": [
             { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "$ref": "#/$defs/verb" } },
             {
@@ -156,8 +156,13 @@
         },
         "permissions": {
           "title": "permissions",
-          "description": "Any one of these permissions admits (single permission string or list), or `any_member` for any active member of the tree (kind scopes only; authorizer not consulted). Required for every verb in a kind scope, from the route or the verb. Optional in `user` scope (permission string or list only, never `any_member`, and cannot be combined with `require_jwt: true`) to allow permission-narrowed personal keys (with `allow_user_scope: true`) and scoped JWTs carrying a matching permission; un-narrowed user credentials pass regardless, while un-permissioned `user` routes refuse narrowed credentials. Not in `public`.",
+          "description": "Enforced authorization: any one of these permissions admits (single permission string or list), or `any_member` for any active member of the tree (kind scopes only; authorizer not consulted). Required for every verb in a kind scope, from the route or the verb. In `user` scope, requires top-level `authorizer` and a `resource` template (never `any_member`). Not in `public`.",
           "$ref": "#/$defs/permissions"
+        },
+        "credential_permissions": {
+          "title": "credential_permissions",
+          "description": "Optional credential-narrowing opt-in on routes without policy enforcement (`user` routes without `resource`, or `kind` routes with `permissions: any_member`). Un-narrowed credentials pass regardless; narrowed keys (`allowed_permissions`) and scoped JWTs must hold at least one matching permission. Forbidden with policy `permissions`, `require_jwt: true`, or `public` scope.",
+          "$ref": "#/$defs/credential_permissions"
         },
         "rate_limit": {
           "title": "rate_limit",
@@ -181,7 +186,7 @@
         },
         "resource": {
           "title": "resource",
-          "description": "Optional AuthZEN resource override (`{ type, id }`) when top-level `authorizer` is configured (kind scopes only, [authorizer](authorizer.md)).",
+          "description": "Optional AuthZEN resource template (`{ type, id }`) when top-level `authorizer` is configured (valid in `kind` and `user` scopes; required with `permissions` in `user` scope).",
           "$ref": "authorizer.json#/$defs/resource"
         }
       }
@@ -205,6 +210,7 @@
       "additionalProperties": false,
       "properties": {
         "permissions": { "$ref": "#/$defs/permissions" },
+        "credential_permissions": { "$ref": "#/$defs/credential_permissions" },
         "rate_limit": { "$ref": "#/$defs/rate_limit" },
         "audit": { "type": "boolean" },
         "require_jwt": { "type": "boolean" },
@@ -222,6 +228,18 @@
           "items": { "$ref": "roles.json#/$defs/permission" }
         },
         { "const": "any_member" }
+      ]
+    },
+    "credential_permissions": {
+      "oneOf": [
+        { "$ref": "roles.json#/$defs/permission" },
+        {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": { "$ref": "roles.json#/$defs/permission" }
+        }
       ]
     },
     "rate_limit": {

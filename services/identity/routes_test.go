@@ -397,6 +397,19 @@ func TestInternalPlanWorksBeforeConfigLoads(t *testing.T) {
 		t.Fatalf("POST /internal/plan with unloaded config = %d %s, want 422 VALIDATION_ERROR (not 503)", planResp.StatusCode, planBody)
 	}
 
+	// POST /internal/users/lookup also does not require loaded config and validates user_ids -> 422.
+	lookupReq := httptest.NewRequest(http.MethodPost, "/internal/users/lookup", strings.NewReader(`{"user_ids":["not-a-ulid"]}`))
+	lookupReq.Header.Set("Content-Type", "application/json")
+	lookupResp, err := app.Test(lookupReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookupBody, _ := io.ReadAll(lookupResp.Body)
+	_ = lookupResp.Body.Close()
+	if lookupResp.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(string(lookupBody), `"VALIDATION_ERROR"`) {
+		t.Fatalf("POST /internal/users/lookup with unloaded config = %d %s, want 422 VALIDATION_ERROR (not 503)", lookupResp.StatusCode, lookupBody)
+	}
+
 	// Config-dependent internal routes (e.g. POST /internal/admit) remain gated by requireConfig -> 503.
 	admitReq := httptest.NewRequest(http.MethodPost, "/internal/admit", strings.NewReader(`{}`))
 	admitReq.Header.Set("Content-Type", "application/json")

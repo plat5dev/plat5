@@ -51,6 +51,7 @@ Set on the upstream response of an audited route; the gateway reads them, then s
 |--------|------|
 | `X-Plat5-Audit-Details` | What changed, as one JSON object |
 | `X-Plat5-Audit-Created` | The id a create produced |
+| `X-Plat5-Audit-Resource` | The `<type>:<id>` resource created or acted on (2xx responses when intent had no route `resource`) |
 | `X-Plat5-Audit-Nodes`, `X-Plat5-Audit-Member` | On a user route, the chain of nodes it changed, and the member in that tree |
 
 ## Between Plat5's services

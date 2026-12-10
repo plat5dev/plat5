@@ -24,9 +24,9 @@ const (
 // supportedFeatures lists every required_features capability this identity build implements (B-1).
 var supportedFeatures = map[string]bool{
 	"authorizer_require_roles": true,
+	"optional_tenancy":         true,
 	"per_root_creator_role":    true,
 	"policy_claims":            true,
-	"user_route_permissions":   true,
 }
 
 // Authorizer is the deployment-wide external OpenID AuthZEN 1.0 PDP wiring
@@ -308,7 +308,6 @@ type wireCustomRoles struct {
 
 type wireSnapshot struct {
 	Revision          int64                         `json:"revision"`
-	AuthzMode         string                        `json:"authz_mode"`
 	RequiredFeatures  []string                      `json:"required_features"`
 	DeletionGrace     string                        `json:"deletion_grace"`
 	ReservedSlugs     []string                      `json:"reserved_slugs"`
@@ -399,9 +398,6 @@ func ParseWithAuthorizer(body []byte, envAuthz *Authorizer) (*Snapshot, error) {
 	for _, slug := range w.ReservedSlugs {
 		s.ReservedSlugs[slug] = true
 	}
-	if len(w.Kinds) == 0 {
-		return nil, fmt.Errorf("kinds: none")
-	}
 	for name, wk := range w.Kinds {
 		if !kindNameRe.MatchString(name) {
 			return nil, fmt.Errorf("kinds: %q is not a kind name", name)
@@ -437,7 +433,21 @@ func ParseWithAuthorizer(body []byte, envAuthz *Authorizer) (*Snapshot, error) {
 			cur = s.Kinds[cur.Parent]
 		}
 	}
-	inferredMode := "rbac"
+	if len(s.Kinds) == 0 {
+		if len(w.Roles) > 0 {
+			return nil, fmt.Errorf("roles: requires kinds")
+		}
+		if w.CreatorRole != "" {
+			return nil, fmt.Errorf("creator_role: requires kinds")
+		}
+		if w.CustomRoles != nil {
+			return nil, fmt.Errorf("custom_roles: requires kinds")
+		}
+	}
+	inferredMode := "none"
+	if len(s.Kinds) > 0 {
+		inferredMode = "rbac"
+	}
 	if s.Authorizer != nil {
 		if w.CustomRoles != nil || len(w.PermissionCatalog) > 0 {
 			return nil, fmt.Errorf("authorizer: cannot be combined with custom_roles or permission_catalog")
@@ -483,9 +493,6 @@ func ParseWithAuthorizer(body []byte, envAuthz *Authorizer) (*Snapshot, error) {
 				return nil, fmt.Errorf("authorizer.roles_property: cannot collide with reserved subject property %q", raw)
 			}
 		}
-	}
-	if w.AuthzMode != "" && w.AuthzMode != inferredMode {
-		return nil, fmt.Errorf("authz_mode %q does not match snapshot configuration (%s)", w.AuthzMode, inferredMode)
 	}
 	s.AuthzMode = inferredMode
 	roles, err := resolveRoles(w.Roles)

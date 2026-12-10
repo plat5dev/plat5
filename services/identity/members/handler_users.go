@@ -35,6 +35,24 @@ func (h *Handler) LookupUser(c fiber.Ctx) error {
 	return c.JSON(fiber.Map{"users": out, "has_more": false})
 }
 
+func (h *Handler) LookupUsersInternal(c fiber.Ctx) error {
+	var req struct {
+		UserIDs []string `json:"user_ids"`
+	}
+	if err := httpx.InternalBody(c, &req); err != nil {
+		return err
+	}
+	list, err := h.store.LookupUsers(c.Context(), req.UserIDs)
+	if err != nil {
+		return mapErr(c, err, "failed to look up users", "user", "")
+	}
+	out := make([]UserResponse, 0, len(list))
+	for _, u := range list {
+		out = append(out, userResponse(u))
+	}
+	return c.JSON(fiber.Map{"users": out})
+}
+
 func (h *Handler) GetUser(c fiber.Ctx) error {
 	userID := httpx.PathParam(c, "user_id")
 	u, err := h.store.GetUser(c.Context(), userID)

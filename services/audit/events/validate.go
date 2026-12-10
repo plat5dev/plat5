@@ -35,6 +35,7 @@ type intentRequest struct {
 	Status        *int              `json:"status"`
 	Details       json.RawMessage   `json:"details"`
 	CreatedID     *string           `json:"created_id"`
+	Resource      *string           `json:"resource"`
 	NamedNodeIDs  []string          `json:"named_node_ids"`
 	NamedMemberID *string           `json:"named_member_id"`
 }
@@ -55,6 +56,7 @@ type serviceEventRequest struct {
 	UserAgent      *string           `json:"user_agent"`
 	Details        json.RawMessage   `json:"details"`
 	CreatedID      *string           `json:"created_id"`
+	Resource       *string           `json:"resource"`
 	NamedNodeIDs   []string          `json:"named_node_ids"`
 	NamedMemberID  *string           `json:"named_member_id"`
 }
@@ -65,6 +67,7 @@ type outcomeRequest struct {
 	Status        *int            `json:"status"`
 	Details       json.RawMessage `json:"details"`
 	CreatedID     *string         `json:"created_id"`
+	Resource      *string         `json:"resource"`
 	NamedNodeIDs  []string        `json:"named_node_ids"`
 	NamedMemberID *string         `json:"named_member_id"`
 }
@@ -217,6 +220,26 @@ func normalizeGatewayActorType(a *Actor) error {
 	return nil
 }
 
+func validResourceType(s string) bool {
+	return len(s) >= 1 && len(s) <= 64 && visibleASCII(s) && !strings.ContainsAny(s, "/:")
+}
+
+func validResourceID(s string) bool {
+	return len(s) >= 1 && len(s) <= 256 && visibleASCII(s) && !strings.ContainsRune(s, '/')
+}
+
+func validateResource(path string, v *string) error {
+	if v == nil {
+		return nil
+	}
+	s := *v
+	typ, resID, ok := strings.Cut(s, ":")
+	if !ok || !validResourceType(typ) || !validResourceID(resID) {
+		return apierr.FieldError(path, path+" must be '<type>:<id>' using printable non-whitespace ASCII without '/' (type 1-64 chars without ':', id 1-256 chars)")
+	}
+	return nil
+}
+
 func validateNodes(nodes []Node) error {
 	for i, n := range nodes {
 		if strings.TrimSpace(n.Kind) == "" || len(n.Kind) > maxNodeFieldLen || strings.ContainsRune(n.Kind, 0) {
@@ -264,6 +287,9 @@ func ParseIntent(requestID string, body []byte) (*Intent, *Outcome, error) {
 	if err := checkIntentTextFields(&reqID, *req.Service, req.Action, req.Method, req.Route, req.IP, req.UserAgent, req.Actor, req.Params); err != nil {
 		return nil, nil, err
 	}
+	if err := validateResource("resource", req.Resource); err != nil {
+		return nil, nil, err
+	}
 
 	in := &Intent{
 		Source:     SourceGateway,
@@ -278,6 +304,7 @@ func ParseIntent(requestID string, body []byte) (*Intent, *Outcome, error) {
 		Params:     req.Params,
 		IP:         req.IP,
 		UserAgent:  req.UserAgent,
+		Resource:   req.Resource,
 	}
 	if in.Nodes == nil {
 		in.Nodes = []Node{}
@@ -293,7 +320,7 @@ func ParseIntent(requestID string, body []byte) (*Intent, *Outcome, error) {
 	if req.Outcome == nil || *req.Outcome == OutcomePending {
 		return in, nil, nil
 	}
-	final, err := parseOutcomeFields(*req.Outcome, req.Status, req.Details, req.CreatedID, req.NamedNodeIDs, req.NamedMemberID, nil)
+	final, err := parseOutcomeFields(*req.Outcome, req.Status, req.Details, req.CreatedID, req.Resource, req.NamedNodeIDs, req.NamedMemberID, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -338,8 +365,11 @@ func ParseServiceEvent(body []byte) (*Intent, *Outcome, error) {
 	if err := checkIntentTextFields(req.RequestID, *req.Service, req.Action, req.Method, req.Route, req.IP, req.UserAgent, req.Actor, req.Params); err != nil {
 		return nil, nil, err
 	}
+	if err := validateResource("resource", req.Resource); err != nil {
+		return nil, nil, err
+	}
 
-	out, err := parseOutcomeFields(OutcomeRecorded, nil, req.Details, req.CreatedID, req.NamedNodeIDs, req.NamedMemberID, nil)
+	out, err := parseOutcomeFields(OutcomeRecorded, nil, req.Details, req.CreatedID, req.Resource, req.NamedNodeIDs, req.NamedMemberID, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -358,6 +388,7 @@ func ParseServiceEvent(body []byte) (*Intent, *Outcome, error) {
 		Params:         req.Params,
 		IP:             req.IP,
 		UserAgent:      req.UserAgent,
+		Resource:       req.Resource,
 	}
 	if in.Nodes == nil {
 		in.Nodes = []Node{}
@@ -395,7 +426,7 @@ func ParseOutcome(requestID string, body []byte) (*Outcome, error) {
 		}
 		occurredAt = &at
 	}
-	return parseOutcomeFields(*req.Outcome, req.Status, req.Details, req.CreatedID, req.NamedNodeIDs, req.NamedMemberID, occurredAt)
+	return parseOutcomeFields(*req.Outcome, req.Status, req.Details, req.CreatedID, req.Resource, req.NamedNodeIDs, req.NamedMemberID, occurredAt)
 }
 
 func parseOccurredAt(raw string) (time.Time, error) {
@@ -414,8 +445,11 @@ func parseOccurredAt(raw string) (time.Time, error) {
 	return at.UTC().Truncate(time.Millisecond), nil
 }
 
-func parseOutcomeFields(outcome string, status *int, detailsRaw json.RawMessage, createdID *string, namedNodeIDs []string, namedMemberID *string, occurredAt *time.Time) (*Outcome, error) {
+func parseOutcomeFields(outcome string, status *int, detailsRaw json.RawMessage, createdID *string, resource *string, namedNodeIDs []string, namedMemberID *string, occurredAt *time.Time) (*Outcome, error) {
 	if err := checkNoNULPtr("created_id", createdID); err != nil {
+		return nil, err
+	}
+	if err := validateResource("resource", resource); err != nil {
 		return nil, err
 	}
 	if err := checkNoNULPtr("named_member_id", namedMemberID); err != nil {
@@ -426,6 +460,7 @@ func parseOutcomeFields(outcome string, status *int, detailsRaw json.RawMessage,
 		Outcome:         outcome,
 		Status:          status,
 		CreatedID:       createdID,
+		NamedResource:   resource,
 		NamedNodeIDs:    namedNodeIDs,
 		NamedMemberID:   namedMemberID,
 	}

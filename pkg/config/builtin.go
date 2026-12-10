@@ -27,14 +27,15 @@ func parseRouteSelector(raw string) (routeShapeKey, bool) {
 }
 
 type builtinRouteTemplate struct {
-	scope        string
-	path         string
-	upstream     string
-	method       string
-	permissions  *Required
-	audit        *bool
-	allowDeleted bool
-	requireJWT   bool
+	scope                 string
+	path                  string
+	upstream              string
+	method                string
+	permissions           *Required
+	credentialPermissions []string
+	audit                 *bool
+	allowDeleted          bool
+	requireJWT            bool
 }
 
 func reqPerms(perms ...string) *Required {
@@ -54,14 +55,15 @@ func generateBuiltinTemplates(c *Config, serviceName string) []builtinRouteTempl
 	sep := c.EffectivePermissionSeparator()
 	join := func(parts ...string) string { return strings.Join(parts, sep) }
 
-	kindNames := make([]string, 0, len(c.Kinds))
-	for name := range c.Kinds {
+	kinds := c.Kinds()
+	kindNames := make([]string, 0, len(kinds))
+	for name := range kinds {
 		kindNames = append(kindNames, name)
 	}
 	sort.Strings(kindNames)
 
-	managesRoles := c.Authorizer == nil || c.ManagesRoles()
-	customRolesRoutes := c.Authorizer == nil && c.CustomRoles.Enabled
+	managesRoles := c.HasTenancy() && (c.Authorizer == nil || c.ManagesRoles())
+	customRolesRoutes := c.HasTenancy() && c.Authorizer == nil && c.CustomRoles().Enabled
 
 	var out []builtinRouteTemplate
 	if serviceName == AuditService {
@@ -87,7 +89,7 @@ func generateBuiltinTemplates(c *Config, serviceName string) []builtinRouteTempl
 	// Identity built-in routes.
 	var rootCreates []builtinRouteTemplate
 	for _, kName := range kindNames {
-		k := c.Kinds[kName]
+		k := kinds[kName]
 		p := k.Prefix(kName, sep)
 		prefix := "/nodes/{" + kName + ".id}"
 		readPerm := reqPerms(join(p, "bindings", "read"))
@@ -125,9 +127,16 @@ func generateBuiltinTemplates(c *Config, serviceName string) []builtinRouteTempl
 
 		// Direct child collections.
 		for _, childName := range c.Children(kName) {
-			child := c.Kinds[childName]
+			child := kinds[childName]
 			up := prefix + "/children/" + childName
-			add(child.Collection(), up, "GET", reqAnyMember())
+			out = append(out, builtinRouteTemplate{
+				scope:                 kName,
+				path:                  child.Collection(),
+				upstream:              up,
+				method:                "GET",
+				permissions:           reqAnyMember(),
+				credentialPermissions: []string{child.ListPermission},
+			})
 			add(child.Collection(), up, "POST", reqPerms(join(child.Prefix(childName, sep), "create")))
 		}
 
@@ -278,14 +287,18 @@ func generateBuiltinTemplates(c *Config, serviceName string) []builtinRouteTempl
 		builtinRouteTemplate{scope: UserScope, path: "/user", upstream: userPrefix, method: "GET"},
 		builtinRouteTemplate{scope: UserScope, path: "/user", upstream: userPrefix, method: "PATCH"},
 		builtinRouteTemplate{scope: UserScope, path: "/user", upstream: userPrefix, method: "DELETE", requireJWT: true},
-		builtinRouteTemplate{scope: UserScope, path: "/user/nodes", upstream: userPrefix + "/nodes", method: "GET"},
-		builtinRouteTemplate{scope: UserScope, path: "/user/memberships", upstream: userPrefix + "/memberships", method: "GET"},
 		builtinRouteTemplate{scope: UserScope, path: "/user/keys", upstream: userPrefix + "/keys", method: "GET", requireJWT: true},
 		builtinRouteTemplate{scope: UserScope, path: "/user/keys", upstream: userPrefix + "/keys", method: "POST", requireJWT: true},
 		builtinRouteTemplate{scope: UserScope, path: "/user/keys/{key_id}", upstream: userPrefix + "/keys/{key_id}", method: "PATCH", requireJWT: true},
 		builtinRouteTemplate{scope: UserScope, path: "/user/keys/{key_id}", upstream: userPrefix + "/keys/{key_id}", method: "DELETE", requireJWT: true},
-		builtinRouteTemplate{scope: UserScope, path: "/user/invites/redeem", upstream: userPrefix + "/invites/redeem", method: "POST"},
 	)
+	if c.HasTenancy() {
+		out = append(out,
+			builtinRouteTemplate{scope: UserScope, path: "/user/nodes", upstream: userPrefix + "/nodes", method: "GET"},
+			builtinRouteTemplate{scope: UserScope, path: "/user/memberships", upstream: userPrefix + "/memberships", method: "GET"},
+			builtinRouteTemplate{scope: UserScope, path: "/user/invites/redeem", upstream: userPrefix + "/invites/redeem", method: "POST"},
+		)
+	}
 
 	return out
 }
@@ -380,6 +393,7 @@ func expandBuiltin(
 		}{raw: raw, cfg: bs.Overrides[raw]}
 	}
 
+	kinds := c.Kinds()
 	var routes []ExpandedRoute
 	var permsOut []string
 	for _, i := range active {
@@ -388,7 +402,7 @@ func expandBuiltin(
 		k := keys[i]
 		isKind := false
 		var scopeInfo scopeKind
-		if _, ok := c.Kinds[tpl.scope]; ok {
+		if _, ok := kinds[tpl.scope]; ok {
 			isKind = true
 			scopeInfo = scopeKind{isKind: true, chain: c.Chain(tpl.scope)}
 		} else {
@@ -396,6 +410,7 @@ func expandBuiltin(
 		}
 
 		perms := tpl.permissions
+		credPerms := append([]string(nil), tpl.credentialPermissions...)
 		rateLimit := append([]string(nil), c.Defaults.RateLimit...)
 		if rateLimit == nil {
 			rateLimit = []string{}
@@ -418,11 +433,14 @@ func expandBuiltin(
 				} else if scopeInfo.isUser && ov.cfg.Permissions.AnyMember {
 					*errs = append(*errs, FieldError{
 						Path:    ovAt + ".permissions",
-						Message: "any_member is only valid in a kind scope; list permissions or omit permissions on a user route",
+						Message: "any_member is only valid in a kind scope",
 					})
 				} else {
 					perms = ov.cfg.Permissions
 				}
+			}
+			if ov.cfg.CredentialPermissions != nil {
+				credPerms = append([]string(nil), *ov.cfg.CredentialPermissions...)
 			}
 			if ov.cfg.RateLimit != nil {
 				checkRateLimit(c, tpl.scope, scopeInfo, *ov.cfg.RateLimit, ovAt+".rate_limit", errs)
@@ -438,22 +456,53 @@ func expandBuiltin(
 			if ov.cfg.RequireJWT != nil {
 				requireJWT = *ov.cfg.RequireJWT
 			}
-			if scopeInfo.isUser && requireJWT && perms != nil {
-				errPath := ovAt + ".permissions"
-				if ov.cfg.Permissions == nil {
-					errPath = ovAt + ".require_jwt"
-				}
-				*errs = append(*errs, FieldError{
-					Path:    errPath,
-					Message: "permissions on a user route cannot be combined with require_jwt: true (require_jwt refuses all API keys and narrowed tokens)",
-				})
-			}
 			if ov.cfg.Resource != nil {
-				params, _ := CheckPath(tpl.path)
-				isAnyMember := perms != nil && perms.AnyMember
-				checkResource(c, tpl.scope, scopeInfo, params, *ov.cfg.Resource, ovAt+".resource", isAnyMember, errs)
 				resCopy := *ov.cfg.Resource
 				resource = &resCopy
+			}
+
+			isAnyMember := perms != nil && perms.AnyMember
+			hasPolicyPerms := perms != nil && !perms.AnyMember
+			if scopeInfo.isUser && hasPolicyPerms {
+				if c.Authorizer == nil {
+					*errs = append(*errs, FieldError{
+						Path:    ovAt + ".permissions",
+						Message: "permissions on a user route require top-level authorizer and resource (use credential_permissions for credential narrowing without an authorizer)",
+					})
+				}
+				if resource == nil {
+					*errs = append(*errs, FieldError{
+						Path:    ovAt + ".permissions",
+						Message: "permissions on a user route require resource (use credential_permissions for credential narrowing without authorization)",
+					})
+				}
+			}
+			if len(credPerms) > 0 {
+				// Clear template-inherited credential_permissions if an override switches the route to policy permissions or require_jwt.
+				if ov.cfg.CredentialPermissions == nil && (hasPolicyPerms || requireJWT) {
+					credPerms = nil
+				} else {
+					if hasPolicyPerms {
+						*errs = append(*errs, FieldError{
+							Path:    ovAt + ".credential_permissions",
+							Message: "credential_permissions cannot be combined with permissions (permissions already narrow credentials)",
+						})
+					}
+					if requireJWT {
+						errPath := ovAt + ".credential_permissions"
+						if ov.cfg.CredentialPermissions == nil {
+							errPath = ovAt + ".require_jwt"
+						}
+						*errs = append(*errs, FieldError{
+							Path:    errPath,
+							Message: "credential_permissions cannot be combined with require_jwt: true (require_jwt refuses all API keys and narrowed tokens)",
+						})
+					}
+				}
+			}
+			if resource != nil {
+				params, _ := CheckPath(tpl.path)
+				checkResource(c, tpl.scope, scopeInfo, params, *resource, ovAt+".resource", isAnyMember, hasPolicyPerms, errs)
 			}
 		}
 
@@ -462,17 +511,18 @@ func expandBuiltin(
 		}
 
 		routes = append(routes, ExpandedRoute{
-			Path:         pub,
-			Method:       tpl.method,
-			Scope:        tpl.scope,
-			Upstream:     tpl.upstream,
-			Permissions:  perms,
-			RateLimit:    rateLimit,
-			Audit:        audit,
-			AllowDeleted: tpl.allowDeleted,
-			RequireJWT:   requireJWT,
-			Resource:     resource,
-			At:           fmt.Sprintf("%s (%s %s)", serviceName, tpl.method, pub),
+			Path:                  pub,
+			Method:                tpl.method,
+			Scope:                 tpl.scope,
+			Upstream:              tpl.upstream,
+			Permissions:           perms,
+			CredentialPermissions: credPerms,
+			RateLimit:             rateLimit,
+			Audit:                 audit,
+			AllowDeleted:          tpl.allowDeleted,
+			RequireJWT:            requireJWT,
+			Resource:              resource,
+			At:                    fmt.Sprintf("%s (%s %s)", serviceName, tpl.method, pub),
 		})
 	}
 

@@ -19,6 +19,7 @@ var auditRoutesManifest = routeManifest{
 	Routes: []manifestRoute{
 		{Path: "/nodes/{node_id}/audit-events", Methods: []string{"GET"}, NodeParam: "node_id"},
 		{Path: "/users/{user_id}/audit-events", Methods: []string{"GET"}, UserParam: "user_id"},
+		{Path: "/resources/{type}/{id}/audit-events", Methods: []string{"GET"}},
 	},
 }
 

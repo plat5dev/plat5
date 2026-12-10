@@ -87,7 +87,7 @@ func grantWriter(ctx context.Context, conn *pgxpool.Conn, quotedSchema, writerRo
 		"GRANT SELECT ON " + quotedSchema + ".audit_export_state TO " + writer,
 		"GRANT SELECT ON " + quotedSchema + ".audit_export_index TO " + writer,
 		"GRANT SELECT, INSERT ON " + quotedSchema + ".audit_events TO " + writer,
-		"GRANT UPDATE (outcome, status, details, created_id, named_node_ids, named_member_id) ON " + quotedSchema + ".audit_events TO " + writer,
+		"GRANT UPDATE (outcome, status, details, created_id, resource, named_node_ids, named_member_id) ON " + quotedSchema + ".audit_events TO " + writer,
 		"GRANT SELECT, INSERT ON " + quotedSchema + ".audit_log_keys TO " + writer,
 		"GRANT EXECUTE ON FUNCTION " + quotedSchema + ".ensure_partitions(timestamptz) TO " + writer,
 	}
@@ -151,7 +151,8 @@ func CheckWriter(ctx context.Context, pool *pgxpool.Pool) error {
 				OR has_table_privilege('audit.audit_export_state', 'DELETE')),
 			(has_table_privilege('audit.audit_events', 'SELECT')
 				AND has_table_privilege('audit.audit_events', 'INSERT')
-				AND has_column_privilege('audit.audit_events', 'outcome', 'UPDATE')),
+				AND has_column_privilege('audit.audit_events', 'outcome', 'UPDATE')
+				AND has_column_privilege('audit.audit_events', 'resource', 'UPDATE')),
 			(has_table_privilege('audit.audit_log_keys', 'SELECT')
 				AND has_table_privilege('audit.audit_log_keys', 'INSERT')),
 			(has_table_privilege('audit.audit_export_index', 'SELECT')

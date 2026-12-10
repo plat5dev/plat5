@@ -29,13 +29,14 @@ type routeSpec struct {
 }
 
 type verbSpec struct {
-	method      string
-	missingAt   string
-	permissions *atValue[Required]
-	rateLimit   *atValue[RateLimit]
-	audit       *atValue[bool]
-	requireJWT  *atValue[bool]
-	resource    *atValue[Resource]
+	method                string
+	missingAt             string
+	permissions           *atValue[Required]
+	credentialPermissions *atValue[StringList]
+	rateLimit             *atValue[RateLimit]
+	audit                 *atValue[bool]
+	requireJWT            *atValue[bool]
+	resource              *atValue[Resource]
 }
 
 func extractSpecs(c *Config) []routeSpec {
@@ -134,25 +135,28 @@ func pickAt[T any](own, fallback *T, field, verbAt, routeAt string) *atValue[T] 
 
 func buildVerbSpec(method, routeAt string, route Route, verb *MethodConfig, verbAt string) verbSpec {
 	var vp *Required
+	var vcp *StringList
 	var vrl *RateLimit
 	var va *bool
 	var vrj *bool
 	var vres *Resource
 	if verb != nil {
 		vp = verb.Permissions
+		vcp = verb.CredentialPermissions
 		vrl = verb.RateLimit
 		va = verb.Audit
 		vrj = verb.RequireJWT
 		vres = verb.Resource
 	}
 	return verbSpec{
-		method:      method,
-		missingAt:   verbAt + ".permissions",
-		permissions: pickAt(vp, route.Permissions, "permissions", verbAt, routeAt),
-		rateLimit:   pickAt(vrl, route.RateLimit, "rate_limit", verbAt, routeAt),
-		audit:       pickAt(va, route.Audit, "audit", verbAt, routeAt),
-		requireJWT:  pickAt(vrj, route.RequireJWT, "require_jwt", verbAt, routeAt),
-		resource:    pickAt(vres, route.Resource, "resource", verbAt, routeAt),
+		method:                method,
+		missingAt:             verbAt + ".permissions",
+		permissions:           pickAt(vp, route.Permissions, "permissions", verbAt, routeAt),
+		credentialPermissions: pickAt(vcp, route.CredentialPermissions, "credential_permissions", verbAt, routeAt),
+		rateLimit:             pickAt(vrl, route.RateLimit, "rate_limit", verbAt, routeAt),
+		audit:                 pickAt(va, route.Audit, "audit", verbAt, routeAt),
+		requireJWT:            pickAt(vrj, route.RequireJWT, "require_jwt", verbAt, routeAt),
+		resource:              pickAt(vres, route.Resource, "resource", verbAt, routeAt),
 	}
 }
 
@@ -169,7 +173,7 @@ func joinSubpath(prefix, routePath string) string {
 
 func computePublicPath(c *Config, scope, pathPrefix, routePath string) string {
 	rel := joinSubpath(pathPrefix, routePath)
-	if _, ok := c.Kinds[scope]; !ok {
+	if _, ok := c.Kinds()[scope]; !ok {
 		return rel
 	}
 	return joinSubpath(c.NodePath(scope), rel)
@@ -187,7 +191,7 @@ func resolvedUpstream(spec routeSpec) string {
 }
 
 func expandSpec(c *Config, spec routeSpec) []ExpandedRoute {
-	_, isKind := c.Kinds[spec.scope]
+	_, isKind := c.Kinds()[spec.scope]
 	pathPrefix := ""
 	if spec.pathPrefix != nil {
 		pathPrefix = spec.pathPrefix.value
@@ -201,6 +205,10 @@ func expandSpec(c *Config, spec routeSpec) []ExpandedRoute {
 		if (isKind || spec.scope == UserScope) && v.permissions != nil {
 			pCopy := v.permissions.value
 			perms = &pCopy
+		}
+		var credPerms []string
+		if (isKind || spec.scope == UserScope) && v.credentialPermissions != nil && len(v.credentialPermissions.value) > 0 {
+			credPerms = append([]string(nil), v.credentialPermissions.value...)
 		}
 		var rl []string
 		if v.rateLimit != nil {
@@ -224,22 +232,23 @@ func expandSpec(c *Config, spec routeSpec) []ExpandedRoute {
 			}
 		}
 		var res *Resource
-		if isKind && v.resource != nil {
+		if (isKind || spec.scope == UserScope) && v.resource != nil {
 			rCopy := v.resource.value
 			res = &rCopy
 		}
 		out = append(out, ExpandedRoute{
-			Path:         pub,
-			Method:       v.method,
-			Scope:        spec.scope,
-			Upstream:     upstream,
-			Permissions:  perms,
-			RateLimit:    rl,
-			Audit:        audit,
-			AllowDeleted: spec.allowDeleted != nil && spec.allowDeleted.value,
-			RequireJWT:   v.requireJWT != nil && v.requireJWT.value,
-			Resource:     res,
-			At:           spec.pathAt,
+			Path:                  pub,
+			Method:                v.method,
+			Scope:                 spec.scope,
+			Upstream:              upstream,
+			Permissions:           perms,
+			CredentialPermissions: credPerms,
+			RateLimit:             rl,
+			Audit:                 audit,
+			AllowDeleted:          spec.allowDeleted != nil && spec.allowDeleted.value,
+			RequireJWT:            v.requireJWT != nil && v.requireJWT.value,
+			Resource:              res,
+			At:                    spec.pathAt,
 		})
 	}
 	return out

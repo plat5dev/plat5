@@ -3313,7 +3313,8 @@ async fn user_route_permissions_gate_narrowed_credentials_and_share_cache() {
                     "method": "GET",
                     "scope": "user",
                     "upstream": "/users/{user.id}/api/notes",
-                    "permissions": ["personal:notes:read", "bot:read"],
+                    "permissions": null,
+                    "credential_permissions": ["personal:notes:read", "bot:read"],
                     "rate_limit": [],
                     "audit": false,
                     "allow_deleted": false
@@ -3323,7 +3324,8 @@ async fn user_route_permissions_gate_narrowed_credentials_and_share_cache() {
                     "method": "POST",
                     "scope": "user",
                     "upstream": "/users/{user.id}/api/notes",
-                    "permissions": ["personal:notes:write"],
+                    "permissions": null,
+                    "credential_permissions": ["personal:notes:write"],
                     "rate_limit": [],
                     "audit": true,
                     "allow_deleted": false
@@ -3336,10 +3338,9 @@ async fn user_route_permissions_gate_narrowed_credentials_and_share_cache() {
     let post_notes = find(&snapshot, "POST", "/user/api/notes");
     let get_user = find(&snapshot, "GET", "/user");
 
-    // 1. Unscoped JWT and unrestricted user_key pass permissioned user routes without X-Plat5-Credential-Permissions.
+    // 1. Unscoped JWT and unrestricted user_key pass credential_permissions user routes without X-Plat5-Credential-Permissions.
     let h_jwt = harness(Ok(user()));
     let (_, fwd_jwt) = h_jwt.decide(&get_notes, Ok(jwt())).await.unwrap();
-    assert!(h_jwt.last_request().allow_scoped_user);
     assert_eq!(header(&fwd_jwt, USER_ID_HEADER), Some(USER));
     assert_eq!(header(&fwd_jwt, CREDENTIAL_PERMISSIONS_HEADER), None);
 
@@ -3546,4 +3547,191 @@ async fn rate_limit_tiers_apply_per_user_tier() {
     let info = passed_pro.rate_limit.unwrap();
     assert_eq!(info.limit, 5);
     assert_eq!(info.remaining, 4);
+}
+
+#[tokio::test]
+async fn user_route_authzen_enforces_record_level_permissions_and_route_checks() {
+    let env_spec = crate::authorizer::AuthorizerSpec {
+        url: "http://topaz:9393".into(),
+        timeout: std::time::Duration::from_secs(2),
+        cache_ttl: std::time::Duration::ZERO,
+        negative_cache_ttl: std::time::Duration::ZERO,
+        token: None,
+        auth_scheme: crate::authorizer::DEFAULT_AUTHORIZER_AUTH_SCHEME.into(),
+        roles_property: Some("cerbos.roles".into()),
+        require_roles: true, // must NOT short-circuit user routes!
+    };
+    let feed = json!({
+        "revision": 1,
+        "authorizer": { "mode": "authzen", "roles_property": "cerbos.roles", "require_roles": true },
+        "kinds": {},
+        "rate_limits": {},
+        "defaults": { "rate_limit": [] },
+        "services": {
+            "api": {
+                "url": "http://api:3000",
+                "timeouts": { "connect": "2s", "read": "30s" },
+                "max_body_bytes": 1048576,
+                "routes": [
+                    {
+                        "path": "/api/todos",
+                        "method": "GET",
+                        "scope": "user",
+                        "upstream": "/api/todos",
+                        "permissions": null,
+                        "credential_permissions": ["todos_read"],
+                        "rate_limit": [],
+                        "audit": false,
+                        "allow_deleted": false
+                    },
+                    {
+                        "path": "/api/todos/{todo_id}",
+                        "method": "PATCH",
+                        "scope": "user",
+                        "upstream": "/api/todos/{todo_id}",
+                        "permissions": ["todos_write"],
+                        "resource": { "type": "todo", "id": "{todo_id}" },
+                        "rate_limit": [],
+                        "audit": true,
+                        "allow_deleted": false
+                    },
+                    {
+                        "path": "/api/todos/{todo_id}",
+                        "method": "DELETE",
+                        "scope": "user",
+                        "upstream": "/api/todos/{todo_id}",
+                        "permissions": ["todos_delete"],
+                        "resource": { "type": "todo", "id": "{user.id}:{todo_id}" },
+                        "require_jwt": true,
+                        "rate_limit": [],
+                        "audit": true,
+                        "allow_deleted": false
+                    }
+                ]
+            }
+        }
+    });
+    let snapshot = crate::control_plane::build_with_authorizer(feed, Some(&env_spec)).unwrap();
+    let patch_todo = find(&snapshot, "PATCH", "/api/todos/t-42");
+    let delete_todo = find(&snapshot, "DELETE", "/api/todos/t-42");
+
+    // 1. Allowed PATCH calls PDP with subject=user:<USER>, empty properties, resource=todo:t-42, empty resource properties.
+    let pdp = Arc::new(FakePdp::default());
+    pdp.grant("todos_write", "todo", "t-42");
+    let (pipeline, _) = pdp_pipeline(user(), pdp.clone());
+    let passed = pipeline
+        .decide_with_authorizer(
+            &patch_todo,
+            IP,
+            Ok(jwt()),
+            &mut RequestCredential::default(),
+            snapshot.authz_mode,
+            snapshot.authorizer.as_ref(),
+            "req-user-pdp-1",
+        )
+        .await
+        .expect("user route with resource must consult PDP and ignore require_roles");
+    assert!(matches!(&passed.admitted, Admitted::Caller(c) if c.user_id() == Some(USER)));
+    assert_eq!(pdp.calls(), 1);
+    {
+        let seen = pdp.seen.lock().unwrap();
+        assert_eq!(seen[0].subject.r#type, "user");
+        assert_eq!(seen[0].subject.id, USER);
+        assert!(seen[0].subject.properties.is_empty());
+        assert!(seen[0].resource.properties.is_empty());
+        assert_eq!(seen[0].resource.r#type, "todo");
+        assert_eq!(seen[0].resource.id, "t-42");
+        assert_eq!(seen[0].action.name, "todos_write");
+    }
+
+    // 2. Denied DELETE (PDP returns false) returns uniform Rejection::Denied with permissions details.
+    let refused = pipeline
+        .decide_with_authorizer(
+            &delete_todo,
+            IP,
+            Ok(jwt()),
+            &mut RequestCredential::default(),
+            snapshot.authz_mode,
+            snapshot.authorizer.as_ref(),
+            "req-user-pdp-2",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.rejection, Rejection::Denied);
+    assert_eq!(
+        refused.rejection.body(&delete_todo.route).details,
+        Some(json!({ "permissions": ["todos_delete"] }))
+    );
+
+    // 3. Narrowed user key missing todos_write is denied BEFORE calling the PDP.
+    let mut narrowed = user();
+    narrowed.jwt_authenticated = false;
+    narrowed.key_type = Some("user_key".into());
+    narrowed.credential_permissions = Some(vec!["todos_read".into()]);
+    let pdp_narrow = Arc::new(FakePdp::default());
+    pdp_narrow.grant("todos_write", "todo", "t-42");
+    let (p_narrow, _) = pdp_pipeline(narrowed.clone(), pdp_narrow.clone());
+    let err = p_narrow
+        .decide_with_authorizer(
+            &patch_todo,
+            IP,
+            Ok(key()),
+            &mut RequestCredential::default(),
+            snapshot.authz_mode,
+            snapshot.authorizer.as_ref(),
+            "req-user-narrow",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.rejection, Rejection::Denied);
+    assert_eq!(
+        pdp_narrow.calls(),
+        0,
+        "narrowed key missing permission must fail closed without calling PDP"
+    );
+
+    // 4. POST /access/routes batches user-scope AuthZEN resource checks alongside credential_permissions routes.
+    let identity = ByChain::with(&[("", user())]);
+    let pdp_rc = Arc::new(FakePdp::default());
+    pdp_rc.grant("todos_write", "todo", "t-42");
+    let p_rc = Pipeline::with_authorizer(
+        AdmitCache::new(identity, Duration::from_secs(60), Duration::from_secs(5)),
+        Arc::new(MemCounter::default()),
+        AUTH_FAILURE,
+        AuthorizerCache::new(pdp_rc.clone()),
+    );
+    let checks = vec![
+        Check {
+            method: "GET".into(),
+            path: "/api/todos".into(),
+        },
+        Check {
+            method: "PATCH".into(),
+            path: "/api/todos/t-42".into(),
+        },
+        Check {
+            method: "DELETE".into(),
+            path: "/api/todos/t-42".into(),
+        },
+    ];
+    let checked = p_rc
+        .check_routes_with_authorizer(
+            &snapshot.routes,
+            &snapshot.default_policies,
+            snapshot.authz_mode,
+            snapshot.authorizer.as_ref(),
+            &jwt_credential(),
+            &checks,
+            IP,
+            "req-rc-user",
+            &mut RequestCredential::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(checked.allowed, vec![true, true, false]);
+    assert_eq!(
+        pdp_rc.batch_calls.load(Ordering::SeqCst),
+        1,
+        "both user resource checks must batch into one PDP call"
+    );
 }

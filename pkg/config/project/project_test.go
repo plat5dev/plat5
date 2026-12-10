@@ -22,15 +22,16 @@ func TestLoadManyOverlaysEmptyOverlayAndSourceAttribution(t *testing.T) {
 		}
 	}
 	mustWrite("plat5.yml", `
-kinds:
-  organization:
-    path: /orgs/{organization}
-    list_permission: organization:read
-roles:
-  admin:
-    bindable_at: [organization]
-    permissions: ["*"]
-creator_role: admin
+tenancy:
+  kinds:
+    organization:
+      path: /orgs/{organization}
+      list_permission: organization:read
+  roles:
+    admin:
+      bindable_at: [organization]
+      permissions: ["*"]
+  creator_role: admin
 identity: true
 services:
   - services/api.yml

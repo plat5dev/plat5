@@ -7,7 +7,7 @@
   "properties": {
     "authorizer": {
       "title": "authorizer",
-      "description": "External OpenID AuthZEN 1.0 PDP configuration. Combine with `roles` + `creator_role` (without `permissions` or `custom_roles`) so Plat5 stores bindings and passes resolved roles to the PDP, or omit `roles` to leave both assignments and policy to the PDP.",
+      "description": "External OpenID AuthZEN 1.0 PDP configuration. Combine with `tenancy.roles` + `tenancy.creator_role` (without `permissions` or `custom_roles`) so Plat5 stores bindings and passes resolved roles to the PDP, or omit `tenancy.roles` (or `tenancy` entirely) to leave both assignments and policy to the PDP.",
       "$ref": "#/$defs/authorizer"
     }
   },
@@ -26,7 +26,7 @@
         },
         "roles_property": {
           "title": "roles_property",
-          "description": "Optional property key inside AuthZEN `subject.properties` where Plat5 places the member's resolved role slugs when `authorizer` is combined with `roles`. Defaults to `roles`. Example: `cerbos.roles` produces `{\"cerbos.roles\": [...]}`. Valid only when `roles` is configured; cannot collide with `root_id` or `member_type`.",
+          "description": "Optional property key inside AuthZEN `subject.properties` where Plat5 places the member's resolved role slugs when `authorizer` is combined with `tenancy.roles`. Defaults to `roles`. Example: `cerbos.roles` produces `{\"cerbos.roles\": [...]}`. Valid only when `tenancy.roles` is configured; cannot collide with `root_id` or `member_type`.",
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
@@ -34,7 +34,7 @@
         },
         "require_roles": {
           "title": "require_roles",
-          "description": "Optional adapter guardrail when `authorizer` is combined with `roles`. Default `false`: Plat5 always calls the AuthZEN PDP even when the member holds no roles at the node. Set `true` for PDPs (such as Cerbos) whose schema rejects empty role lists; Plat5 then denies locally without calling the PDP when resolved roles are empty. Valid only when `roles` is configured.",
+          "description": "Optional adapter guardrail when `authorizer` is combined with `tenancy.roles`. Default `false`: Plat5 always calls the AuthZEN PDP even when the member holds no roles at the node. Set `true` for PDPs (such as Cerbos) whose schema rejects empty role lists; Plat5 then denies locally without calling the PDP when resolved roles are empty on kind routes. Valid only when `tenancy.roles` is configured.",
           "type": "boolean",
           "default": false
         }
@@ -42,7 +42,7 @@
     },
     "resource": {
       "title": "resource",
-      "description": "Optional AuthZEN resource override for a kind-scoped route or verb (`{ type, id }`), valid only when top-level `authorizer` is configured. Defaults to the route's scope kind and leaf node id. `id` accepts `{<kind>.id}`, `{member.id}`, and route `{param}` placeholders.",
+      "description": "AuthZEN resource template (`{ type, id }`) for a `kind` or `user` route/verb, valid only when top-level `authorizer` is configured. On `kind` routes defaults to the route's scope kind and leaf node id; on `user` routes required alongside `permissions`. `id` accepts `{<kind>.id}`/`{member.id}` (in kind scopes), `{user.id}` (in user scope), and route `{param}` placeholders.",
       "type": "object",
       "additionalProperties": false,
       "required": ["type", "id"],

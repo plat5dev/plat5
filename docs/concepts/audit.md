@@ -1,6 +1,6 @@
 # Audit
 
-Who did what. Each root owns an audit log, and each user owns one for their user routes. The gateway records each audited request with the chain of nodes it addressed; the **audit** service stores events and serves them back by node or by user.
+Who did what. Each root owns an audit log, each user owns one for their user routes, and any `<type>:<id>` resource tagged at the edge or by a service owns a resource log. The gateway records each audited request with the chain of nodes and/or resource it addressed; the **audit** service stores events and serves them back by node, by user, or by resource.
 
 ## The model
 
@@ -26,6 +26,7 @@ Plat5 uses a **two-tier audit model** backed by one append-only store and one SI
 | Outcome | `pending`, `rejected`, `responded`, `no_response` (gateway) or `recorded` (service) | Gateway / Service outbox |
 | Details | What changed | The service (`X-Plat5-Audit-Details` or `POST /internal/events`) |
 | Created | The id a create produced | The service (`X-Plat5-Audit-Created` or `POST /internal/events`) |
+| Resource | The `<type>:<id>` resource targeted or created | Gateway (auto-captured from route `resource`), service (`X-Plat5-Audit-Resource`), or `POST /internal/events` |
 | Named nodes | The chain a user route changed | The service (`X-Plat5-Audit-Nodes` and `X-Plat5-Audit-Member`) |
 | Store and read API | | `audit` service |
 
@@ -55,8 +56,8 @@ An event is in the log of every node in its chain, so reading a node returns its
 | Scope | Event | Logs |
 |-------|-------|-----|
 | `public` | Never | — |
-| A kind | When audited | Each node in the chain, and the node a create produced (`created_id`), so a node's log shows its own creation |
-| `user` | When audited | The user's own, by user id. Also each node the service names, on a success |
+| A kind | When audited | Each node in the chain, the node a create produced (`created_id`), and `resource:<type>:<id>` when tagged |
+| `user` | When audited | The user's own, by user id; `resource:<type>:<id>` when tagged; and each node the service names, on a success |
 
 **The user's log** holds what they did on their own routes: personal keys, account deletion, invite redeems. Only the user and other front doors read it. An account deletion is in no other log: an org sees only that the user's member is now `removed`.
 
@@ -112,6 +113,7 @@ Headers on the upstream response. The gateway reads them only on audited routes,
 |--------|------|---------|
 | `X-Plat5-Audit-Details` | What changed | Any audited route |
 | `X-Plat5-Audit-Created` | The id a create produced | Any audited route |
+| `X-Plat5-Audit-Resource` | The `<type>:<id>` resource created or acted on (when intent had no route `resource`) | Any audited route, 2xx responses |
 | `X-Plat5-Audit-Nodes`, `X-Plat5-Audit-Member` | The chain of nodes a user route changed, and the member in that tree | Audited user routes, 2xx responses, both or neither |
 
 None of them can create an event, or change its outcome or status. They're trusted as sent: the gateway checks their shape, not what they name.
@@ -131,6 +133,14 @@ What goes in: what changed, with old and new values where the service has them (
 One id: visible ASCII, one path segment, at most 128 bytes. Invalid → ignored, with a warning.
 
 Any id the service returns is added as a log key, unchecked: the event is in the log of whatever node has that id. The service is trusted to return an id from the request's own tree; if it returns another tree's node id, the event goes into that tree's log.
+
+### Resource
+
+A `<type>:<id>` identifier (`type` 1–64 visible ASCII chars without `/` or `:`, `id` 1–256 visible ASCII chars without `/`).
+
+- **Auto-capture at intent:** On any audited route declaring an AuthZEN `resource: { type, id }` template (both `scope: user` and `scope: <kind>`), the gateway automatically expands `<type>:<id>` onto the intent (including `rejected` **403** events). Once set at intent, `resource` is immutable.
+- **Upstream header (`X-Plat5-Audit-Resource`):** On audited routes whose intent has no `resource` (such as `POST` create routes), a 2xx upstream response may return `X-Plat5-Audit-Resource: <type>:<id>`. Invalid values are ignored with a warning.
+- **Indexing and queries:** Every event with a `resource` is indexed under `resource:<type>:<id>` in `audit_log_keys`. Node and user logs support `?resource=<type>:<id>` filtering, and `audit` exposes `GET /resources/{type}/{id}/audit-events` on its service port (not auto-published by `audit: true`; route explicitly with AuthZEN or call internally as appropriate).
 
 ### Named nodes
 

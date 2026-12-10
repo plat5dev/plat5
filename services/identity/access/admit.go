@@ -20,18 +20,12 @@ import (
 
 // AdmitInput is POST /internal/admit (docs/reference/api/internal.md#admit):
 // a credential or the IdP's issuer and subject, plus the route's node chain.
-// An empty chain is a user route. AllowScopedUser opts into returning user_id
-// (and allowed_roots) for permission-narrowed or root-restricted personal keys
-// (including allow_tree_scope=false and allowed_roots) and scoped JWTs so
-// gateways that enforce user-route permissions and forward X-Plat5-Allowed-Roots
-// can check them locally while older gateways stay fail-closed during rolling
-// upgrades.
+// An empty chain is a user route.
 type AdmitInput struct {
-	Credential      *string
-	IdP             *IdPClaims
-	Chain           []ChainRef
-	AllowDeleted    bool
-	AllowScopedUser bool
+	Credential   *string
+	IdP          *IdPClaims
+	Chain        []ChainRef
+	AllowDeleted bool
 }
 
 // IdPClaims is what the gateway read from a verified JWT. Name is the first
@@ -132,14 +126,8 @@ type admitPrincipal struct {
 	invalidationCursor                         feedhead.Cursor
 }
 
-func isUserRouteCredential(p *admitPrincipal, idp *IdPClaims, allowScoped bool) bool {
-	if p.kind != principalUser || p.memberID != "" || !p.allowUserScope {
-		return false
-	}
-	if allowScoped {
-		return true
-	}
-	return p.allowTreeScope && len(p.allowedRoots) == 0 && len(p.allowedPermissions) == 0 && (idp == nil || !idp.HasScopes)
+func isUserRouteCredential(p *admitPrincipal) bool {
+	return p.kind == principalUser && p.memberID == "" && p.allowUserScope
 }
 
 func earliestTime(a, b *time.Time) *time.Time {
@@ -208,11 +196,7 @@ func (s *Store) Admit(ctx context.Context, snap *feed.Snapshot, in AdmitInput) (
 	if userRoute {
 		// A user's user id. Service accounts, member keys, and personal keys with
 		// allow_user_scope=false never get a user_id on user routes (403).
-		// Narrowed or root-restricted personal keys and scoped JWTs receive user_id
-		// only when AllowScopedUser is set, so older gateways that do not enforce
-		// user-route permissions or forward X-Plat5-Allowed-Roots remain fail-closed
-		// during rolling upgrades.
-		if isUserRouteCredential(p, in.IdP, in.AllowScopedUser) {
+		if isUserRouteCredential(p) {
 			out.UserID = p.userID
 			out.RateLimitTier = p.rateLimitTier
 			if !p.allowTreeScope {

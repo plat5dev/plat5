@@ -1,6 +1,7 @@
 package access_test
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http/httptest"
@@ -8,8 +9,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/plat5dev/plat5/identity/access"
+	"github.com/plat5dev/plat5/identity/feed"
 	"github.com/plat5dev/plat5/identity/members"
 	"github.com/plat5dev/plat5/identity/metrics"
 	"github.com/plat5dev/plat5/identity/nodes"
@@ -401,14 +404,15 @@ func TestEvaluationMalformed(t *testing.T) {
 		{"no resource", with(member, "", action), "resource is required."},
 		{"no action", with(member, resource, ""), "action is required."},
 		{"subject a string", with(`"bob"`, resource, action), "subject must be an object."},
-		{"subject type user", with(fmt.Sprintf(`{"type": "user", "id": %q}`, tr.bob), resource, action), `subject.type must be "member".`},
-		{"subject type missing", with(fmt.Sprintf(`{"id": %q}`, tr.bob), resource, action), `subject.type must be "member".`},
+		{"subject type invalid", with(fmt.Sprintf(`{"type": "group", "id": %q}`, tr.bob), resource, action), `subject.type must be "member" or "user".`},
+		{"subject type missing", with(fmt.Sprintf(`{"id": %q}`, tr.bob), resource, action), `subject.type must be "member" or "user".`},
 		{"subject type a number", with(`{"type": 1, "id": "x"}`, resource, action), "subject.type must be a string."},
 		{"subject id missing", with(`{"type": "member"}`, resource, action), "subject.id must be a member id."},
 		{"subject id malformed", with(`{"type": "member", "id": "bob"}`, resource, action), "subject.id must be a member id."},
 		{"subject id uppercase", with(fmt.Sprintf(`{"type": "member", "id": %q}`, strings.ToUpper(tr.bob)), resource, action), "subject.id must be a member id."},
 		{"subject id a number", with(`{"type": "member", "id": 7}`, resource, action), "subject.id must be a string."},
-		{"resource type empty", with(member, fmt.Sprintf(`{"type": "", "id": %q}`, tr.web.ID), action), "resource.type must be a kind name."},
+		{"user subject id malformed", with(`{"type": "user", "id": "alice"}`, resource, action), "subject.id must be a user id."},
+		{"resource type empty", with(member, fmt.Sprintf(`{"type": "", "id": %q}`, tr.web.ID), action), "resource.type must be a valid resource type."},
 		{"resource id malformed", with(member, `{"type": "project", "id": "web"}`, action), "resource.id must be a node id."},
 		{"resource an array", with(member, `[]`, action), "resource must be an object."},
 		{"action name empty", with(member, resource, `{"name": ""}`), "action.name must be a permission."},
@@ -437,10 +441,10 @@ func TestEvaluationMalformed(t *testing.T) {
 			"evaluations[1] needs a resource, in the item or at the top level."},
 		{"an item's subject malformed", `{"evaluations": [` + ok + `, ` + ok + `, ` + with(`{"type": "member", "id": "nope"}`, resource, action) + `]}`,
 			"evaluations[2].subject.id must be a member id."},
-		{"an item's subject of another type", `{"evaluations": [` + with(`{"type": "user", "id": "u"}`, resource, action) + `]}`,
-			`evaluations[0].subject.type must be "member".`},
-		{"a malformed default, even if overridden", `{"subject": {"type": "user", "id": "u"}, "evaluations": [` + ok + `]}`,
-			`subject.type must be "member".`},
+		{"an item's subject of another type", `{"evaluations": [` + with(`{"type": "group", "id": "u"}`, resource, action) + `]}`,
+			`evaluations[0].subject.type must be "member" or "user".`},
+		{"a malformed default, even if overridden", `{"subject": {"type": "group", "id": "u"}, "evaluations": [` + ok + `]}`,
+			`subject.type must be "member" or "user".`},
 		{"unknown semantic", `{"options": {"evaluations_semantic": "first"}, "evaluations": [` + ok + `]}`,
 			"options.evaluations_semantic must be execute_all, deny_on_first_deny or permit_on_first_permit."},
 		{"options not an object", `{"options": "execute_all", "evaluations": [` + ok + `]}`, "options must be an object."},
@@ -526,4 +530,71 @@ func scrapeEvaluations(t *testing.T) map[string]float64 {
 		out[m[1]] = v
 	}
 	return out
+}
+
+type fakePDP struct {
+	seen []access.AuthzenRequest
+	fn   func(access.AuthzenRequest) bool
+}
+
+func (f *fakePDP) EvaluateBatch(_ context.Context, _ feed.Authorizer, reqs []access.AuthzenRequest) ([]bool, error) {
+	f.seen = append(f.seen, reqs...)
+	out := make([]bool, len(reqs))
+	for i, r := range reqs {
+		out[i] = f.fn(r)
+	}
+	return out, nil
+}
+
+func TestEvaluationUserSubject(t *testing.T) {
+	e := setup(t)
+	alice := e.person("alice")
+	frank := e.person("frank")
+	if _, _, err := e.members.SetStatus(e.ctx, frank, members.StatusSuspended); err != nil {
+		t.Fatal(err)
+	}
+	unknown := "01jbx9q3t5vk8m2n4p6r7s8t9w"
+	userEval := func(userID, resType, resID, perm string) string {
+		return fmt.Sprintf(`{"subject": {"type": "user", "id": %q}, "resource": {"type": %q, "id": %q}, "action": {"name": %q}}`,
+			userID, resType, resID, perm)
+	}
+
+	// Without external authorizer (RBAC mode), user-subject evaluations always return false.
+	if e.decide(userEval(alice, "todo", "todo-1", "todos_read")) {
+		t.Fatal("user evaluation without external authorizer must return false")
+	}
+
+	// Switch snapshot to user-first AuthZEN (zero kinds) and wire fake PDP.
+	pdp := &fakePDP{
+		fn: func(r access.AuthzenRequest) bool {
+			return r.Subject.Type == "user" && r.Subject.ID == alice &&
+				r.Resource.Type == "todo" && r.Resource.ID == "todo-1" &&
+				r.Action.Name == "todos_read" &&
+				len(r.Subject.Properties) == 0 && len(r.Resource.Properties) == 0
+		},
+	}
+	e.access.WithPDP(pdp)
+	snap, err := feed.ParseWithAuthorizer([]byte(`{
+		"revision": 2,
+		"required_features": ["optional_tenancy"],
+		"authorizer": { "mode": "authzen" }
+	}`), &feed.Authorizer{URL: "http://topaz:8383", Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.src.Store(snap)
+
+	got := e.decisions(`{"evaluations": [` + strings.Join([]string{
+		userEval(alice, "todo", "todo-1", "todos_read"),
+		userEval(alice, "todo", "todo-2", "todos_read"),
+		userEval(frank, "todo", "todo-1", "todos_read"),   // suspended user: false, never sent to PDP
+		userEval(unknown, "todo", "todo-1", "todos_read"), // unknown user: false, never sent to PDP
+	}, ",") + `]}`)
+	want := []bool{true, false, false, false}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("user batch decisions = %v, want %v", got, want)
+	}
+	if len(pdp.seen) != 2 {
+		t.Fatalf("expected only 2 active-user requests sent to PDP, got %d: %+v", len(pdp.seen), pdp.seen)
+	}
 }

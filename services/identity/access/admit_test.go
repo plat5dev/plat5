@@ -194,8 +194,8 @@ func TestAdmit(t *testing.T) {
 		{"user route: suspended person's key", keyBody(frankKey), nil, want{status: 401}},
 		{"user route: service account that belongs to a deleted node", keyBody(oldSAKey), nil, want{status: 401}},
 		{"user route: service account", keyBody(saKey), nil, want{status: 403, keyID: saKeyID}},
-		{"user route: scoped JWT", admitBody(`"idp": {"issuer": "https://idp.test", "subject": "alice", "scopes": ["project:read"]}`, false), nil, want{status: 403}},
-		{"user route: empty-scoped JWT", admitBody(`"idp": {"issuer": "https://idp.test", "subject": "alice", "scopes": []}`, false), nil, want{status: 403}},
+		{"user route: scoped JWT", admitBody(`"idp": {"issuer": "https://idp.test", "subject": "alice", "scopes": ["project:read"]}`, false), nil, want{status: 200, user: alice}},
+		{"user route: empty-scoped JWT", admitBody(`"idp": {"issuer": "https://idp.test", "subject": "alice", "scopes": []}`, false), nil, want{status: 200, user: alice}},
 		{"user route: user", idpBody("alice"), nil, want{status: 200, user: alice}},
 
 		// member_id: null, nodes empty → 403
@@ -437,15 +437,10 @@ func TestAdmitMemberAndUserKeys(t *testing.T) {
 	}
 
 	// 2. Permission-narrowed personal user_key:
-	//    - Without allow_scoped_user (older gateways): refused on user route (user_id: null).
-	//    - With allow_scoped_user: true: admitted with user_id + credential_permissions so gateway checks route permissions.
+	//    admitted with user_id + credential_permissions so gateway enforces credential_permissions / permissions.
 	r = e.admit(keyBody(bobNarrowedUserKey.Secret))
-	if r.body["valid"] != true || r.body["key_type"] != "user_key" || r.body["jwt_authenticated"] != false || r.body["user_id"] != nil {
-		t.Fatalf("narrowed personal user key on user route without allow_scoped_user: %v", r.body)
-	}
-	r = e.admit(fmt.Sprintf(`{"credential": %q, "chain": [], "allow_deleted": false, "allow_scoped_user": true}`, bobNarrowedUserKey.Secret))
 	if r.body["valid"] != true || r.body["key_type"] != "user_key" || r.body["jwt_authenticated"] != false || r.body["user_id"] != bobUserID {
-		t.Fatalf("narrowed personal user key on user route with allow_scoped_user: %v", r.body)
+		t.Fatalf("narrowed personal user key on user route: %v", r.body)
 	}
 	if cp, ok := r.body["credential_permissions"].([]any); !ok || len(cp) != 1 || cp[0] != "project:read" {
 		t.Fatalf("narrowed personal user key credential_permissions: %v", r.body["credential_permissions"])
@@ -456,9 +451,9 @@ func TestAdmitMemberAndUserKeys(t *testing.T) {
 	}
 
 	// 2b. Personal user_key with allowed_roots + default allow_user_scope=true IS admitted
-	//     on user routes when allow_scoped_user=true (returning allowed_roots for identity
-	//     discovery filtering), while allow_user_scope=false is ALWAYS refused on user routes,
-	//     and allow_tree_scope=false is refused on tree routes and returns allowed_roots:[] on user routes.
+	//     on user routes (returning allowed_roots for identity discovery filtering), while
+	//     allow_user_scope=false is ALWAYS refused on user routes, and allow_tree_scope=false
+	//     is refused on tree routes and returns allowed_roots:[] on user routes.
 	bobRootPinnedKey, err := e.members.CreateUserKey(e.ctx, bobUserID, members.UserKeyCreate{
 		Name:               "personal-plus-one-root",
 		AllowedPermissions: []string{"project:read"},
@@ -467,7 +462,7 @@ func TestAdmitMemberAndUserKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r = e.admit(fmt.Sprintf(`{"credential": %q, "chain": [], "allow_deleted": false, "allow_scoped_user": true}`, bobRootPinnedKey.Secret))
+	r = e.admit(keyBody(bobRootPinnedKey.Secret))
 	if r.body["valid"] != true || r.body["key_type"] != "user_key" || r.body["user_id"] != bobUserID {
 		t.Fatalf("root-restricted key with allow_user_scope=true should admit on user route: %v", r.body)
 	}
@@ -484,9 +479,9 @@ func TestAdmitMemberAndUserKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r = e.admit(fmt.Sprintf(`{"credential": %q, "chain": [], "allow_deleted": false, "allow_scoped_user": true}`, bobRootsOnlyKey.Secret))
+	r = e.admit(keyBody(bobRootsOnlyKey.Secret))
 	if r.body["valid"] != true || r.body["key_type"] != "user_key" || r.body["user_id"] != nil {
-		t.Fatalf("allow_user_scope=false key must be refused on user route even with allow_scoped_user: %v", r.body)
+		t.Fatalf("allow_user_scope=false key must be refused on user route: %v", r.body)
 	}
 
 	bobPersonalOnlyKey, err := e.members.CreateUserKey(e.ctx, bobUserID, members.UserKeyCreate{
@@ -496,9 +491,9 @@ func TestAdmitMemberAndUserKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r = e.admit(fmt.Sprintf(`{"credential": %q, "chain": [], "allow_deleted": false, "allow_scoped_user": true}`, bobPersonalOnlyKey.Secret))
+	r = e.admit(keyBody(bobPersonalOnlyKey.Secret))
 	if r.body["valid"] != true || r.body["user_id"] != bobUserID {
-		t.Fatalf("personal-only key must be admitted on user route with allow_scoped_user: %v", r.body)
+		t.Fatalf("personal-only key must be admitted on user route: %v", r.body)
 	}
 	if ar, ok := r.body["allowed_roots"].([]any); !ok || len(ar) != 0 {
 		t.Fatalf("personal-only key must return allowed_roots=[], got %#v", r.body["allowed_roots"])
@@ -508,14 +503,10 @@ func TestAdmitMemberAndUserKeys(t *testing.T) {
 		t.Fatalf("personal-only key must be refused on tree routes: %v", r.body)
 	}
 
-	// 2c. Scoped JWT: refused without allow_scoped_user, admitted with user_id + credential_permissions when allow_scoped_user: true.
+	// 2c. Scoped JWT: admitted on user route with user_id + credential_permissions.
 	r = e.admit(`{"idp": {"issuer": "https://idp.test", "subject": "bob", "scopes": ["personal:read"]}, "chain": [], "allow_deleted": false}`)
-	if r.body["valid"] != true || r.body["user_id"] != nil {
-		t.Fatalf("scoped JWT without allow_scoped_user must return user_id=null: %v", r.body)
-	}
-	r = e.admit(`{"idp": {"issuer": "https://idp.test", "subject": "bob", "scopes": ["personal:read"]}, "chain": [], "allow_deleted": false, "allow_scoped_user": true}`)
 	if r.body["valid"] != true || r.body["jwt_authenticated"] != true || r.body["user_id"] != bobUserID {
-		t.Fatalf("scoped JWT with allow_scoped_user must return user_id: %v", r.body)
+		t.Fatalf("scoped JWT must return user_id: %v", r.body)
 	}
 	if cp, ok := r.body["credential_permissions"].([]any); !ok || len(cp) != 1 || cp[0] != "personal:read" {
 		t.Fatalf("scoped JWT credential_permissions: %v", r.body["credential_permissions"])
@@ -532,13 +523,9 @@ func TestAdmitMemberAndUserKeys(t *testing.T) {
 	if gatewayStatus(r, nil) != 403 || r.body["key_type"] != "member_key" || r.body["jwt_authenticated"] != false || r.body["user_id"] != nil {
 		t.Fatalf("user member key on user route: %v", r.body)
 	}
-	r = e.admit(fmt.Sprintf(`{"credential": %q, "chain": [], "allow_deleted": false, "allow_scoped_user": true}`, bobMemberKey))
+	r = e.admit(keyBody(saKey))
 	if r.body["valid"] != true || r.body["user_id"] != nil {
-		t.Fatalf("member key must be refused on user route even with allow_scoped_user: %v", r.body)
-	}
-	r = e.admit(fmt.Sprintf(`{"credential": %q, "chain": [], "allow_deleted": false, "allow_scoped_user": true}`, saKey))
-	if r.body["valid"] != true || r.body["user_id"] != nil {
-		t.Fatalf("service account key must be refused on user route even with allow_scoped_user: %v", r.body)
+		t.Fatalf("service account key must be refused on user route: %v", r.body)
 	}
 	r = e.admit(keyBody(bobMemberKey, otherChain...))
 	if gatewayStatus(r, "any_member") != 403 || r.body["valid"] != true || r.body["key_type"] != "member_key" || r.body["member_id"] != nil {

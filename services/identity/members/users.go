@@ -82,6 +82,41 @@ func (s *Store) LookupUser(ctx context.Context, issuer, subject string) (*User, 
 	return u, nil
 }
 
+const maxLookupUserIDs = 100
+
+// LookupUsers returns users whose IDs appear in userIDs (1..100 valid ULIDs,
+// deduplicated). Unknown or deleted user IDs are omitted.
+func (s *Store) LookupUsers(ctx context.Context, userIDs []string) ([]*User, error) {
+	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "lookup_users", dbx.DefaultTimeout)
+	defer cancel()
+	defer op.End()
+	if len(userIDs) == 0 || len(userIDs) > maxLookupUserIDs {
+		return nil, op.Expected("invalid", errors.FieldError("user_ids", "Provide between 1 and 100 user IDs."))
+	}
+	seen := make(map[string]struct{}, len(userIDs))
+	unique := make([]string, 0, len(userIDs))
+	for _, raw := range userIDs {
+		if !id.Valid(raw) {
+			return nil, op.Expected("invalid", errors.FieldError("user_ids", "Every user ID must be a valid ULID."))
+		}
+		if _, dup := seen[raw]; dup {
+			continue
+		}
+		seen[raw] = struct{}{}
+		unique = append(unique, raw)
+	}
+	rows, err := s.pool.Query(ctx, userSelect+`user_id = ANY($1) ORDER BY user_id`, unique)
+	if err != nil {
+		return nil, op.Fail(err)
+	}
+	out, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (*User, error) { return scanUser(r) })
+	if err != nil {
+		return nil, op.Fail(err)
+	}
+	op.OK("ok")
+	return out, nil
+}
+
 // MemberUser is the user behind a person's member, removed members included.
 // A service account's member, or one whose account was deleted, has none.
 func (s *Store) MemberUser(ctx context.Context, memberID string) (*User, error) {

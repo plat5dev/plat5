@@ -71,6 +71,7 @@ type Intent struct {
 	Params         map[string]string
 	IP             *string
 	UserAgent      *string
+	Resource       *string
 }
 
 // Outcome is how the request ended.
@@ -80,6 +81,7 @@ type Outcome struct {
 	Status          *int
 	Details         json.RawMessage
 	CreatedID       *string
+	NamedResource   *string
 	NamedNodeIDs    []string
 	NamedMemberID   *string
 }
@@ -123,6 +125,7 @@ type Filter struct {
 	Status         *int
 	RequestID      string
 	CreatedID      string
+	Resource       string
 	Params         map[string]string
 	OccurredAfter  *time.Time
 	OccurredBefore *time.Time
@@ -141,4 +144,9 @@ func UserLogKey(userID string) string {
 // UserLog is the log key of a person's own log (alias of UserLogKey).
 func UserLog(userID string) string {
 	return UserLogKey(userID)
+}
+
+// ResourceLogKey is the namespaced audit_log_keys key for a `<type>:<id>` resource's log.
+func ResourceLogKey(resource string) string {
+	return "resource:" + resource
 }

@@ -2,33 +2,36 @@
 
 > The concepts and principles everything else builds on. When another doc disagrees with this page, the other doc is wrong.
 
-Plat5 sits in front of your services as the front door for multi-tenant APIs. It owns credentials (multi-issuer OIDC/JWTs and API keys), isolation boundaries, per-root security policies, membership, perimeter and hierarchy access checks, rate limits, lifecycle events, and audit logs. Services own their domain data and SQL scoping (with optional database-level defense in depth such as PostgreSQL RLS), plus record-level list filtering and external PDP tuple writes when needed.
+Plat5 sits in front of your services as the security and compliance front door for APIs. It owns credentials (multi-issuer OIDC/JWTs and narrowed API keys), edge authorization, tiered rate limits, Ed25519 upstream request signing, lifecycle events, and two-tier tamper-resistant audit logs — plus optional multi-tenant trees (`tenancy:`) with isolation boundaries, per-root security policies, membership, and hierarchy RBAC. Services own their domain data and SQL scoping (with optional database-level defense in depth such as PostgreSQL RLS), plus record-level list filtering and external PDP tuple writes when needed.
 
-Every deployment declares one or more **kinds** forming a tree. Declare a single root kind (such as `workspace` or `organization`) when your inner structure is flat or user-defined (like nested folders or share graphs owned by your services and an external AuthZEN PDP). Declare nested kinds (`organization → project → …`) when you want Plat5 to own path routing and inherited access down those levels.
+Multi-tenant trees are opt-in:
 
-On every request, the gateway answers three questions: who is calling (the credential), which node the request targets (the path), and whether the caller may call the route on that node or record (via built-in RBAC bindings, Plat5-stored roles forwarded to an external AuthZEN 1.0 authorizer, or a standalone external AuthZEN authorizer). It then forwards the request with node ids and the caller's member id. Slugs never reach a service.
+- **User-first (no `tenancy:`):** omit `tenancy:` when your product centers on users and shared records rather than isolated tenant workspaces. Routes live under `scope: user` and `scope: public`, optionally enforcing record-level permissions at the edge via a top-level OpenID AuthZEN 1.0 `authorizer`.
+- **Multi-tenant (`tenancy:` configured):** declare `1..N` root **kinds** (`workspace`, `organization`, …) and optional nested child kinds (`organization → project → …`) when you need tenant isolation boundaries, slug routing, per-root security policies, and inherited access.
+
+On every request, the gateway answers who is calling (the credential), which scope or node the request targets (the path), and whether the caller may call the route (via credential narrowing, built-in tree RBAC, or an external AuthZEN 1.0 authorizer). On tree routes it forwards verified node ids and the caller's member id (slugs never reach a service); on user routes it forwards the caller's user id.
 
 ## Concepts
 
 | Concept | What it is |
 |---|---|
-| **Root kind** | A top-level kind with no parent (`organization`, `workspace`, …). Each root node is an **isolation boundary** owning members, groups, invites, custom roles, security policy, rate-limit tier, and a deployment-wide slug namespace (with tombstones on purge). Deployments may declare `1..N` root kinds ([`plat5.yml` kinds](../reference/config/plat5-yml.md#kinds)) |
-| **Child kind** | A nested kind with one parent kind (`project`, `environment`, …). Child nodes form **nested scopes** inside their root's tree, inherit access downward, and release their slug per `(parent_id, kind)` on purge |
+| **Root kind** | A top-level kind under `tenancy.kinds` with no parent (`organization`, `workspace`, …). Each root node is an **isolation boundary** owning members, groups, invites, custom roles, security policy, rate-limit tier, and a deployment-wide slug namespace (with tombstones on purge). Deployments may omit `tenancy` or declare `1..N` root kinds ([`plat5.yml` tenancy](../reference/config/plat5-yml.md#tenancy)) |
+| **Child kind** | A nested kind under `tenancy.kinds` with one parent kind (`project`, `environment`, …). Child nodes form **nested scopes** inside their root's tree, inherit access downward, and release their slug per `(parent_id, kind)` on purge |
 | **Node** | One instance of a kind: `id`, `kind`, `parent_id`, `root_id`, `slug`, `display_name`, `status`. Everything else about a node is service data keyed by its id (roots also have optional `security-policy` and `rate-limit-tier` sub-resources) |
 | **Chain** | A node and its ancestors, root first. Each kind has one chain of kinds, so each node has one canonical chain |
 | **User** | An end user (`id`, `name`, IdP-attested read-only `email`, `status`, `idp_links`). Created at first sign-in or when an admin adds them. `user_id` is sent only on user routes (`X-Plat5-User-Id`) and in user events, never on tree routes |
 | **Service account** | A machine identity belonging to a node of a tree, deleted with it. Gets a member in its tree (`type: "service_account"`) and can hold bindings anywhere in that tree, never outside it |
 | **Member** | A user's or service account's presence in one tree (`id`, `type: "user" \| "service_account"`, `name`, `email` projected read-only from User or `null` for service accounts/deleted users, `status`). Never exposes `user_id`. One active per principal per tree, kept after removal. Can be reversibly suspended within a tree. The id services see as the caller on tree routes (`X-Plat5-Member-Id`) |
-| **Group** | A flat collection of active members in one tree, owned by its root (Layer B, when `roles` is configured). A group holds bindings like a member, and every member in the group inherits them |
-| **Binding** | A role for a member or a group on one node of its tree, optionally expiring (`expires_at`), when `roles` is configured. A subject can hold multiple distinct roles on the same node |
-| **Role** | A named role bindable at some kinds: predefined in `roles` (mapping to permissions in built-in RBAC, or forwarded as role slugs when paired with an external `authorizer`), or (when `custom_roles` is enabled in built-in RBAC) defined per root via identity's API ([`concepts/access.md`](access.md)). Plat5 names no roles |
-| **Permission** | What a route can require, and what a service asks identity about outside a request |
-| **Authorizer** | An optional external OpenID AuthZEN 1.0 PDP configured at the top level in place of built-in RBAC, optionally paired with Plat5-managed `roles` (`authorizer.roles_property`, optional `authorizer.require_roles`) and record-level `resource` templates on routes ([`plat5.yml` authorizer](../reference/config/plat5-yml.md#authorizer)) |
+| **Group** | A flat collection of active members in one tree, owned by its root (Layer B, when `tenancy.roles` is configured). A group holds bindings like a member, and every member in the group inherits them |
+| **Binding** | A role for a member or a group on one node of its tree, optionally expiring (`expires_at`), when `tenancy.roles` is configured. A subject can hold multiple distinct roles on the same node |
+| **Role** | A named role bindable at some kinds: predefined in `tenancy.roles` (mapping to permissions in built-in RBAC, or forwarded as role slugs when paired with an external `authorizer`), or (when `tenancy.custom_roles` is enabled in built-in RBAC) defined per root via identity's API ([`concepts/access.md`](access.md)). Plat5 names no roles |
+| **Permission** | What an authorized route requires (`permissions`), what an un-authorized route opts into for credential narrowing (`credential_permissions`), and what a service asks identity about outside a request |
+| **Authorizer** | An optional external OpenID AuthZEN 1.0 PDP configured at the top level (`authorizer: { mode: authzen }`), used on `scope: user` routes declaring `resource` + `permissions`, and/or on tree routes (standalone or paired with `tenancy.roles` via `authorizer.roles_property` and optional `authorizer.require_roles`) ([`plat5.yml` authorizer](../reference/config/plat5-yml.md#authorizer)) |
 | **Security policy** | Optional per-root guardrails enforced at admit: `allow_personal_keys`, `allow_member_keys`, `allow_service_account_keys`, root-wide `allowed_cidrs`, and `required_idp_claims` ([`concepts/access.md`](access.md#roles-and-bindings)) |
-| **Route scope** | `scope: <kind>` addresses a node of that kind; `scope: user` is the caller as a user, with no node; `scope: public` has no caller ([`reference/config/services.md`](../reference/config/services.md)) |
+| **Route scope** | `scope: <kind>` addresses a node of that kind (requires `tenancy`); `scope: user` is the caller as a user, with no node (optionally enforcing record-level AuthZEN via `resource` + `permissions`); `scope: public` has no caller ([`reference/config/services.md`](../reference/config/services.md)) |
 | **Credential** | A verified IdP JWT (from `1..N` trusted issuers) or one of three non-overlapping API key classes: personal `user_key` (`{brand}-uk-1-…`), single-tree human `member_key` (`{brand}-mk-1-…`), or node-owned `service_account_key` (`{brand}-sa-1-…`). Keys may be narrowed with `allowed_permissions`, `allowed_roots` (`user_key`), `allowed_cidrs`, and `expires_at` |
 | **Front door** | Anything on the private network that calls services. Plat5's gateway is one; an operator plane is another |
-| **Audit log** | Per root, and per user for their user routes. Automatic perimeter capture (`source: "gateway"`) plus opt-in transactional service outbox writes (`source: "service"`) ([`concepts/audit.md`](audit.md)) |
+| **Audit log** | Per root, per user for their user routes, and per `<type>:<id>` resource. Automatic perimeter capture (`source: "gateway"`) plus opt-in transactional service outbox writes (`source: "service"`) ([`concepts/audit.md`](audit.md)) |
 | **Lifecycle event** | What's created, suspended, reactivated, and ended, in one log: node created/deleted/restored/purged (`parent_id`), member created/suspended/reactivated/removed (`member_type`), user created/suspended/reactivated/deleted ([`concepts/lifecycle.md`](lifecycle.md#lifecycle-events)) |
 
 ## Ids and slugs
@@ -49,12 +52,12 @@ A path segment that starts with a digit is read as a node id, anything else as a
 
 ## Principles
 
-1. **The tree is config; nodes are data; roots are isolation boundaries and child kinds are nested scopes.**
-2. **Plat5 owns the tree and who can reach each node; services own what's inside a node.**
+1. **The core runtime is always on; multi-tenant trees (`tenancy`) are opt-in.** When `tenancy` is enabled, the tree is config, nodes are data, roots are isolation boundaries, and child kinds are nested scopes.
+2. **Plat5 owns credentials, perimeter enforcement, and (when enabled) the tree; services own domain data.**
 3. **Perimeter and hierarchy access are enforced at the front door** (and outside requests by asking identity). Services never validate JWTs or re-implement hierarchy RBAC; when a domain requires fine-grained record-level list filtering or ReBAC tuple writes, services compose directly with the external AuthZEN PDP.
-4. **The path names the node; the credential names the caller.**
+4. **The path names the node (or resource); the credential names the caller.**
 5. **Services see node ids and the caller's member id on tree routes, and a user id only on user routes and in user events.**
-6. **Clean Layer A / B / C separation.** Layer A (tenancy: roots, nodes, users, members, service accounts, invites, API keys) is invariant across authz modes; Layer B (roles, groups, bindings) never fakes permissions when Layer C is external; Layer C (external AuthZEN) stays pure protocol.
+6. **Clean Layer 0 / A / B / C separation.** Layer 0 (users, credentials, rate limits, upstream signing, audit) works standalone; Layer A (opt-in `tenancy`: roots, nodes, members, service accounts, invites) is invariant across authz modes; Layer B (`tenancy.roles`, groups, bindings) never fakes permissions when Layer C is external; Layer C (external AuthZEN) stays pure protocol across both user and tree scopes.
 7. **The deployment's data, not Plat5's names.** Kinds, roles, permissions, authorizer, and routes are all config (plus optional per-root custom roles).
 8. **Config changes are planned before they apply; deletes are soft only for nodes.** A deleted node can be restored until it's purged. Deleting a service account, a binding, a group, a custom role or an account is final.
 9. **Defaults, not limits.** Where reasonable teams would choose differently, Plat5 picks a default and the deployment can change it. Plat5 fixes only what isolation, security, or the shared contract needs.

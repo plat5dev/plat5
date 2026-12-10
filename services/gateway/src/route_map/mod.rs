@@ -44,6 +44,8 @@ pub struct RouteDoc {
     pub scope: String,
     pub upstream: String,
     pub permissions: Option<RequiredDoc>,
+    #[serde(default)]
+    pub credential_permissions: Vec<String>,
     pub rate_limit: Vec<String>,
     pub audit: bool,
     pub allow_deleted: bool,
@@ -186,15 +188,14 @@ pub struct Route {
     pub chain: Vec<String>,
     pub upstream: Upstream,
     pub required: Required,
+    /// Optional credential-narrowing permissions on routes without policy enforcement
+    /// (`user` routes without `resource`, or `kind` routes with `permissions: any_member`).
+    pub credential_permissions: Vec<String>,
     /// Every one is checked at once.
     pub policies: Vec<Policy>,
     pub audit: bool,
     pub allow_deleted: bool,
     pub require_jwt: bool,
-    /// When set on a child-collection listing `any_member` route
-    /// (`GET /<parent>/<child_collection>`), narrowed credentials must
-    /// explicitly hold that child kind's declared `list_permission`.
-    pub child_list_perm: Option<String>,
     pub resource: Option<RouteResource>,
     pub timeouts: Timeouts,
     pub max_body_bytes: u64,
@@ -472,8 +473,23 @@ fn build_route(
         (Scope::Public, None) => Required::Nothing,
         (Scope::Public, other) => return Err(format!("permissions {other:?}")),
     };
-    if scope == Scope::User && doc.require_jwt && matches!(required, Required::AnyOf(_)) {
-        return Err("permissions on a user route cannot be combined with require_jwt".to_string());
+    if doc
+        .credential_permissions
+        .iter()
+        .any(|p| p.is_empty() || p == "*")
+    {
+        return Err("credential_permissions must not contain empty strings or \"*\"".to_string());
+    }
+    if !doc.credential_permissions.is_empty() {
+        if scope == Scope::Public {
+            return Err("credential_permissions is not valid in public scope".to_string());
+        }
+        if matches!(required, Required::AnyOf(_)) {
+            return Err("credential_permissions cannot be combined with permissions".to_string());
+        }
+        if doc.require_jwt {
+            return Err("credential_permissions cannot be combined with require_jwt".to_string());
+        }
     }
 
     let policies = doc
@@ -494,10 +510,15 @@ fn build_route(
         .collect::<Result<Vec<_>, String>>()?;
 
     let resource = match &doc.resource {
-        None => None,
+        None => {
+            if scope == Scope::User && matches!(required, Required::AnyOf(_)) {
+                return Err("permissions on a user route require resource".to_string());
+            }
+            None
+        }
         Some(r) => {
-            if !matches!(scope, Scope::Kind(_)) {
-                return Err("resource is only valid in a kind scope".to_string());
+            if scope == Scope::Public {
+                return Err("resource is not valid in public scope".to_string());
             }
             if !authz_mode.uses_external_authorizer() {
                 return Err("resource requires top-level authorizer".to_string());
@@ -512,13 +533,6 @@ fn build_route(
         }
     };
 
-    let child_list_perm = match (&scope, &required, doc.method.as_str()) {
-        (Scope::Kind(parent_kind), Required::AnyMember, "GET" | "HEAD") => kinds
-            .child_list_permission(parent_kind, &doc.path)
-            .map(str::to_string),
-        _ => None,
-    };
-
     Ok(CompiledRoute {
         segments,
         route: Arc::new(Route {
@@ -530,11 +544,11 @@ fn build_route(
             chain,
             upstream,
             required,
+            credential_permissions: doc.credential_permissions.clone(),
             policies,
             audit: doc.audit,
             allow_deleted: doc.allow_deleted,
             require_jwt: doc.require_jwt,
-            child_list_perm,
             resource,
             timeouts,
             max_body_bytes: service.max_body_bytes,
@@ -845,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    fn member_directory_read_perm_uses_list_permission_or_permission_separator() {
+    fn credential_permissions_compile_on_any_member_and_user_routes() {
         let mut children = route(
             "/orgs/{organization}/projects",
             "GET",
@@ -853,6 +867,7 @@ mod tests {
             "/nodes/{organization.id}/children/project",
         );
         children["permissions"] = json!("any_member");
+        children["credential_permissions"] = json!(["project_view"]);
         let mut lookup = route(
             "/orgs/{organization}/members/lookup",
             "POST",
@@ -860,76 +875,89 @@ mod tests {
             "/nodes/{organization.id}/members/lookup",
         );
         lookup["permissions"] = json!("any_member");
-        let mut roles = route(
-            "/orgs/{organization}/roles",
-            "GET",
-            "organization",
-            "/nodes/{organization.id}/roles",
-        );
-        roles["permissions"] = json!("any_member");
         let services: BTreeMap<String, ServiceDoc> =
-            serde_json::from_value(json!({ "identity": service(vec![children, lookup, roles]) }))
-                .unwrap();
+            serde_json::from_value(json!({ "identity": service(vec![children, lookup]) })).unwrap();
         let rate_limits: BTreeMap<String, PolicyDoc> = BTreeMap::new();
-
-        // Child collection listing inherits child kind's declared list_permission;
-        // other any_member routes (lookup, roles) carry None so narrowed credentials fail closed.
-        let kinds_with_list = Kinds::from_feed(
-            &serde_json::from_value(json!({
-                "organization": { "path": "/orgs/{organization}", "list_permission": "organization:read" },
-                "project": { "parent": "organization", "path": "/projects/{project}", "list_permission": "project_view" }
-            }))
-            .unwrap(),
-        );
-        let map = RouteMap::from_feed(&services, &rate_limits, &kinds_with_list).unwrap();
+        let map = RouteMap::from_feed(&services, &rate_limits, &kinds()).unwrap();
         let m_children = map.find_route("/orgs/acme/projects", "GET").unwrap();
         assert_eq!(
-            m_children.route.child_list_perm.as_deref(),
-            Some("project_view")
+            m_children.route.credential_permissions,
+            vec!["project_view".to_string()]
         );
         let m_lookup = map.find_route("/orgs/acme/members/lookup", "POST").unwrap();
-        assert_eq!(m_lookup.route.child_list_perm, None);
-        let m_roles = map.find_route("/orgs/acme/roles", "GET").unwrap();
-        assert_eq!(m_roles.route.child_list_perm, None);
+        assert!(m_lookup.route.credential_permissions.is_empty());
     }
 
     #[test]
-    fn user_scope_accepts_optional_permissions_and_rejects_invalid_ones() {
+    fn user_scope_accepts_credential_permissions_and_authzen_resources() {
         let mut ok_user = route(
             "/user/api/notes",
             "GET",
             "user",
             "/users/{user.id}/api/notes",
         );
-        ok_user["permissions"] = json!(["personal:read", "bot:read"]);
+        ok_user["credential_permissions"] = json!(["personal:read", "bot:read"]);
         let map = one(ok_user).unwrap();
         let matched = map.find_route("/user/api/notes", "GET").unwrap();
+        assert_eq!(matched.route.required, Required::Nothing);
         assert_eq!(
-            matched.route.required,
-            Required::AnyOf(vec!["personal:read".into(), "bot:read".into()])
+            matched.route.credential_permissions,
+            vec!["personal:read".to_string(), "bot:read".to_string()]
         );
 
-        // User scope rejects any_member, empty list, wildcard, and require_jwt + permissions.
+        // User scope with AuthZEN resource + permissions + require_jwt succeeds in external authorizer mode.
+        let mut res_user = route(
+            "/api/todos/{todo_id}",
+            "DELETE",
+            "user",
+            "/api/todos/{todo_id}",
+        );
+        res_user["permissions"] = json!(["todos_delete"]);
+        res_user["resource"] = json!({ "type": "todo", "id": "{user.id}:{todo_id}" });
+        res_user["require_jwt"] = json!(true);
+        let services: BTreeMap<String, ServiceDoc> =
+            serde_json::from_value(json!({ "svc": service(vec![res_user]) })).unwrap();
+        let map = RouteMap::from_feed_with_options(
+            &services,
+            &BTreeMap::new(),
+            &Kinds::from_feed(&BTreeMap::new()),
+            AuthzMode::External,
+            "_",
+        )
+        .unwrap();
+        let matched = map.find_route("/api/todos/t1", "DELETE").unwrap();
+        assert_eq!(
+            matched.route.required,
+            Required::AnyOf(vec!["todos_delete".into()])
+        );
+        assert!(matched.route.require_jwt);
+        assert_eq!(matched.route.resource.as_ref().unwrap().r#type, "todo");
+
+        // User scope rejects permissions without resource, any_member, wildcard, and credential_permissions + require_jwt.
+        let mut user_no_res = route("/user/api/notes", "GET", "user", "/users/{user.id}/notes");
+        user_no_res["permissions"] = json!(["personal:read"]);
+        assert!(one(user_no_res).is_err());
+
         let mut user_any = route("/user/api/notes", "GET", "user", "/users/{user.id}/notes");
         user_any["permissions"] = json!("any_member");
         assert!(one(user_any).is_err());
 
-        let mut user_empty = route("/user/api/notes", "GET", "user", "/users/{user.id}/notes");
-        user_empty["permissions"] = json!([]);
-        assert!(one(user_empty).is_err());
-
         let mut user_star = route("/user/api/notes", "GET", "user", "/users/{user.id}/notes");
-        user_star["permissions"] = json!(["*"]);
+        user_star["credential_permissions"] = json!(["*"]);
         assert!(one(user_star).is_err());
 
-        let mut user_jwt_perms = route("/user/api/notes", "POST", "user", "/users/{user.id}/notes");
-        user_jwt_perms["permissions"] = json!(["personal:write"]);
-        user_jwt_perms["require_jwt"] = json!(true);
-        assert!(one(user_jwt_perms).is_err());
+        let mut user_jwt_cred = route("/user/api/notes", "POST", "user", "/users/{user.id}/notes");
+        user_jwt_cred["credential_permissions"] = json!(["personal:write"]);
+        user_jwt_cred["require_jwt"] = json!(true);
+        assert!(one(user_jwt_cred).is_err());
 
-        // Public scope still rejects permissions.
+        // Public scope still rejects permissions and credential_permissions.
         let mut pub_perms = route("/health", "GET", "public", "/health");
         pub_perms["permissions"] = json!(["health:read"]);
         assert!(one(pub_perms).is_err());
+
+        let mut pub_cred = route("/health", "GET", "public", "/health");
+        pub_cred["credential_permissions"] = json!(["health:read"]);
+        assert!(one(pub_cred).is_err());
     }
 }

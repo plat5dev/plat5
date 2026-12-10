@@ -29,8 +29,8 @@ e10s:
       routes:
         - path: /notification-settings
           methods:
-            GET: { permissions: user:notifications:read }
-            PUT: { permissions: user:notifications:write }
+            GET: { credential_permissions: user:notifications:read }
+            PUT: { credential_permissions: user:notifications:write }
     public:
       routes:
         - path: /health
@@ -64,13 +64,14 @@ With the kinds in [`plat5.yml` (kinds)](plat5-yml.md#kinds), the versions route 
 | `path_prefix` | `string?` | Optional literal public path prefix override for this route, replacing the scope's `path_prefix` (`""` opts out of the scope's prefix — useful when wrapping a built-in route in the same scope block; must be canonical with no `{params}` when non-empty; never prepended to upstream) |
 | `path` | `string` | In a kind scope, relative to the node (and optional `path_prefix`): `/` is the node (or `path_prefix`) itself. In `user` and `public`, absolute unless `path_prefix` is set on the scope or route |
 | `upstream` | `string?` | A full upstream template, replacing `upstream_prefix` plus `path` |
-| `methods` | `array<string> \| map<string, null \| method>` | The verbs: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`. A list is a map with no overrides. In a map, each verb's `permissions`, `rate_limit`, `audit`, `require_jwt`, and `resource` override the route's |
-| `permissions` | `string \| array<string> \| "any_member"?` | Any one of these permissions admits (single permission string or list), or `any_member` for any active member of the tree (kind scopes only; authorizer not consulted). Required for every verb in a kind scope, from the route or the verb. Optional in `user` scope (permission string or list only, never `any_member`, and cannot be combined with `require_jwt: true`) to gate narrowed credentials ([below](#permissions)). Not in `public` |
+| `methods` | `array<string> \| map<string, null \| method>` | The verbs: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`. A list is a map with no overrides. In a map, each verb's `permissions`, `credential_permissions`, `rate_limit`, `audit`, `require_jwt`, and `resource` override the route's |
+| `permissions` | `string \| array<string> \| "any_member"?` | Enforced authorization permissions (any one of them admits, plus credential narrowing), or `any_member` for any active member of the tree (kind scopes only; authorizer not consulted). Required for every verb in a kind scope, from the route or the verb. In `user` scope, valid **only** when top-level `authorizer` and route/method `resource` are configured (single permission string or list; never `any_member`; [below](#permissions)). Not in `public` |
+| `credential_permissions` | `string \| array<string>?` | Optional opt-in narrowing allowlist for permission-narrowed credentials (`allowed_permissions` / scoped JWTs) on un-authorized routes (`scope: user` without `resource`, or `scope: <kind>` with `permissions: any_member`). Forbidden with policy `permissions`, `require_jwt: true`, or `public` ([below](#credential-permissions)) |
 | `rate_limit` | `string \| array<string> \| false?` | Policies from `rate_limits` (single policy name or list; [rate limits](plat5-yml.md#rate-limits)). Omitted: `defaults.rate_limit` if set, else unlimited. `false`: unlimited |
 | `audit` | `bool?` | Omitted: the method default. Not in `public` |
 | `allow_deleted` | `bool?` | Default `false`. `true` lets the route's node be deleted (not purged); its own bindings are kept until purge and still count here, so whoever managed the node can restore it. For identity's restore route ([`reference/api/internal.md`](../api/internal.md#admit)). Kind scopes only |
-| `require_jwt` | `bool?` | Default `false`. `true` requires an un-narrowed interactive IdP JWT (`jwt_authenticated: true`) and refuses all API keys (`user_key`, `member_key`, `service_account_key`) and narrowed tokens. Valid in `kind` and `user` scopes; forbidden in `public` |
-| `resource` | `resource?` | Optional AuthZEN resource override (`{ type, id }`) when top-level `authorizer` is configured (kind scopes only, [authorizer](plat5-yml.md#authorizer)) |
+| `require_jwt` | `bool?` | Default `false`. `true` requires an un-narrowed interactive IdP JWT (`jwt_authenticated: true`) and refuses all API keys (`user_key`, `member_key`, `service_account_key`) and narrowed tokens. Valid in `kind` and `user` scopes (including `user` routes with AuthZEN `resource` + `permissions`); forbidden in `public` or with `credential_permissions` |
+| `resource` | `resource?` | Optional AuthZEN resource (`{ type, id }`) when top-level `authorizer` is configured (valid in `kind` and `user` scopes, requires policy `permissions` != `any_member`, [authorizer](plat5-yml.md#authorizer)) |
 
 Unknown fields are **422**.
 
@@ -79,7 +80,7 @@ Unknown fields are **422**.
 | Scope | Public path | Placeholders | Permissions |
 |-------|-------------|--------------|-------------|
 | A kind, e.g. `project` | Each kind's `path` piece, root first, then optional `path_prefix`, then the route's `path`: `/orgs/{organization}/projects/{project}` + `/plans/{plan_id}/versions` | `{<kind>.id}` for the node and each ancestor; `{member.id}`, the caller in that tree | Required |
-| `user` | Optional `path_prefix` plus the route's `path` | `{user.id}`, the caller | Optional (gates narrowed credentials) |
+| `user` | Optional `path_prefix` plus the route's `path` | `{user.id}`, the caller | `permissions` + `resource` (with `authorizer`), or optional `credential_permissions` |
 | `public` | Optional `path_prefix` plus the route's `path` | None | None |
 
 - **Kind params.** The kind pieces' params (`{organization}`, `{project}`) take a slug or a node id; the gateway resolves each under the previous node ([`concepts/access.md`](../../concepts/access.md#how-a-request-is-decided)). They never reach a service, so they never appear in an upstream.
@@ -118,9 +119,15 @@ After admit and before rate limiting, built-in RBAC checks that the caller's eff
 
 A route permission that no role grants is legal in built-in RBAC mode: only `*` grants it, which is deliberate for routes meant for admins alone.
 
-On a **`user`** route, `permissions` is optional (a single permission string or non-empty list; never `any_member`, and cannot be combined with `require_jwt: true`). Un-narrowed user credentials (unscoped JWTs and unrestricted personal `user_key`s with `allow_user_scope: true`) pass every non-`require_jwt` `user` route regardless of `permissions`.
+On a **`user`** route, `permissions` always means enforced AuthZEN authorization: it requires both top-level `authorizer` and a `resource: { type, id }` template on the route or verb (and may combine with `require_jwt: true`). The gateway intersects `permissions` with any credential narrowing and evaluates `subject: { type: "user", id: "<user_id>" }` against the external PDP. Setting `permissions` on a `user` route without `authorizer` + `resource` is **422** — use `credential_permissions` instead when you only want to opt an un-authorized route into narrowed credentials.
 
-A personal `user_key` narrowed by `allowed_permissions` (with `allow_user_scope: true`, regardless of `allow_tree_scope` or `allowed_roots`) or a scoped JWT may call a `user` route **only** when the route declares `permissions` and the credential's allowed permissions share at least one exact match (`*` is never a wildcard). Un-permissioned `user` routes reject narrowed credentials with **403**. `user`-scope permissions are checked solely against credential permissions (never node bindings or an external `authorizer`) and do not enter root custom-role `permission_catalog`.
+## Credential permissions
+
+Explicit credential-narrowing opt-in for un-authorized routes (`scope: user` without `resource`, or `scope: <kind>` with `permissions: any_member`). Same syntax as `permissions` (single permission string or unique list of 1–32 permissions; never `*` or `any_member`).
+
+- **Un-narrowed credentials** pass without checking `credential_permissions`.
+- **Narrowed credentials** (personal/member/SA keys with `allowed_permissions`, or scoped JWTs) may call an un-authorized route **only** when the route declares `credential_permissions` and the credential's allowlist shares at least one exact match (`*` is never a wildcard). Un-authorized routes without `credential_permissions` fail closed with **403** for narrowed credentials.
+- `credential_permissions` never consults RBAC bindings or an external `authorizer`, and does not enter root custom-role `permission_catalog`. It is forbidden alongside policy `permissions` (non-`any_member`), `require_jwt: true`, or in `scope: public` (**422**).
 
 ## `audit`
 
@@ -150,8 +157,9 @@ The [schema](../../concepts/config.md#schema) defines the shape, and the control
 - A path is visible ASCII, at most 1024 bytes, at most 32 params
 - `methods` not empty; map keys are uppercase verbs other than `OPTIONS`
 - Placeholders and upstreams as [above](#upstream)
-- `permissions` stated for every verb in a kind scope; optional in `user` (no `any_member`, not combined with `require_jwt: true`); absent in `public`
-- `allow_deleted` and `resource` only in kind scopes; `audit` not in `public`
-- `resource` (`{ type, id }`) requires top-level `authorizer` in config and `permissions != "any_member"`, and any `{placeholder}` in `resource.id` must exist in the scope's chain or route params
+- `permissions` stated for every verb in a kind scope; in `user` scope requires both top-level `authorizer` and `resource` (no `any_member`); absent in `public`
+- `credential_permissions` allowed only on `user` routes without `resource` and `kind` routes with `permissions: any_member`; forbidden with `require_jwt: true` or in `public`
+- `allow_deleted` only in kind scopes; `audit` not in `public`
+- `resource` (`{ type, id }`) valid in `kind` and `user` scopes; requires top-level `authorizer` and policy `permissions` (`!= "any_member"`), and any `{placeholder}` in `resource.id` must exist in the scope's chain (`{<kind>.id}`), `{user.id}` (in `user` scope), or route `{param}`s
 - Every `rate_limit` name is a policy; a policy with `count_at` only in a kind scope, at that kind or an ancestor
 - Timeouts are durations; `max_body_bytes` at least 1

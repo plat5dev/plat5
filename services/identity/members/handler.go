@@ -98,6 +98,12 @@ func (h *Handler) Mount(r fiber.Router, operatorOnly ...fiber.Handler) {
 	r.Delete("/nodes/:node_id/invites/:invite_id", h.RevokeInvite)
 }
 
+// MountInternal serves internal service-to-service identity endpoints on
+// INTERNAL_PORT (docs/reference/api/internal.md).
+func (h *Handler) MountInternal(r fiber.Router) {
+	r.Post("/users/lookup", h.LookupUsersInternal)
+}
+
 // --- shapes (docs/reference/api/identity.md#shapes) ---
 
 type MemberResponse struct {

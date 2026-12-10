@@ -24,6 +24,7 @@ The event and the read API. Concept: [audit](../../concepts/audit.md).
   "status": 201,
   "details": { "version": 7 },
   "created_id": "ver_01ja2z6r…",
+  "resource": "plan:pro",
   "named_node_ids": [],
   "named_member_id": null
 }
@@ -54,6 +55,7 @@ The event and the read API. Concept: [audit](../../concepts/audit.md).
 | `status` | The status the gateway answered. `null` while `pending`, on service events, or when the client was gone |
 | `details` | The service's object, or `null` |
 | `created_id` | From `X-Plat5-Audit-Created` or `POST /internal/events`, or `null` |
+| `resource` | `<type>:<id>` captured from a route's AuthZEN `resource` template, `X-Plat5-Audit-Resource`, or `POST /internal/events`, or `null` |
 
 Not in an event: bodies, the query string, headers other than `User-Agent`, the actor's role or permissions, or slugs.
 
@@ -62,14 +64,16 @@ Not in an event: bodies, the query string, headers other than `User-Agent`, the 
 ```
 GET /nodes/{node_id}/audit-events
 GET /users/{user_id}/audit-events
+GET /resources/{type}/{id}/audit-events
 ```
 
 Served on audit's public port:
 
 - **Node log** (`GET /nodes/{node_id}/audit-events`): every event where `node_id` appears in `nodes`, `named_node_ids`, or `created_id` (covering the node and its descendants). For named events, `actor.member_id` is `named_member_id`, `actor.user_id` is `null`, and `actor_member_id` filters on the named member — a user id never appears outside the user's own log.
 - **User log** (`GET /users/{user_id}/audit-events`): user-route events acted on by that user.
+- **Resource log** (`GET /resources/{type}/{id}/audit-events`): every event tagged with `resource = "<type>:<id>"`. Not auto-exposed by `audit: true`; publish explicitly behind AuthZEN or query internally as appropriate.
 
-Built-in audit routes (`audit: true`) publish them: `GET …/audit-events` at every kind with `audit:read`, and `GET /user/audit-events` for the caller's own ([built-in services](../config/plat5-yml.md#audits-routes)). Reading a project's history takes `audit:read` at the project, or at the org.
+Built-in audit routes (`audit: true`) publish `GET …/audit-events` at every kind with `audit:read` (when `tenancy` is configured), and `GET /user/audit-events` for the caller's own ([built-in services](../config/plat5-yml.md#audits-routes)). Reading a project's history takes `audit:read` at the project, or at the org.
 
 | Query | |
 |-------|--|
@@ -78,6 +82,7 @@ Built-in audit routes (`audit: true`) publish them: `GET …/audit-events` at ev
 | `action` | Exact domain action name (service events) |
 | `actor_member_id` | The acting member |
 | `service`, `method`, `outcome`, `request_id`, `created_id` | Exact match |
+| `resource` | Exact `<type>:<id>` resource match |
 | `status` | The response status, exact |
 | `route` | Exact template |
 | `params[<name>]` | A route param's value. Several names AND |

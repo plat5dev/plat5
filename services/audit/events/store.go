@@ -76,7 +76,7 @@ func (s *Store) notifyExport(ctx context.Context) {
 const eventColumns = `e.id, e.occurred_at, e.source, e.request_id, e.idempotency_key, e.action,
 	e.root_id, e.nodes, e.actor_type, e.actor_member_id, e.actor_user_id,
 	e.actor_auth_type, e.actor_key_id, e.actor_ref, e.service, e.method, e.route, e.params, e.ip,
-	e.user_agent, e.outcome, e.status, e.details, e.created_id, e.named_node_ids, e.named_member_id`
+	e.user_agent, e.outcome, e.status, e.details, e.created_id, e.resource, e.named_node_ids, e.named_member_id`
 
 // CreateIntent writes a gateway event unless one exists for the request id:
 // pending, or final with a gateway refusal's or async-mode outcome. It joins
@@ -115,6 +115,7 @@ func (s *Store) CreateIntent(parentCtx context.Context, in *Intent, final *Outco
 	outcome, status := OutcomePending, (*int)(nil)
 	var details any
 	var createdID *string
+	resource := in.Resource
 	namedNodes := []string{}
 	var namedMemberID *string
 	if final != nil {
@@ -123,6 +124,9 @@ func (s *Store) CreateIntent(parentCtx context.Context, in *Intent, final *Outco
 			details = string(final.Details)
 		}
 		createdID = final.CreatedID
+		if resource == nil {
+			resource = final.NamedResource
+		}
 		// Only a user route's event (root_id IS NULL) carries named nodes/member.
 		if in.RootID == nil {
 			if final.NamedNodeIDs != nil {
@@ -131,7 +135,7 @@ func (s *Store) CreateIntent(parentCtx context.Context, in *Intent, final *Outco
 			namedMemberID = final.NamedMemberID
 		}
 	}
-	logs := buildEventLogKeys(in, namedNodes, createdID)
+	logs := buildEventLogKeys(in, namedNodes, createdID, resource)
 	eventID := id.NewAt(in.OccurredAt)
 
 	insert := func(insertCtx context.Context) (bool, error) {
@@ -149,11 +153,11 @@ func (s *Store) CreateIntent(parentCtx context.Context, in *Intent, final *Outco
 			INSERT INTO audit_events (id, occurred_at, source, request_id, idempotency_key, action,
 				root_id, nodes, actor_type, actor_member_id, actor_user_id,
 				actor_auth_type, actor_key_id, actor_ref, service, method, route, params, ip, user_agent,
-				outcome, status, details, created_id, named_node_ids, named_member_id)
+				outcome, status, details, created_id, resource, named_node_ids, named_member_id)
 			SELECT $1::text, $2::timestamptz, 'gateway', $3::text, NULL, $4::text,
 				$5::text, $6::jsonb, $7::text, $8::text, $9::text,
 				$10::text, $11::text, $12::text, $13::text, $14::text, $15::text, $16::jsonb, $17::text, $18::text,
-				$19::text, $20::integer, $21::jsonb, $22::text, $23::text[], $24::text
+				$19::text, $20::integer, $21::jsonb, $22::text, $23::text, $24::text[], $25::text
 			WHERE NOT EXISTS (
 				SELECT 1 FROM audit_events
 				WHERE source = 'gateway'
@@ -166,7 +170,7 @@ func (s *Store) CreateIntent(parentCtx context.Context, in *Intent, final *Outco
 		`, eventID, in.OccurredAt, reqID, in.Action,
 			in.RootID, string(nodes), actorType, in.Actor.MemberID, in.Actor.UserID,
 			in.Actor.AuthType, in.Actor.KeyID, in.Actor.Ref, in.Service, in.Method, in.Route, string(params), in.IP, in.UserAgent,
-			outcome, status, details, createdID, namedNodes, namedMemberID).Scan(&insertedID)
+			outcome, status, details, createdID, resource, namedNodes, namedMemberID).Scan(&insertedID)
 		if dbx.IsNoRows(err) {
 			return false, nil
 		}
@@ -235,7 +239,11 @@ func (s *Store) RecordServiceEvent(parentCtx context.Context, in *Intent, out *O
 		}
 		namedMemberID = out.NamedMemberID
 	}
-	logs := buildEventLogKeys(in, namedNodes, out.CreatedID)
+	resource := in.Resource
+	if resource == nil && out != nil {
+		resource = out.NamedResource
+	}
+	logs := buildEventLogKeys(in, namedNodes, out.CreatedID, resource)
 	newID := id.NewAt(in.OccurredAt)
 
 	lookupExisting := func(qCtx context.Context, q interface {
@@ -265,11 +273,11 @@ func (s *Store) RecordServiceEvent(parentCtx context.Context, in *Intent, out *O
 			INSERT INTO audit_events (id, occurred_at, source, request_id, idempotency_key, action,
 				root_id, nodes, actor_type, actor_member_id, actor_user_id,
 				actor_auth_type, actor_key_id, actor_ref, service, method, route, params, ip, user_agent,
-				outcome, status, details, created_id, named_node_ids, named_member_id)
+				outcome, status, details, created_id, resource, named_node_ids, named_member_id)
 			SELECT $1::text, $2::timestamptz, 'service', $3::text, $4::text, $5::text,
 				$6::text, $7::jsonb, $8::text, $9::text, $10::text,
 				$11::text, $12::text, $13::text, $14::text, $15::text, $16::text, $17::jsonb, $18::text, $19::text,
-				$20::text, NULL, $21::jsonb, $22::text, $23::text[], $24::text
+				$20::text, NULL, $21::jsonb, $22::text, $23::text, $24::text[], $25::text
 			WHERE NOT EXISTS (
 				SELECT 1 FROM audit_events
 				WHERE source = 'service'
@@ -282,7 +290,7 @@ func (s *Store) RecordServiceEvent(parentCtx context.Context, in *Intent, out *O
 		`, newID, in.OccurredAt, in.RequestID, idemKey, in.Action,
 			in.RootID, string(nodes), in.Actor.Type, in.Actor.MemberID, in.Actor.UserID,
 			in.Actor.AuthType, in.Actor.KeyID, in.Actor.Ref, in.Service, in.Method, in.Route, string(params), in.IP, in.UserAgent,
-			out.Outcome, details, out.CreatedID, namedNodes, namedMemberID).Scan(&insertedID)
+			out.Outcome, details, out.CreatedID, resource, namedNodes, namedMemberID).Scan(&insertedID)
 		if dbx.IsNoRows(err) {
 			existingID, lookupErr := lookupExisting(insertCtx, tx)
 			if lookupErr == nil && existingID != "" {
@@ -349,12 +357,13 @@ func (s *Store) RecordServiceEvent(parentCtx context.Context, in *Intent, out *O
 var errRaceUnresolved = stderrors.New("concurrent service event conflict unresolved")
 
 // buildEventLogKeys returns the namespaced audit_log_keys entries for an event.
-// Node keys are prefixed with "node:" and user keys with "user:", preventing
-// namespace collisions. createdID is only indexed as a node log key when it is
-// a valid canonical ULID produced by an identity node-creating route (never for
-// arbitrary non-node resources or untrusted services).
-func buildEventLogKeys(in *Intent, namedNodes []string, createdID *string) []string {
-	logs := make([]string, 0, len(in.Nodes)+len(namedNodes)+2)
+// Node keys are prefixed with "node:", user keys with "user:", and resource
+// keys with "resource:", preventing namespace collisions. createdID is only
+// indexed as a node log key when it is a valid canonical ULID produced by an
+// identity node-creating route (never for arbitrary non-node resources or
+// untrusted services).
+func buildEventLogKeys(in *Intent, namedNodes []string, createdID *string, resource *string) []string {
+	logs := make([]string, 0, len(in.Nodes)+len(namedNodes)+3)
 	for _, n := range in.Nodes {
 		if n.ID != "" && !strings.ContainsRune(n.ID, ':') {
 			logs = append(logs, NodeLogKey(n.ID))
@@ -370,6 +379,9 @@ func buildEventLogKeys(in *Intent, namedNodes []string, createdID *string) []str
 	}
 	if shouldIndexCreatedNode(in.Service, in.Method, in.Route, createdID) {
 		logs = append(logs, NodeLogKey(*createdID))
+	}
+	if resource != nil && *resource != "" {
+		logs = append(logs, ResourceLogKey(*resource))
 	}
 	return logs
 }
@@ -474,23 +486,24 @@ func (s *Store) ApplyOutcome(ctx context.Context, requestID string, out *Outcome
 	// sends occurred_at, include it so Postgres prunes to a single partition.
 	// finalized_xid and finalized_seq are trigger-assigned (no global lock).
 	var eventID, service string
-	var method, route *string
+	var method, route, storedResource *string
 	var at time.Time
 	var stored []string
-	updateArgs := []any{requestID, out.Outcome, out.Status, details, out.CreatedID, named, out.NamedMemberID}
+	updateArgs := []any{requestID, out.Outcome, out.Status, details, out.CreatedID, out.NamedResource, named, out.NamedMemberID}
 	occurredCond := ""
 	if out.EventOccurredAt != nil {
-		occurredCond = " AND occurred_at = $8"
+		occurredCond = " AND occurred_at = $9"
 		updateArgs = append(updateArgs, *out.EventOccurredAt)
 	}
 	err = tx.QueryRow(ctx, `
 		UPDATE audit_events
 		SET outcome = $2, status = $3, details = $4::jsonb, created_id = $5,
-			named_node_ids = CASE WHEN root_id IS NULL THEN $6::text[] ELSE '{}' END,
-			named_member_id = CASE WHEN root_id IS NULL THEN $7::text END
+			resource = COALESCE(resource, CASE WHEN $2 = 'responded' THEN $6::text END),
+			named_node_ids = CASE WHEN root_id IS NULL THEN $7::text[] ELSE '{}' END,
+			named_member_id = CASE WHEN root_id IS NULL THEN $8::text END
 		WHERE source = 'gateway' AND request_id = $1`+occurredCond+` AND outcome = 'pending'
-		RETURNING id, occurred_at, service, method, route, named_node_ids
-	`, updateArgs...).Scan(&eventID, &at, &service, &method, &route, &stored)
+		RETURNING id, occurred_at, service, method, route, named_node_ids, resource
+	`, updateArgs...).Scan(&eventID, &at, &service, &method, &route, &stored, &storedResource)
 	if dbx.IsNoRows(err) {
 		var exists bool
 		existsArgs := []any{requestID}
@@ -516,7 +529,7 @@ func (s *Store) ApplyOutcome(ctx context.Context, requestID string, out *Outcome
 		return "", op.Fail(err)
 	}
 
-	logs := make([]string, 0, len(stored)+1)
+	logs := make([]string, 0, len(stored)+2)
 	for _, nid := range stored {
 		if nid != "" && !strings.ContainsRune(nid, ':') {
 			logs = append(logs, NodeLogKey(nid))
@@ -524,6 +537,9 @@ func (s *Store) ApplyOutcome(ctx context.Context, requestID string, out *Outcome
 	}
 	if shouldIndexCreatedNode(service, method, route, out.CreatedID) {
 		logs = append(logs, NodeLogKey(*out.CreatedID))
+	}
+	if storedResource != nil && *storedResource != "" {
+		logs = append(logs, ResourceLogKey(*storedResource))
 	}
 	if err := addLogs(ctx, tx, logs, eventID, at); err != nil {
 		return "", op.Fail(err)
@@ -703,6 +719,9 @@ func (s *Store) List(ctx context.Context, f Filter) ([]*Event, bool, error) {
 	}
 	if f.CreatedID != "" {
 		add("e.created_id = ?", f.CreatedID)
+	}
+	if f.Resource != "" {
+		add("e.resource = ?", f.Resource)
 	}
 	if len(f.Params) > 0 {
 		p, err := json.Marshal(f.Params)
@@ -985,7 +1004,7 @@ func scanExportRow(row dbx.Scannable) (*Event, feedhead.Cursor, bool, error) {
 		&eID, &eOccurredAt, &eSource, &e.RequestID, &e.IdempotencyKey, &e.Action,
 		&e.RootID, &nodes, &eActorType, &e.Actor.MemberID, &e.Actor.UserID,
 		&e.Actor.AuthType, &e.Actor.KeyID, &e.Actor.Ref, &eService, &e.Method, &e.Route, &params, &e.IP,
-		&e.UserAgent, &eOutcome, &e.Status, &details, &e.CreatedID, &e.NamedNodeIDs, &e.NamedMemberID,
+		&e.UserAgent, &eOutcome, &e.Status, &details, &e.CreatedID, &e.Resource, &e.NamedNodeIDs, &e.NamedMemberID,
 	); err != nil {
 		return nil, feedhead.Cursor{}, false, err
 	}
@@ -1032,7 +1051,7 @@ func scanEventRow(row dbx.Scannable, withExportCursor bool) (*Event, error) {
 	var seq int64
 	var nodes, params, details []byte
 
-	dest := make([]any, 0, 29)
+	dest := make([]any, 0, 30)
 	if withExportCursor {
 		dest = append(dest, &timeline, &xidStr, &seq)
 	}
@@ -1040,7 +1059,7 @@ func scanEventRow(row dbx.Scannable, withExportCursor bool) (*Event, error) {
 		&e.ID, &e.OccurredAt, &e.Source, &e.RequestID, &e.IdempotencyKey, &e.Action,
 		&e.RootID, &nodes, &e.Actor.Type, &e.Actor.MemberID, &e.Actor.UserID,
 		&e.Actor.AuthType, &e.Actor.KeyID, &e.Actor.Ref, &e.Service, &e.Method, &e.Route, &params, &e.IP,
-		&e.UserAgent, &e.Outcome.Outcome, &e.Status, &details, &e.CreatedID, &e.NamedNodeIDs, &e.NamedMemberID,
+		&e.UserAgent, &e.Outcome.Outcome, &e.Status, &details, &e.CreatedID, &e.Resource, &e.NamedNodeIDs, &e.NamedMemberID,
 	)
 	if err := row.Scan(dest...); err != nil {
 		return nil, err

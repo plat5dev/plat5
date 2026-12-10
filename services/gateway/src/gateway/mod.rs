@@ -515,10 +515,25 @@ fn audit_intent(
     request_id: &str,
     ip: &str,
 ) -> audit::Intent {
+    let nodes_slice: Vec<&str> = caller.nodes().iter().map(|n| n.id.as_str()).collect();
+    let resource = matched.route.resource.as_ref().and_then(|res| {
+        let filled = res
+            .id
+            .fill_resource_id(crate::route_map::Values {
+                nodes: &nodes_slice,
+                member_id: caller.member_id(),
+                user_id: caller.user_id(),
+                params: &matched.params,
+            })
+            .ok()?;
+        let formatted = format!("{}:{filled}", res.r#type);
+        audit::parse_resource(formatted.as_bytes())
+    });
     audit::Intent {
         request_id: request_id.to_string(),
         occurred_at: audit::rfc3339_millis(ctx.received_at),
         nodes: caller.nodes().to_vec(),
+        resource,
         actor: audit::Actor {
             r#type: if caller.member_id().is_some() {
                 "member"
@@ -793,6 +808,7 @@ impl ProxyHttp for Gateway {
         };
         let details = header(audit::DETAILS_HEADER);
         let created = header(audit::CREATED_HEADER);
+        let resource = header(audit::RESOURCE_HEADER);
         let named_node_ids = header(audit::NODES_HEADER);
         let named_member = header(audit::MEMBER_HEADER);
         let service_headers: Vec<_> = upstream_response
@@ -821,6 +837,20 @@ impl ProxyHttp for Gateway {
                 state.created_id = audit::parse_id(&raw);
                 if state.created_id.is_none() {
                     warn!(route = %route_label, "ignoring an invalid audit created id");
+                }
+            }
+            if let Some(raw) = resource {
+                if (200..300).contains(&upstream_status) {
+                    state.resource = audit::parse_resource(&raw);
+                    if state.resource.is_none() {
+                        warn!(route = %route_label, "ignoring an invalid audit resource header");
+                    }
+                } else {
+                    warn!(
+                        route = %route_label,
+                        status = upstream_status,
+                        "ignoring audit resource header on non-2xx response"
+                    );
                 }
             }
             // Named nodes add logs only on a user route's success, and only as a pair.

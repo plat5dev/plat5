@@ -268,7 +268,9 @@ impl Rejection {
     pub fn body(&self, route: &Route) -> ApiError {
         match self {
             Rejection::Unauthorized(err) => ApiError::unauthorized_for(&route.scope, err.details()),
-            Rejection::NotFound | Rejection::Denied => ApiError::forbidden(&route.required),
+            Rejection::NotFound | Rejection::Denied => {
+                ApiError::forbidden(&route.required, &route.credential_permissions)
+            }
             Rejection::UserRouteForbidden => ApiError::user_route_forbidden(),
             Rejection::RateLimited { retry_after, .. } => ApiError::rate_limited(*retry_after),
             Rejection::BadPathParam => ApiError::invalid_request(),
@@ -480,7 +482,8 @@ impl<A: Admit, C: Counter, P: Authorizer> Pipeline<A, C, P> {
         }
         if req.chain.is_empty() {
             let narrowed = answer.credential_permissions.is_some();
-            let unpermissioned = matches!(matched.route.required, Required::Nothing);
+            let unpermissioned = matches!(matched.route.required, Required::Nothing)
+                && matched.route.credential_permissions.is_empty();
             if answer.user_id.is_none() || (narrowed && unpermissioned) {
                 return (auth_type, key_id, AdmitOutcome::UserRouteForbidden);
             }
@@ -712,31 +715,47 @@ pub(super) fn prepare_authorization(
         return Ok(AuthzDecision::Deny);
     }
     if route.scope == Scope::User {
+        if route.resource.is_some() {
+            let actions = effective_actions(route, caller.credential_permissions());
+            if actions.is_empty() {
+                return Ok(AuthzDecision::Deny);
+            }
+            let spec = authorizer.ok_or(Rejection::Unavailable)?;
+            let requests = build_authzen_requests(
+                matched,
+                caller,
+                AuthzMode::External,
+                spec,
+                &actions,
+                ip,
+                request_id,
+            )?;
+            return Ok(AuthzDecision::External { requests });
+        }
         return Ok(match caller.credential_permissions() {
             None => AuthzDecision::Allow,
-            Some(scopes) => match &route.required {
-                Required::AnyOf(list)
-                    if list
-                        .iter()
-                        .any(|need| scopes.iter().any(|have| have == need)) =>
+            Some(scopes) => {
+                if route
+                    .credential_permissions
+                    .iter()
+                    .any(|need| scopes.iter().any(|have| have == need))
                 {
                     AuthzDecision::Allow
+                } else {
+                    AuthzDecision::Deny
                 }
-                _ => AuthzDecision::Deny,
-            },
+            }
         });
     }
     match &route.required {
         Required::Nothing => return Ok(AuthzDecision::Allow),
         Required::AnyMember => {
             if let Some(scopes) = caller.credential_permissions() {
-                // Narrowed credentials fail closed on all `any_member` routes
-                // (mirroring `scope: user`), except child-node listing which
-                // requires the child kind's declared `list_permission`.
-                let Some(ref list_perm) = route.child_list_perm else {
-                    return Ok(AuthzDecision::Deny);
-                };
-                if !scopes.iter().any(|s| s == list_perm) {
+                if !route
+                    .credential_permissions
+                    .iter()
+                    .any(|need| scopes.iter().any(|have| have == need))
+                {
                     return Ok(AuthzDecision::Deny);
                 }
             }
@@ -777,7 +796,7 @@ pub(super) fn prepare_authorization(
 }
 
 /// Admit's request for a matched route: the credential, the chain refs as
-/// written in the path, `allow_deleted`, and `allow_scoped_user` on user routes.
+/// written in the path, and `allow_deleted`.
 fn admit_request(matched: &Matched, credential: AdmitCredential) -> AdmitRequest {
     let route = &matched.route;
     AdmitRequest {
@@ -792,7 +811,6 @@ fn admit_request(matched: &Matched, credential: AdmitCredential) -> AdmitRequest
             })
             .collect(),
         allow_deleted: route.allow_deleted,
-        allow_scoped_user: route.scope == Scope::User,
     }
 }
 
@@ -985,43 +1003,56 @@ fn build_authzen_requests(
         ),
     };
 
-    let mut subj_props = BTreeMap::new();
-    if let Some(root_id) = caller.root_id() {
-        subj_props.insert("root_id".into(), json!(root_id));
-    }
-    if let Some(member_type) = caller.member_type() {
-        subj_props.insert("member_type".into(), json!(member_type));
-    }
-    if authz_mode == AuthzMode::ExternalWithRoles {
-        let roles_prop = spec
-            .roles_property
-            .as_deref()
-            .unwrap_or(DEFAULT_ROLES_PROPERTY);
-        subj_props.insert(roles_prop.to_string(), json!(caller.roles()));
-    }
-    let subject = AuthzenSubject {
-        r#type: "member".to_string(),
-        id: caller.member_id().unwrap_or_default().to_string(),
-        properties: subj_props,
-    };
-
-    let mut res_props = BTreeMap::new();
-    if let Some(root_id) = caller.root_id() {
-        res_props.insert("root_id".into(), json!(root_id));
-    }
-    for n in caller.nodes() {
-        res_props.insert(format!("{}_id", n.kind), json!(n.id));
-    }
-    res_props.insert(
-        "nodes".into(),
-        Value::Array(
-            caller
-                .nodes()
-                .iter()
-                .map(|n| json!({ "kind": n.kind, "id": n.id }))
-                .collect(),
+    let (subject, res_props) = match &caller.identity {
+        CallerIdentity::User { user_id, .. } => (
+            AuthzenSubject {
+                r#type: "user".to_string(),
+                id: user_id.clone(),
+                properties: BTreeMap::new(),
+            },
+            BTreeMap::new(),
         ),
-    );
+        CallerIdentity::Member { .. } => {
+            let mut subj_props = BTreeMap::new();
+            if let Some(root_id) = caller.root_id() {
+                subj_props.insert("root_id".into(), json!(root_id));
+            }
+            if let Some(member_type) = caller.member_type() {
+                subj_props.insert("member_type".into(), json!(member_type));
+            }
+            if authz_mode == AuthzMode::ExternalWithRoles {
+                let roles_prop = spec
+                    .roles_property
+                    .as_deref()
+                    .unwrap_or(DEFAULT_ROLES_PROPERTY);
+                subj_props.insert(roles_prop.to_string(), json!(caller.roles()));
+            }
+            let subject = AuthzenSubject {
+                r#type: "member".to_string(),
+                id: caller.member_id().unwrap_or_default().to_string(),
+                properties: subj_props,
+            };
+
+            let mut res_props = BTreeMap::new();
+            if let Some(root_id) = caller.root_id() {
+                res_props.insert("root_id".into(), json!(root_id));
+            }
+            for n in caller.nodes() {
+                res_props.insert(format!("{}_id", n.kind), json!(n.id));
+            }
+            res_props.insert(
+                "nodes".into(),
+                Value::Array(
+                    caller
+                        .nodes()
+                        .iter()
+                        .map(|n| json!({ "kind": n.kind, "id": n.id }))
+                        .collect(),
+                ),
+            );
+            (subject, res_props)
+        }
+    };
     let resource = AuthzenResource {
         r#type: res_type,
         id: res_id,

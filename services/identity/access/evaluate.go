@@ -11,12 +11,29 @@ import (
 	"github.com/plat5dev/plat5/identity/nodes"
 )
 
-// Evaluation is one access question: does the member hold the permission on
-// the node, which the caller names as a node of kind
-// (docs/reference/api/internal.md#access-evaluation). Ids are already read
-// as lowercase ULIDs.
+// SubjectType constants accepted by POST /access/v1/evaluation and /evaluations.
+const (
+	SubjectTypeMember = "member"
+	SubjectTypeUser   = "user"
+)
+
+// Evaluation is one access question: does the subject (a tree member or a user)
+// hold the permission on the resource
+// (docs/reference/api/internal.md#access-evaluation). SubjectID is a lowercase
+// ULID; for "member" evaluations ResourceID is a node ULID of kind ResourceType.
 type Evaluation struct {
-	MemberID, Kind, NodeID, Permission string
+	SubjectType  string
+	SubjectID    string
+	ResourceType string
+	ResourceID   string
+	Permission   string
+}
+
+func (e Evaluation) subjectType() string {
+	if e.SubjectType == "" {
+		return SubjectTypeMember
+	}
+	return e.SubjectType
 }
 
 // ExternalAuthzTimeout returns the operation timeout for queries that may
@@ -35,10 +52,14 @@ func ExternalAuthzTimeout(snap *feed.Snapshot) time.Duration {
 	return timeout
 }
 
-// Evaluate decides each evaluation, in order, with admit's resolution: the
-// node's chain live, the member active in its tree with a principal admit
-// accepts, and either built-in bindings (RBAC mode) or the external AuthZEN PDP
-// (authorizer mode) granting the permission. Anything else is false.
+// Evaluate decides each evaluation, in order, with admit's resolution:
+//   - "member": the node's chain live, the member active in its tree with a
+//     principal admit accepts, and either built-in bindings (RBAC mode) or the
+//     external AuthZEN PDP (authorizer mode) granting the permission.
+//   - "user": external authorizer configured, the user principal active, and
+//     the external AuthZEN PDP granting the permission on (resource.type, resource.id).
+//
+// Anything else is false.
 func (s *Store) Evaluate(ctx context.Context, snap *feed.Snapshot, evals []Evaluation) ([]bool, error) {
 	ctx, cancel, op := dbx.BeginTimeout(ctx, s.tracer, "evaluate", ExternalAuthzTimeout(snap))
 	defer cancel()
@@ -49,47 +70,76 @@ func (s *Store) Evaluate(ctx context.Context, snap *feed.Snapshot, evals []Evalu
 		op.OK("ok")
 		return out, nil
 	}
+
+	var nodeIDs, memberIDs, userIDs []string
+	for _, e := range evals {
+		switch e.subjectType() {
+		case SubjectTypeUser:
+			if snap.ExternalAuthz() {
+				userIDs = append(userIDs, e.SubjectID)
+			}
+		default:
+			nodeIDs = append(nodeIDs, e.ResourceID)
+			memberIDs = append(memberIDs, e.SubjectID)
+		}
+	}
+	if len(memberIDs) == 0 && len(userIDs) == 0 {
+		op.OK("ok")
+		return out, nil
+	}
+
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return nil, op.Fail(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var nodeIDs, memberIDs []string
-	for _, e := range evals {
-		nodeIDs = append(nodeIDs, e.NodeID)
-		memberIDs = append(memberIDs, e.MemberID)
+	var chains map[string][]ChainNode
+	var members map[string]admittedMember
+	if len(memberIDs) > 0 {
+		chains, err = liveChains(ctx, tx, nodeIDs)
+		if err != nil {
+			return nil, op.Fail(err)
+		}
+		members, err = admissibleMembers(ctx, tx, memberIDs)
+		if err != nil {
+			return nil, op.Fail(err)
+		}
 	}
-	chains, err := liveChains(ctx, tx, nodeIDs)
-	if err != nil {
-		return nil, op.Fail(err)
-	}
-	members, err := admissibleMembers(ctx, tx, memberIDs)
-	if err != nil {
-		return nil, op.Fail(err)
+	var activeUsers map[string]bool
+	if len(userIDs) > 0 {
+		activeUsers, err = admissibleUsers(ctx, tx, userIDs)
+		if err != nil {
+			return nil, op.Fail(err)
+		}
 	}
 
 	if snap.ExternalAuthz() {
 		var extIdx []int
 		var reqs []AuthzenRequest
-		if snap.ManagesRoles() {
+		var resolved [][]string
+		var targetIdx []int
+		if snap.ManagesRoles() && len(memberIDs) > 0 {
 			type key struct{ member, node string }
 			targetOf := map[key]int{}
 			var targets []MemberTarget
-			targetIdx := make([]int, len(evals))
+			targetIdx = make([]int, len(evals))
 			for i, e := range evals {
 				targetIdx[i] = -1
-				chain := chains[e.NodeID]
-				m, ok := members[e.MemberID]
-				if !ok || chain == nil || chain[len(chain)-1].Kind != e.Kind || m.rootID != chain[0].ID {
+				if e.subjectType() != SubjectTypeMember {
 					continue
 				}
-				k := key{e.MemberID, e.NodeID}
+				chain := chains[e.ResourceID]
+				m, ok := members[e.SubjectID]
+				if !ok || chain == nil || chain[len(chain)-1].Kind != e.ResourceType || m.rootID != chain[0].ID {
+					continue
+				}
+				k := key{e.SubjectID, e.ResourceID}
 				p, exists := targetOf[k]
 				if !exists {
 					p = len(targets)
 					targetOf[k] = p
-					targets = append(targets, MemberTarget{MemberID: e.MemberID, NodeID: e.NodeID})
+					targets = append(targets, MemberTarget{MemberID: e.SubjectID, NodeID: e.ResourceID})
 				}
 				targetIdx[i] = p
 			}
@@ -98,31 +148,41 @@ func (s *Store) Evaluate(ctx context.Context, snap *feed.Snapshot, evals []Evalu
 			if err != nil {
 				return nil, op.Fail(err)
 			}
-			resolved := make([][]string, len(targets))
+			resolved = make([][]string, len(targets))
 			for p := range targets {
 				resolved[p] = ResolveRoles(snap, held[p])
 			}
-			for i, e := range evals {
+		} else {
+			_ = tx.Rollback(ctx)
+		}
+
+		for i, e := range evals {
+			if e.subjectType() == SubjectTypeUser {
+				if !activeUsers[e.SubjectID] {
+					continue
+				}
+				extIdx = append(extIdx, i)
+				reqs = append(reqs, BuildUserAuthzenRequest(e.SubjectID, e.Permission, e.ResourceType, e.ResourceID))
+				continue
+			}
+			if snap.ManagesRoles() {
 				p := targetIdx[i]
 				if p < 0 || (len(resolved[p]) == 0 && snap.Authorizer.RequireRoles) {
 					continue
 				}
-				chain := chains[e.NodeID]
-				m := members[e.MemberID]
-				req := BuildNodeAuthzenRequest(e.MemberID, chain[0].ID, e.Permission, e.Kind, e.NodeID, chain)
+				chain := chains[e.ResourceID]
+				m := members[e.SubjectID]
+				req := BuildNodeAuthzenRequest(e.SubjectID, chain[0].ID, e.Permission, e.ResourceType, e.ResourceID, chain)
 				req = WithSubjectContext(req, m.memberType, snap.Authorizer.RolesProperty, resolved[p])
 				extIdx = append(extIdx, i)
 				reqs = append(reqs, req)
-			}
-		} else {
-			_ = tx.Rollback(ctx)
-			for i, e := range evals {
-				chain := chains[e.NodeID]
-				m, ok := members[e.MemberID]
-				if !ok || chain == nil || chain[len(chain)-1].Kind != e.Kind || m.rootID != chain[0].ID {
+			} else {
+				chain := chains[e.ResourceID]
+				m, ok := members[e.SubjectID]
+				if !ok || chain == nil || chain[len(chain)-1].Kind != e.ResourceType || m.rootID != chain[0].ID {
 					continue
 				}
-				req := BuildNodeAuthzenRequest(e.MemberID, chain[0].ID, e.Permission, e.Kind, e.NodeID, chain)
+				req := BuildNodeAuthzenRequest(e.SubjectID, chain[0].ID, e.Permission, e.ResourceType, e.ResourceID, chain)
 				req = WithSubjectContext(req, m.memberType, "", nil)
 				extIdx = append(extIdx, i)
 				reqs = append(reqs, req)
@@ -148,17 +208,20 @@ func (s *Store) Evaluate(ctx context.Context, snap *feed.Snapshot, evals []Evalu
 	targetIdx := make([]int, len(evals))
 	for i, e := range evals {
 		targetIdx[i] = -1
-		chain := chains[e.NodeID]
-		m, ok := members[e.MemberID]
-		if !ok || chain == nil || chain[len(chain)-1].Kind != e.Kind || m.rootID != chain[0].ID {
+		if e.subjectType() != SubjectTypeMember {
 			continue
 		}
-		k := key{e.MemberID, e.NodeID}
+		chain := chains[e.ResourceID]
+		m, ok := members[e.SubjectID]
+		if !ok || chain == nil || chain[len(chain)-1].Kind != e.ResourceType || m.rootID != chain[0].ID {
+			continue
+		}
+		k := key{e.SubjectID, e.ResourceID}
 		p, exists := targetOf[k]
 		if !exists {
 			p = len(targets)
 			targetOf[k] = p
-			targets = append(targets, MemberTarget{MemberID: e.MemberID, NodeID: e.NodeID})
+			targets = append(targets, MemberTarget{MemberID: e.SubjectID, NodeID: e.ResourceID})
 		}
 		targetIdx[i] = p
 	}
@@ -233,6 +296,28 @@ func admissibleMembers(ctx context.Context, q dbx.Querier, memberIDs []string) (
 		if admissible(status, saNodeStatus) {
 			out[memberID] = admittedMember{rootID: rootID, memberType: kind}
 		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// admissibleUsers returns the set of user IDs among userIDs that belong to an
+// active user principal.
+func admissibleUsers(ctx context.Context, q dbx.Querier, userIDs []string) (map[string]bool, error) {
+	rows, err := q.Query(ctx, `
+		SELECT user_id
+		FROM principals
+		WHERE kind = 'user' AND user_id = ANY($1) AND status = 'active'
+	`, distinct(userIDs))
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(userIDs))
+	var userID string
+	if _, err := pgx.ForEachRow(rows, []any{&userID}, func() error {
+		out[userID] = true
 		return nil
 	}); err != nil {
 		return nil, err

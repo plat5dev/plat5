@@ -96,21 +96,23 @@ func TestApplyFeedsStatusAndRevisions(t *testing.T) {
 	}
 
 	cfg := map[string]any{
-		"kinds": map[string]any{
-			"organization": map[string]any{
-				"path":            "/orgs/{organization}",
-				"list_permission": "organization:read",
+		"tenancy": map[string]any{
+			"kinds": map[string]any{
+				"organization": map[string]any{
+					"path":            "/orgs/{organization}",
+					"list_permission": "organization:read",
+				},
 			},
-		},
-		"roles": map[string]any{
-			"admin": map[string]any{
-				"bindable_at": []any{"organization"},
-				"permissions": []any{"*"},
+			"roles": map[string]any{
+				"admin": map[string]any{
+					"bindable_at": []any{"organization"},
+					"permissions": []any{"*"},
+				},
 			},
+			"creator_role": "admin",
 		},
-		"creator_role": "admin",
-		"identity":     true,
-		"audit":        true,
+		"identity": true,
+		"audit":    true,
 		"services": map[string]any{
 			"api": map[string]any{
 				"url": "http://api:3000",
@@ -236,7 +238,7 @@ func TestHardeningExpectMultiReplicaSpinAndEnvelopes(t *testing.T) {
 	}
 
 	// expect: null and expect: {} MUST be rejected (422) on apply, but ignored on dry_run=true.
-	baseCfg := `{"kinds":{"organization":{"path":"/orgs/{organization}","list_permission":"organization:read"}},"roles":{"admin":{"bindable_at":["organization"],"permissions":["*"]}},"creator_role":"admin"`
+	baseCfg := `{"tenancy":{"kinds":{"organization":{"path":"/orgs/{organization}","list_permission":"organization:read"}},"roles":{"admin":{"bindable_at":["organization"],"permissions":["*"]}},"creator_role":"admin"}`
 	for _, badExpect := range []string{`,"expect":null}`, `,"expect":{}}`, `,"expect":{"revision":-1}}`} {
 		rr := doRaw(pub, "POST", "/apply", baseCfg+badExpect, "test-token")
 		if rr.Code != 422 {
@@ -337,7 +339,7 @@ func TestYAMLAliasBombRejectedWith400(t *testing.T) {
 	}
 
 	// Normal YAML without anchors/aliases still decodes cleanly (hits 422 schema check, not 400).
-	req := httptest.NewRequest(http.MethodPost, "/apply?dry_run=true", strings.NewReader("kinds: {}\n"))
+	req := httptest.NewRequest(http.MethodPost, "/apply?dry_run=true", strings.NewReader("tenancy: {}\n"))
 	req.Header.Set("Content-Type", "application/yaml")
 	req.Header.Set("Authorization", "Bearer test-token")
 	rr := httptest.NewRecorder()
@@ -432,7 +434,7 @@ func TestApplyRevisionWakesPeerReplicaViaPGListen(t *testing.T) {
 	}()
 	time.Sleep(25 * time.Millisecond)
 
-	body := `{"kinds":{"organization":{"path":"/orgs/{organization}","list_permission":"organization:read"}},"roles":{"admin":{"bindable_at":["organization"],"permissions":["*"]}},"creator_role":"admin","expect":{"revision":0}}`
+	body := `{"tenancy":{"kinds":{"organization":{"path":"/orgs/{organization}","list_permission":"organization:read"}},"roles":{"admin":{"bindable_at":["organization"],"permissions":["*"]}},"creator_role":"admin"},"expect":{"revision":0}}`
 	start := time.Now()
 	req := httptest.NewRequest(http.MethodPost, "/apply", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")

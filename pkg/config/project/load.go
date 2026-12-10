@@ -477,15 +477,16 @@ func WriteProject(dir string, flat map[string]any) ([]string, error) {
 
 var keyOrder = []string{
 	"url", "timeouts", "max_body_bytes",
-	"deletion_grace", "permission_separator", "reserved_slugs", "policy_claims",
-	"kinds", "roles", "creator_role", "custom_roles", "authorizer",
-	"defaults", "rate_limits", "identity", "audit", "services",
+	"permission_separator", "defaults", "rate_limits", "authorizer", "tenancy",
+	"deletion_grace", "reserved_slugs", "policy_claims",
+	"kinds", "roles", "creator_role", "custom_roles",
+	"identity", "audit", "services",
 	"parent", "path", "list_permission", "bind_creator",
-	"display_name", "description", "includes", "permissions", "bindable_at", "assignable",
+	"display_name", "description", "includes", "permissions", "credential_permissions", "bindable_at", "assignable",
 	"mode", "roles_property", "require_roles",
 	"connect", "read", "requests", "window", "count_at", "tiers",
 	"exclude", "overrides",
-	"scopes", "upstream_prefix", "routes", "upstream", "methods",
+	"scopes", "path_prefix", "upstream_prefix", "routes", "upstream", "methods",
 	"rate_limit", "audit", "allow_deleted", "require_jwt", "resource",
 	"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE",
 }

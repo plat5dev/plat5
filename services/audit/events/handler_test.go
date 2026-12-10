@@ -324,7 +324,7 @@ func TestBuildEventLogKeysAndCreatedIDIsolation(t *testing.T) {
 		Route:   strPtr("/orgs/{organization}/projects"),
 		Nodes:   []Node{{Kind: "organization", ID: orgID}},
 	}
-	keys := buildEventLogKeys(nodeCreate, nil, strPtr(projID))
+	keys := buildEventLogKeys(nodeCreate, nil, strPtr(projID), nil)
 	want := []string{"node:" + orgID, "node:" + projID}
 	if fmt.Sprint(keys) != fmt.Sprint(want) {
 		t.Fatalf("identity node create keys = %v, want %v", keys, want)
@@ -344,7 +344,7 @@ func TestBuildEventLogKeysAndCreatedIDIsolation(t *testing.T) {
 		"/user/invites/redeem",
 	} {
 		in := &Intent{Service: "identity", Method: strPtr("POST"), Route: strPtr(route), Nodes: []Node{{Kind: "organization", ID: orgID}}}
-		got := buildEventLogKeys(in, nil, strPtr(bindID))
+		got := buildEventLogKeys(in, nil, strPtr(bindID), nil)
 		if len(got) != 1 || got[0] != "node:"+orgID {
 			t.Fatalf("route %s must not index created_id: got %v", route, got)
 		}
@@ -353,7 +353,7 @@ func TestBuildEventLogKeysAndCreatedIDIsolation(t *testing.T) {
 	// 3. Non-identity services MUST NEVER index created_id (prevents cross-tenant WORM poisoning).
 	for _, svc := range []string{"tasks", "billing", "e10s"} {
 		in := &Intent{Service: svc, Method: strPtr("POST"), Route: strPtr("/orgs/{organization}/tasks"), Nodes: []Node{{Kind: "organization", ID: orgID}}}
-		got := buildEventLogKeys(in, nil, strPtr(projID))
+		got := buildEventLogKeys(in, nil, strPtr(projID), nil)
 		if len(got) != 1 || got[0] != "node:"+orgID {
 			t.Fatalf("service %s must not index created_id: got %v", svc, got)
 		}
@@ -361,7 +361,7 @@ func TestBuildEventLogKeysAndCreatedIDIsolation(t *testing.T) {
 
 	// 4. Namespace-prefixed or non-ULID created_id (e.g. "user:<victim>") MUST NEVER index.
 	for _, badCreated := range []string{"user:" + victimUserID, "node:" + projID, "01short", strings.ToUpper(projID)} {
-		got := buildEventLogKeys(nodeCreate, nil, strPtr(badCreated))
+		got := buildEventLogKeys(nodeCreate, nil, strPtr(badCreated), nil)
 		if len(got) != 1 || got[0] != "node:"+orgID {
 			t.Fatalf("created_id %q must not index: got %v", badCreated, got)
 		}
@@ -374,8 +374,8 @@ func TestBuildEventLogKeysAndCreatedIDIsolation(t *testing.T) {
 		Route:   strPtr("/orgs"),
 		Actor:   Actor{Type: ActorUser, UserID: strPtr(victimUserID)},
 	}
-	uKeys := buildEventLogKeys(uIn, []string{orgID}, strPtr(orgID))
-	wantU := []string{"user:" + victimUserID, "node:" + orgID, "node:" + orgID}
+	uKeys := buildEventLogKeys(uIn, []string{orgID}, strPtr(orgID), strPtr("todo:01t"))
+	wantU := []string{"user:" + victimUserID, "node:" + orgID, "node:" + orgID, "resource:todo:01t"}
 	if fmt.Sprint(uKeys) != fmt.Sprint(wantU) {
 		t.Fatalf("user root create keys = %v, want %v", uKeys, wantU)
 	}
@@ -691,5 +691,120 @@ func TestExportLongPollWakesPeerReplicaViaPGListen(t *testing.T) {
 	}
 	if time.Since(start) > 2*time.Second {
 		t.Fatalf("peer long-poll took too long to wake via PG LISTEN/NOTIFY: %v", time.Since(start))
+	}
+}
+
+func TestListResourceAndResourceFilterValidation(t *testing.T) {
+	cs := &captureFilterStore{}
+	app, _ := newTestApp(cs, 0)
+
+	code, body := do(t, app, http.MethodGet, "/resources/todo/01t1/audit-events", "")
+	if code != http.StatusOK || cs.last.Log != ResourceLogKey("todo:01t1") || cs.last.NodeRead {
+		t.Fatalf("ListResource: code=%d filter=%+v body=%s", code, cs.last, body)
+	}
+
+	code, body = do(t, app, http.MethodGet, "/users/01u1/audit-events?resource=todo:01t1", "")
+	if code != http.StatusOK || cs.last.Log != UserLogKey("01u1") || cs.last.Resource != "todo:01t1" {
+		t.Fatalf("ListUser?resource=: code=%d filter=%+v body=%s", code, cs.last, body)
+	}
+
+	for name, path := range map[string]string{
+		"colon in type":  "/resources/a:b/01t1/audit-events",
+		"bad ?resource=": "/users/01u1/audit-events?resource=no-colon",
+		"slash resource": "/users/01u1/audit-events?resource=todo:a/b",
+	} {
+		t.Run(name, func(t *testing.T) {
+			code, body := do(t, app, http.MethodGet, path, "")
+			if code != http.StatusUnprocessableEntity || !strings.Contains(string(body), `"VALIDATION_ERROR"`) {
+				t.Fatalf("%s: want 422 VALIDATION_ERROR, got %d %s", path, code, body)
+			}
+		})
+	}
+}
+
+func TestResourceAuditLifecycle(t *testing.T) {
+	s, _ := newTestStore(t)
+	app, _ := newTestApp(s, 0)
+	now := time.Now().UTC()
+
+	// 1. Intent with resource -> outcome trying to overwrite resource keeps the intent's resource.
+	i1 := strings.Replace(userIntentJSON(now), `"user_agent": null`, `"user_agent": null, "resource": "todo:01t1"`, 1)
+	if code, body := do(t, app, http.MethodPut, "/internal/events/req-res-1", i1); code != http.StatusCreated {
+		t.Fatalf("intent 1: %d %s", code, body)
+	}
+	if code, body := do(t, app, http.MethodPatch, "/internal/events/req-res-1", `{"outcome":"responded","status":200,"resource":"todo:01other"}`); code != http.StatusNoContent {
+		t.Fatalf("outcome 1: %d %s", code, body)
+	}
+
+	// 2. Intent without resource -> outcome attaches resource (e.g. POST create returning X-Plat5-Audit-Resource).
+	i2 := userIntentJSON(now.Add(time.Millisecond))
+	if code, body := do(t, app, http.MethodPut, "/internal/events/req-res-2", i2); code != http.StatusCreated {
+		t.Fatalf("intent 2: %d %s", code, body)
+	}
+	if code, body := do(t, app, http.MethodPatch, "/internal/events/req-res-2", `{"outcome":"responded","status":201,"resource":"todo:01t2"}`); code != http.StatusNoContent {
+		t.Fatalf("outcome 2: %d %s", code, body)
+	}
+
+	// 3. Rejected intent with resource is indexed in the resource log.
+	i3 := strings.Replace(userIntentJSON(now.Add(2*time.Millisecond)), `"user_agent": null`, `"user_agent": null, "resource": "todo:01t1", "outcome": "rejected", "status": 403`, 1)
+	if code, body := do(t, app, http.MethodPut, "/internal/events/req-res-3", i3); code != http.StatusCreated {
+		t.Fatalf("intent 3: %d %s", code, body)
+	}
+
+	// 4. Tier 2 service event with resource is indexed in the resource log.
+	svcBody := fmt.Sprintf(`{
+		"idempotency_key": "svc-res-1",
+		"occurred_at": %q,
+		"service": "api",
+		"action": "todo.nudged",
+		"actor": {"type": "user", "user_id": "01j9zx7u"},
+		"resource": "todo:01t1"
+	}`, now.Add(3*time.Millisecond).Format(time.RFC3339Nano))
+	if code, body := do(t, app, http.MethodPost, "/internal/events", svcBody); code != http.StatusCreated {
+		t.Fatalf("service event: %d %s", code, body)
+	}
+
+	// GET /resources/todo/01t1/audit-events sees intent 1, rejected 3, and service event 4 (3 events), all with resource=todo:01t1.
+	code, body := do(t, app, http.MethodGet, "/resources/todo/01t1/audit-events", "")
+	if code != http.StatusOK {
+		t.Fatalf("list resource 01t1: %d %s", code, body)
+	}
+	var resList listResponse
+	if err := json.Unmarshal(body, &resList); err != nil {
+		t.Fatal(err)
+	}
+	if len(resList.AuditEvents) != 3 {
+		t.Fatalf("expected 3 events for todo:01t1, got %d: %s", len(resList.AuditEvents), body)
+	}
+	for _, ev := range resList.AuditEvents {
+		if ev.Resource == nil || *ev.Resource != "todo:01t1" {
+			t.Fatalf("unexpected resource in todo:01t1 log: %+v", ev)
+		}
+	}
+
+	// GET /resources/todo/01t2/audit-events sees outcome-attached event 2.
+	code, body = do(t, app, http.MethodGet, "/resources/todo/01t2/audit-events", "")
+	if code != http.StatusOK {
+		t.Fatalf("list resource 01t2: %d %s", code, body)
+	}
+	var res2 listResponse
+	if err := json.Unmarshal(body, &res2); err != nil {
+		t.Fatal(err)
+	}
+	if len(res2.AuditEvents) != 1 || res2.AuditEvents[0].Resource == nil || *res2.AuditEvents[0].Resource != "todo:01t2" {
+		t.Fatalf("expected 1 event for todo:01t2, got %s", body)
+	}
+
+	// GET /users/01j9zx7u/audit-events?resource=todo:01t2 returns only event 2.
+	code, body = do(t, app, http.MethodGet, "/users/01j9zx7u/audit-events?resource=todo:01t2", "")
+	if code != http.StatusOK {
+		t.Fatalf("list user filtered: %d %s", code, body)
+	}
+	var userFiltered listResponse
+	if err := json.Unmarshal(body, &userFiltered); err != nil {
+		t.Fatal(err)
+	}
+	if len(userFiltered.AuditEvents) != 1 || userFiltered.AuditEvents[0].RequestID == nil || *userFiltered.AuditEvents[0].RequestID != "req-res-2" {
+		t.Fatalf("expected only req-res-2, got %s", body)
 	}
 }

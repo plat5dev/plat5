@@ -92,7 +92,7 @@ func Check(c *Config) (*Checked, []FieldError) {
 		claimedByUser := map[routeShapeKey]bool{}
 		for _, spec := range extractSpecs(c) {
 			if checkSpec(c, spec, &errs) {
-				if _, isKind := c.Kinds[spec.scope]; isKind {
+				if _, isKind := c.Kinds()[spec.scope]; isKind {
 					for _, v := range spec.verbs {
 						if v.permissions != nil && !v.permissions.value.AnyMember {
 							for _, p := range v.permissions.value.Permissions {
@@ -116,7 +116,7 @@ func Check(c *Config) (*Checked, []FieldError) {
 				builtins[IdentityService] = true
 				routes, _ := expandBuiltin(c, IdentityService, c.Identity, claimedByUser, &errs)
 				for _, er := range routes {
-					if _, isKind := c.Kinds[er.Scope]; isKind && er.Permissions != nil && !er.Permissions.AnyMember {
+					if _, isKind := c.Kinds()[er.Scope]; isKind && er.Permissions != nil && !er.Permissions.AnyMember {
 						for _, p := range er.Permissions.Permissions {
 							addRoutePerm(p, er.Scope)
 						}
@@ -131,7 +131,7 @@ func Check(c *Config) (*Checked, []FieldError) {
 				builtins[AuditService] = true
 				routes, _ := expandBuiltin(c, AuditService, c.Audit, claimedByUser, &errs)
 				for _, er := range routes {
-					if _, isKind := c.Kinds[er.Scope]; isKind && er.Permissions != nil && !er.Permissions.AnyMember {
+					if _, isKind := c.Kinds()[er.Scope]; isKind && er.Permissions != nil && !er.Permissions.AnyMember {
 						for _, p := range er.Permissions.Permissions {
 							addRoutePerm(p, er.Scope)
 						}
@@ -185,7 +185,9 @@ func checkDurationField(raw, at string, errs *[]FieldError) {
 }
 
 func checkDurations(c *Config, errs *[]FieldError) {
-	checkDurationField(c.EffectiveDeletionGrace(), "deletion_grace", errs)
+	if c.Tenancy != nil {
+		checkDurationField(c.EffectiveDeletionGrace(), "tenancy.deletion_grace", errs)
+	}
 	checkDurationField(c.Defaults.Timeouts.Connect, "defaults.timeouts.connect", errs)
 	checkDurationField(c.Defaults.Timeouts.Read, "defaults.timeouts.read", errs)
 
@@ -213,20 +215,24 @@ func checkDurations(c *Config, errs *[]FieldError) {
 }
 
 func checkKindsTree(c *Config, errs *[]FieldError) {
-	names := sortedMapKeys(c.Kinds)
+	kinds := c.Kinds()
+	if len(kinds) == 0 {
+		return
+	}
+	names := sortedMapKeys(kinds)
 	for _, name := range names {
-		k := c.Kinds[name]
+		k := kinds[name]
 		if k.Parent != "" {
-			if _, ok := c.Kinds[k.Parent]; !ok {
+			if _, ok := kinds[k.Parent]; !ok {
 				*errs = append(*errs, FieldError{
-					Path:    fmt.Sprintf("kinds.%s.parent", name),
+					Path:    fmt.Sprintf("tenancy.kinds.%s.parent", name),
 					Message: fmt.Sprintf("%q is not a kind", k.Parent),
 				})
 			}
 		}
 		if k.Param() != name {
 			*errs = append(*errs, FieldError{
-				Path:    fmt.Sprintf("kinds.%s.path", name),
+				Path:    fmt.Sprintf("tenancy.kinds.%s.path", name),
 				Message: fmt.Sprintf("the param is the kind's name: %s/{%s}", k.Collection(), name),
 			})
 		}
@@ -237,7 +243,7 @@ func checkKindsTree(c *Config, errs *[]FieldError) {
 		cycle := []string{name}
 		at := name
 		for {
-			parent := c.Kinds[at].Parent
+			parent := kinds[at].Parent
 			if parent == "" {
 				break
 			}
@@ -252,13 +258,13 @@ func checkKindsTree(c *Config, errs *[]FieldError) {
 				if !reported[first] {
 					reported[first] = true
 					*errs = append(*errs, FieldError{
-						Path:    fmt.Sprintf("kinds.%s.parent", first),
+						Path:    fmt.Sprintf("tenancy.kinds.%s.parent", first),
 						Message: fmt.Sprintf("parents form a cycle: %s", strings.Join(cycle, " → ")),
 					})
 				}
 				break
 			}
-			if sliceContains(cycle, parent) || len(cycle) > len(c.Kinds) {
+			if sliceContains(cycle, parent) || len(cycle) > len(kinds) {
 				break
 			}
 			cycle = append(cycle, parent)
@@ -268,17 +274,21 @@ func checkKindsTree(c *Config, errs *[]FieldError) {
 }
 
 func checkKindsExtras(c *Config, errs *[]FieldError) {
+	kinds := c.Kinds()
+	if len(kinds) == 0 {
+		return
+	}
 	type sibKey struct {
 		parent     string
 		collection string
 	}
 	seen := map[sibKey]string{}
-	for _, name := range sortedMapKeys(c.Kinds) {
-		k := c.Kinds[name]
+	for _, name := range sortedMapKeys(kinds) {
+		k := kinds[name]
 		key := sibKey{parent: k.Parent, collection: k.Collection()}
 		if other, ok := seen[key]; ok {
 			*errs = append(*errs, FieldError{
-				Path:    fmt.Sprintf("kinds.%s.path", name),
+				Path:    fmt.Sprintf("tenancy.kinds.%s.path", name),
 				Message: fmt.Sprintf("collection %q is already used by sibling kind %q", k.Collection(), other),
 			})
 		} else {
@@ -288,10 +298,11 @@ func checkKindsExtras(c *Config, errs *[]FieldError) {
 }
 
 func checkPolicies(c *Config, errs *[]FieldError) {
+	kinds := c.Kinds()
 	for _, name := range sortedMapKeys(c.RateLimits) {
 		p := c.RateLimits[name]
 		if p.CountAt != "" {
-			if _, ok := c.Kinds[p.CountAt]; !ok {
+			if _, ok := kinds[p.CountAt]; !ok {
 				*errs = append(*errs, FieldError{
 					Path:    fmt.Sprintf("rate_limits.%s.count_at", name),
 					Message: fmt.Sprintf("%q is not a kind", p.CountAt),
@@ -336,50 +347,73 @@ func checkBuiltinConflicts(c *Config, errs *[]FieldError) {
 }
 
 func checkAuthzMode(c *Config, errs *[]FieldError) {
-	if c.Authorizer != nil {
-		if c.CustomRoles.Enabled {
-			*errs = append(*errs, FieldError{
-				Path:    "custom_roles",
-				Message: "cannot be set when authorizer is configured",
-			})
-		}
-		if len(c.Roles) == 0 {
-			if c.CreatorRole != "" {
-				*errs = append(*errs, FieldError{
-					Path:    "creator_role",
-					Message: "cannot be set when authorizer is configured without roles",
-				})
-			}
+	if !c.HasTenancy() {
+		if c.Authorizer != nil {
 			if c.Authorizer.RolesProperty != "" {
 				*errs = append(*errs, FieldError{
 					Path:    "authorizer.roles_property",
-					Message: "requires top-level roles",
+					Message: "requires tenancy.roles",
 				})
 			}
 			if c.Authorizer.RequireRoles != nil {
 				*errs = append(*errs, FieldError{
 					Path:    "authorizer.require_roles",
-					Message: "requires top-level roles",
+					Message: "requires tenancy.roles",
 				})
 			}
-			for _, name := range sortedMapKeys(c.Kinds) {
-				if c.Kinds[name].BindCreator != nil {
+		}
+		return
+	}
+
+	kinds := c.Kinds()
+	roles := c.Roles()
+	creatorRole := c.CreatorRole()
+	customRoles := c.CustomRoles()
+
+	if c.Authorizer != nil {
+		if customRoles.Enabled {
+			*errs = append(*errs, FieldError{
+				Path:    "tenancy.custom_roles",
+				Message: "cannot be set when authorizer is configured",
+			})
+		}
+		if len(roles) == 0 {
+			if creatorRole != "" {
+				*errs = append(*errs, FieldError{
+					Path:    "tenancy.creator_role",
+					Message: "cannot be set when authorizer is configured without tenancy.roles",
+				})
+			}
+			if c.Authorizer.RolesProperty != "" {
+				*errs = append(*errs, FieldError{
+					Path:    "authorizer.roles_property",
+					Message: "requires tenancy.roles",
+				})
+			}
+			if c.Authorizer.RequireRoles != nil {
+				*errs = append(*errs, FieldError{
+					Path:    "authorizer.require_roles",
+					Message: "requires tenancy.roles",
+				})
+			}
+			for _, name := range sortedMapKeys(kinds) {
+				if kinds[name].BindCreator != nil {
 					*errs = append(*errs, FieldError{
-						Path:    fmt.Sprintf("kinds.%s.bind_creator", name),
-						Message: "cannot be set when authorizer is configured without roles",
+						Path:    fmt.Sprintf("tenancy.kinds.%s.bind_creator", name),
+						Message: "cannot be set when authorizer is configured without tenancy.roles",
 					})
 				}
-				if c.Kinds[name].CreatorRole != "" {
+				if kinds[name].CreatorRole != "" {
 					*errs = append(*errs, FieldError{
-						Path:    fmt.Sprintf("kinds.%s.creator_role", name),
-						Message: "cannot be set when authorizer is configured without roles",
+						Path:    fmt.Sprintf("tenancy.kinds.%s.creator_role", name),
+						Message: "cannot be set when authorizer is configured without tenancy.roles",
 					})
 				}
 			}
 			return
 		}
 
-		// authorizer + roles.
+		// authorizer + tenancy.roles.
 		if raw := c.Authorizer.RolesProperty; raw != "" {
 			if raw == "root_id" || raw == "member_type" {
 				*errs = append(*errs, FieldError{
@@ -388,46 +422,46 @@ func checkAuthzMode(c *Config, errs *[]FieldError) {
 				})
 			}
 		}
-		for _, slug := range sortedMapKeys(c.Roles) {
-			if c.Roles[slug].Permissions != nil {
+		for _, slug := range sortedMapKeys(roles) {
+			if roles[slug].Permissions != nil {
 				*errs = append(*errs, FieldError{
-					Path:    fmt.Sprintf("roles.%s.permissions", slug),
+					Path:    fmt.Sprintf("tenancy.roles.%s.permissions", slug),
 					Message: "cannot be set when authorizer is configured (external authorizer evaluates role permissions)",
 				})
 			}
 		}
-	} else if len(c.Roles) == 0 {
+	} else if len(roles) == 0 {
 		*errs = append(*errs, FieldError{
-			Path:    "roles",
+			Path:    "tenancy.roles",
 			Message: "required unless authorizer is configured",
 		})
 	}
 
-	for _, name := range sortedMapKeys(c.Kinds) {
-		k := c.Kinds[name]
+	for _, name := range sortedMapKeys(kinds) {
+		k := kinds[name]
 		if k.CreatorRole != "" && !k.Root() {
 			*errs = append(*errs, FieldError{
-				Path:    fmt.Sprintf("kinds.%s.creator_role", name),
+				Path:    fmt.Sprintf("tenancy.kinds.%s.creator_role", name),
 				Message: "creator_role can only be set on a root kind",
 			})
 		}
 	}
 
-	// Determine which kinds bind the top-level creator_role vs a per-root creator_role.
+	// Determine which kinds bind tenancy.creator_role vs a per-root creator_role.
 	var missingCreatorRole bool
 	var topLevelBoundKinds []string
 	perRootBoundKinds := map[string][]string{}
-	for _, kName := range sortedMapKeys(c.Kinds) {
-		k := c.Kinds[kName]
+	for _, kName := range sortedMapKeys(kinds) {
+		k := kinds[kName]
 		if !k.BindCreatorEnabled() {
 			continue
 		}
 		rootName := c.RootKindOf(kName)
-		if rk, ok := c.Kinds[rootName]; ok && rk.CreatorRole != "" {
+		if rk, ok := kinds[rootName]; ok && rk.CreatorRole != "" {
 			perRootBoundKinds[rootName] = append(perRootBoundKinds[rootName], kName)
 		} else {
 			topLevelBoundKinds = append(topLevelBoundKinds, kName)
-			if c.CreatorRole == "" {
+			if creatorRole == "" {
 				missingCreatorRole = true
 			}
 		}
@@ -436,15 +470,15 @@ func checkAuthzMode(c *Config, errs *[]FieldError) {
 	if missingCreatorRole {
 		msg := "required unless authorizer is configured"
 		if c.Authorizer != nil {
-			msg = "required when roles is configured"
+			msg = "required when tenancy.roles is configured"
 		}
-		*errs = append(*errs, FieldError{Path: "creator_role", Message: msg})
-	} else if c.CreatorRole != "" && len(c.Roles) > 0 {
-		role, ok := c.Roles[c.CreatorRole]
+		*errs = append(*errs, FieldError{Path: "tenancy.creator_role", Message: msg})
+	} else if creatorRole != "" && len(roles) > 0 {
+		role, ok := roles[creatorRole]
 		if !ok {
 			*errs = append(*errs, FieldError{
-				Path:    "creator_role",
-				Message: fmt.Sprintf("%q is not a role", c.CreatorRole),
+				Path:    "tenancy.creator_role",
+				Message: fmt.Sprintf("%q is not a role", creatorRole),
 			})
 		} else {
 			var missing []string
@@ -455,21 +489,21 @@ func checkAuthzMode(c *Config, errs *[]FieldError) {
 			}
 			if len(missing) > 0 {
 				*errs = append(*errs, FieldError{
-					Path:    "creator_role",
-					Message: fmt.Sprintf("%q must be bindable at every kind that binds it; it isn't at %s", c.CreatorRole, strings.Join(missing, ", ")),
+					Path:    "tenancy.creator_role",
+					Message: fmt.Sprintf("%q must be bindable at every kind that binds it; it isn't at %s", creatorRole, strings.Join(missing, ", ")),
 				})
 			}
 		}
 	}
 
-	if len(c.Roles) > 0 {
+	if len(roles) > 0 {
 		for _, rootName := range c.RootKinds() {
-			roleSlug := c.Kinds[rootName].CreatorRole
+			roleSlug := kinds[rootName].CreatorRole
 			if roleSlug == "" {
 				continue
 			}
-			at := fmt.Sprintf("kinds.%s.creator_role", rootName)
-			role, ok := c.Roles[roleSlug]
+			at := fmt.Sprintf("tenancy.kinds.%s.creator_role", rootName)
+			role, ok := roles[roleSlug]
 			if !ok {
 				*errs = append(*errs, FieldError{
 					Path:    at,
@@ -492,20 +526,20 @@ func checkAuthzMode(c *Config, errs *[]FieldError) {
 		}
 	}
 
-	for _, slug := range sortedMapKeys(c.Roles) {
-		role := c.Roles[slug]
+	for _, slug := range sortedMapKeys(roles) {
+		role := roles[slug]
 		for i, k := range role.BindableAt {
-			if _, ok := c.Kinds[k]; !ok {
+			if _, ok := kinds[k]; !ok {
 				*errs = append(*errs, FieldError{
-					Path:    fmt.Sprintf("roles.%s.bindable_at[%d]", slug, i),
+					Path:    fmt.Sprintf("tenancy.roles.%s.bindable_at[%d]", slug, i),
 					Message: fmt.Sprintf("%q is not a kind", k),
 				})
 			}
 		}
 		for i, inc := range role.Includes {
-			if _, ok := c.Roles[inc]; !ok {
+			if _, ok := roles[inc]; !ok {
 				*errs = append(*errs, FieldError{
-					Path:    fmt.Sprintf("roles.%s.includes[%d]", slug, i),
+					Path:    fmt.Sprintf("tenancy.roles.%s.includes[%d]", slug, i),
 					Message: fmt.Sprintf("%q is not a role", inc),
 				})
 			}
@@ -514,18 +548,18 @@ func checkAuthzMode(c *Config, errs *[]FieldError) {
 
 	if cycle := findRoleIncludeCycle(c); len(cycle) > 0 {
 		*errs = append(*errs, FieldError{
-			Path:    fmt.Sprintf("roles.%s.includes", cycle[0]),
+			Path:    fmt.Sprintf("tenancy.roles.%s.includes", cycle[0]),
 			Message: fmt.Sprintf("includes form a cycle: %s", strings.Join(cycle, " → ")),
 		})
 	}
 
 	if c.Authorizer == nil {
-		for _, perm := range sortedMapKeys(c.CustomRoles.Permissions) {
-			meta := c.CustomRoles.Permissions[perm]
+		for _, perm := range sortedMapKeys(customRoles.Permissions) {
+			meta := customRoles.Permissions[perm]
 			for i, k := range meta.BindableAt {
-				if _, ok := c.Kinds[k]; !ok {
+				if _, ok := kinds[k]; !ok {
 					*errs = append(*errs, FieldError{
-						Path:    fmt.Sprintf("custom_roles.permissions.%s.bindable_at[%d]", perm, i),
+						Path:    fmt.Sprintf("tenancy.custom_roles.permissions.%s.bindable_at[%d]", perm, i),
 						Message: fmt.Sprintf("%q is not a kind", k),
 					})
 				}
@@ -535,6 +569,7 @@ func checkAuthzMode(c *Config, errs *[]FieldError) {
 }
 
 func findRoleIncludeCycle(c *Config) []string {
+	roles := c.Roles()
 	done := map[string]bool{}
 	var visit func(role string, stack []string) []string
 	visit = func(role string, stack []string) []string {
@@ -549,14 +584,14 @@ func findRoleIncludeCycle(c *Config) []string {
 		}
 		done[role] = true
 		stack = append(stack, role)
-		for _, inc := range c.Roles[role].Includes {
+		for _, inc := range roles[role].Includes {
 			if cyc := visit(inc, stack); len(cyc) > 0 {
 				return cyc
 			}
 		}
 		return nil
 	}
-	for _, r := range sortedMapKeys(c.Roles) {
+	for _, r := range sortedMapKeys(roles) {
 		if cyc := visit(r, nil); len(cyc) > 0 {
 			return cyc
 		}
@@ -565,8 +600,9 @@ func findRoleIncludeCycle(c *Config) []string {
 }
 
 func checkSpec(c *Config, spec routeSpec, errs *[]FieldError) bool {
+	kinds := c.Kinds()
 	var scope scopeKind
-	if _, ok := c.Kinds[spec.scope]; ok {
+	if _, ok := kinds[spec.scope]; ok {
 		scope = scopeKind{isKind: true, chain: c.Chain(spec.scope)}
 	} else if spec.scope == UserScope {
 		scope = scopeKind{isUser: true}
@@ -619,7 +655,7 @@ func checkSpec(c *Config, spec routeSpec, errs *[]FieldError) bool {
 		return false
 	}
 	for _, p := range params {
-		if _, isKind := c.Kinds[p]; isKind {
+		if _, isKind := kinds[p]; isKind {
 			*errs = append(*errs, FieldError{
 				Path:    spec.pathAt,
 				Message: fmt.Sprintf("{%s} names a kind: a route's own params can't", p),
@@ -649,7 +685,7 @@ func checkSpec(c *Config, spec routeSpec, errs *[]FieldError) bool {
 		if scope.isKind {
 			relPath := joinSubpath(pathPrefix, spec.path)
 			for _, childName := range c.Children(spec.scope) {
-				collection := c.Kinds[childName].Collection()
+				collection := kinds[childName].Collection()
 				if strings.HasPrefix(relPath, collection+"/") {
 					*errs = append(*errs, FieldError{
 						Path: spec.pathAt,
@@ -700,7 +736,7 @@ func checkSpec(c *Config, spec routeSpec, errs *[]FieldError) bool {
 		checkRateLimit(c, spec.scope, scope, spec.routeRateLimit.value, spec.routeRateLimit.at, errs)
 	}
 	if spec.routeResource != nil {
-		checkResource(c, spec.scope, scope, params, spec.routeResource.value, spec.routeResource.at, false, errs)
+		checkResource(c, spec.scope, scope, params, spec.routeResource.value, spec.routeResource.at, false, true, errs)
 	}
 	if scope.isPublic && spec.routeReqJWT != nil {
 		*errs = append(*errs, FieldError{
@@ -710,6 +746,11 @@ func checkSpec(c *Config, spec routeSpec, errs *[]FieldError) bool {
 	}
 
 	for _, v := range spec.verbs {
+		reqJWT := v.requireJWT != nil && v.requireJWT.value
+		hasResource := v.resource != nil
+		isAnyMember := v.permissions != nil && v.permissions.value.AnyMember
+		hasPolicyPerms := v.permissions != nil && !v.permissions.value.AnyMember
+
 		if scope.isKind && v.permissions == nil {
 			*errs = append(*errs, FieldError{
 				Path:    v.missingAt,
@@ -724,15 +765,44 @@ func checkSpec(c *Config, spec routeSpec, errs *[]FieldError) bool {
 			if v.permissions.value.AnyMember {
 				*errs = append(*errs, FieldError{
 					Path:    v.permissions.at,
-					Message: "any_member is only valid in a kind scope; list permissions or omit permissions on a user route",
+					Message: "any_member is only valid in a kind scope",
 				})
-			} else if v.requireJWT != nil && v.requireJWT.value {
+			} else {
+				if c.Authorizer == nil {
+					*errs = append(*errs, FieldError{
+						Path:    v.permissions.at,
+						Message: "permissions on a user route require top-level authorizer and resource (use credential_permissions for credential narrowing without an authorizer)",
+					})
+				}
+				if !hasResource {
+					*errs = append(*errs, FieldError{
+						Path:    v.permissions.at,
+						Message: "permissions on a user route require resource (use credential_permissions for credential narrowing without authorization)",
+					})
+				}
+			}
+		}
+
+		if v.credentialPermissions != nil {
+			switch {
+			case scope.isPublic:
 				*errs = append(*errs, FieldError{
-					Path:    v.permissions.at,
-					Message: "permissions on a user route cannot be combined with require_jwt: true (require_jwt refuses all API keys and narrowed tokens)",
+					Path:    v.credentialPermissions.at,
+					Message: "a public route takes no credential_permissions",
+				})
+			case hasPolicyPerms:
+				*errs = append(*errs, FieldError{
+					Path:    v.credentialPermissions.at,
+					Message: "credential_permissions cannot be combined with permissions (permissions already narrow credentials)",
+				})
+			case reqJWT:
+				*errs = append(*errs, FieldError{
+					Path:    v.credentialPermissions.at,
+					Message: "credential_permissions cannot be combined with require_jwt: true (require_jwt refuses all API keys and narrowed tokens)",
 				})
 			}
 		}
+
 		if scope.isPublic && v.audit != nil {
 			*errs = append(*errs, FieldError{
 				Path:    v.audit.at,
@@ -745,9 +815,8 @@ func checkSpec(c *Config, spec routeSpec, errs *[]FieldError) bool {
 				Message: "require_jwt is not valid in public scope",
 			})
 		}
-		isAnyMember := v.permissions != nil && v.permissions.value.AnyMember
 		if v.resource != nil {
-			checkResource(c, spec.scope, scope, params, v.resource.value, v.resource.at, isAnyMember, errs)
+			checkResource(c, spec.scope, scope, params, v.resource.value, v.resource.at, isAnyMember, hasPolicyPerms, errs)
 		}
 		if v.rateLimit != nil {
 			checkRateLimit(c, spec.scope, scope, v.rateLimit.value, v.rateLimit.at, errs)
@@ -820,7 +889,7 @@ func checkTemplate(c *Config, scopeName string, scope scopeKind, tpl string, own
 				if !scope.isKind {
 					problem = fmt.Sprintf("{%s}: a %s route has no node", body, scopeName)
 				} else if !sliceContains(scope.chain, prefix) {
-					if _, exists := c.Kinds[prefix]; exists {
+					if _, exists := c.Kinds()[prefix]; exists {
 						problem = fmt.Sprintf("{%s}: %s isn't in the %s chain", body, prefix, scopeName)
 					} else {
 						problem = fmt.Sprintf("{%s}: %q is not a kind", body, prefix)
@@ -840,11 +909,11 @@ func checkTemplate(c *Config, scopeName string, scope scopeKind, tpl string, own
 	}
 }
 
-func checkResource(c *Config, scopeName string, scope scopeKind, params []string, res Resource, at string, isAnyMember bool, errs *[]FieldError) {
-	if !scope.isKind {
+func checkResource(c *Config, scopeName string, scope scopeKind, params []string, res Resource, at string, isAnyMember, hasPolicyPerms bool, errs *[]FieldError) {
+	if scope.isPublic {
 		*errs = append(*errs, FieldError{
 			Path:    at,
-			Message: fmt.Sprintf("only in a kind scope; this is %s", scopeName),
+			Message: "resource is not valid in public scope",
 		})
 		return
 	}
@@ -858,6 +927,12 @@ func checkResource(c *Config, scopeName string, scope scopeKind, params []string
 		*errs = append(*errs, FieldError{
 			Path:    at,
 			Message: "resource cannot be set when permissions is any_member",
+		})
+	}
+	if scope.isUser && !hasPolicyPerms {
+		*errs = append(*errs, FieldError{
+			Path:    at,
+			Message: "resource on a user route requires permissions",
 		})
 	}
 	checkTemplate(c, scopeName, scope, res.ID, params, at+".id", errs)

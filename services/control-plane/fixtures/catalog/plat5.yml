@@ -3,32 +3,33 @@
 # The control plane's tests write what it serves for this config beside it
 # (UPDATE_FIXTURES=1 go test ./...); identity's, audit's and the gateway's
 # tests read those files.
-deletion_grace: 30d
-reserved_slugs: [new, settings, api, admin]
-kinds:
-  organization:
-    path: /orgs/{organization}
-    list_permission: organization:read
-  project:
-    parent: organization
-    path: /projects/{project}
-    list_permission: project:read
-  environment:
-    parent: project
-    path: /envs/{environment}
-    list_permission: environment:read
-roles:
-  admin:
-    permissions: ["*"]
-    bindable_at: [organization, project, environment]
-  member:
-    permissions: [organization:read]
-    bindable_at: [organization]
-  developer:
-    includes: [member]
-    permissions: [project:create, project:read, project:write, project:bindings:read]
-    bindable_at: [organization, project]
-creator_role: admin
+tenancy:
+  deletion_grace: 30d
+  reserved_slugs: [new, settings, api, admin]
+  kinds:
+    organization:
+      path: /orgs/{organization}
+      list_permission: organization:read
+    project:
+      parent: organization
+      path: /projects/{project}
+      list_permission: project:read
+    environment:
+      parent: project
+      path: /envs/{environment}
+      list_permission: environment:read
+  roles:
+    admin:
+      permissions: ["*"]
+      bindable_at: [organization, project, environment]
+    member:
+      permissions: [organization:read]
+      bindable_at: [organization]
+    developer:
+      includes: [member]
+      permissions: [project:create, project:read, project:write, project:bindings:read]
+      bindable_at: [organization, project]
+  creator_role: admin
 rate_limits:
   standard: { requests: 60, window: 60s }
 defaults:

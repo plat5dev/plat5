@@ -30,12 +30,6 @@ pub struct AdmitRequest {
     pub credential: AdmitCredential,
     pub chain: Vec<ChainRef>,
     pub allow_deleted: bool,
-    /// Opts into admitting narrowed/root-restricted personal keys and scoped JWTs
-    /// on `user` routes so the gateway can check route `permissions` and forward
-    /// `X-Plat5-Allowed-Roots` while older gateways remain fail-closed during
-    /// rolling upgrades.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub allow_scoped_user: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -585,14 +579,11 @@ pub fn credential_hash(credential: &AdmitCredential) -> String {
     h.finalize().to_hex().to_string()
 }
 
-/// A hash of the credential, `allow_deleted`, `allow_scoped_user`, and the chain refs as written.
+/// A hash of the credential, `allow_deleted`, and the chain refs as written.
 fn cache_key(req: &AdmitRequest) -> String {
     let mut h = blake3::Hasher::new();
     hash_credential(&mut h, &req.credential);
     hash_part(&mut h, if req.allow_deleted { "1" } else { "0" });
-    if req.allow_scoped_user {
-        hash_part(&mut h, "scoped_user");
-    }
     for link in &req.chain {
         hash_part(&mut h, &link.kind);
         hash_part(&mut h, &link.reference);
@@ -739,7 +730,6 @@ pub mod tests {
                 })
                 .collect(),
             allow_deleted,
-            allow_scoped_user: false,
         }
     }
 
@@ -781,17 +771,6 @@ pub mod tests {
                 "idp": { "issuer": "https://auth", "subject": "s", "name": "Dana", "email_synced": true },
                 "chain": [],
                 "allow_deleted": false
-            })
-        );
-        let mut scoped_jwt = jwt;
-        scoped_jwt.allow_scoped_user = true;
-        assert_eq!(
-            serde_json::to_value(&scoped_jwt).unwrap(),
-            serde_json::json!({
-                "idp": { "issuer": "https://auth", "subject": "s", "name": "Dana", "email_synced": true },
-                "chain": [],
-                "allow_deleted": false,
-                "allow_scoped_user": true
             })
         );
     }
@@ -911,12 +890,6 @@ pub mod tests {
         assert_ne!(
             cache_key(&request(idp("s", None), &[], false)),
             cache_key(&request(scoped_empty, &[], false))
-        );
-        let mut scoped_user_req = request(key("s"), &[], false);
-        scoped_user_req.allow_scoped_user = true;
-        assert_ne!(
-            cache_key(&request(key("s"), &[], false)),
-            cache_key(&scoped_user_req)
         );
     }
 

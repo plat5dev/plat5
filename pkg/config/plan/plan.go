@@ -394,7 +394,7 @@ func MakePlan(ctx context.Context, revision int64, current, next *config.Served,
 					}
 					warnings = append(warnings, Warning{
 						Code:    WarningPolicyClaimsRemoved,
-						Path:    "policy_claims",
+						Path:    "tenancy.policy_claims",
 						Message: c.Warning,
 					})
 				}
@@ -571,16 +571,16 @@ func ApplyPlan(ctx context.Context, revision int64, current, next *config.Served
 			}
 			msg += "; remove those claim rules from root security policies first"
 			blocked = append(blocked, config.FieldError{
-				Path:    "policy_claims",
+				Path:    "tenancy.policy_claims",
 				Message: msg,
 			})
 		default:
 			var path, what string
 			if c.Op == OpRemove {
-				path = fmt.Sprintf("kinds.%s", c.Name)
+				path = fmt.Sprintf("tenancy.kinds.%s", c.Name)
 				what = "nodes, live or deleted; delete them first and wait for the purge"
 			} else {
-				path = fmt.Sprintf("kinds.%s.parent", c.Name)
+				path = fmt.Sprintf("tenancy.kinds.%s.parent", c.Name)
 				what = "nodes, live or deleted; a kind changes parent only while it has none"
 			}
 			msg := fmt.Sprintf("blocked (%s): %s has %d %s", c.Blocked.Reason, c.Name, c.Blocked.InTheWay.Nodes, what)
@@ -639,21 +639,20 @@ func sortedStringSliceAny(body map[string]any, key string) []any {
 
 func authzModeOf(s *config.Served) string {
 	if s == nil {
+		return config.AuthzModeNone
+	}
+	hasAuthz := s.Gateway["authorizer"] != nil || s.Identity["authorizer"] != nil
+	hasRoles := len(namedMap(s.Identity, "roles")) > 0
+	if hasAuthz {
+		if hasRoles {
+			return config.AuthzModeExternalWithRoles
+		}
+		return config.AuthzModeExternal
+	}
+	if hasRoles {
 		return config.AuthzModeRBAC
 	}
-	if m, ok := s.Gateway["authz_mode"].(string); ok && m != "" {
-		return m
-	}
-	if m, ok := s.Identity["authz_mode"].(string); ok && m != "" {
-		return m
-	}
-	if s.Gateway["authorizer"] == nil && s.Identity["authorizer"] == nil {
-		return config.AuthzModeRBAC
-	}
-	if len(namedMap(s.Identity, "roles")) > 0 {
-		return config.AuthzModeExternalWithRoles
-	}
-	return config.AuthzModeExternal
+	return config.AuthzModeNone
 }
 
 func authzModeSwitchWarning(oldMode, newMode string) string {
@@ -725,7 +724,7 @@ func extractSettings(s *config.Served) map[string]any {
 
 func defaultSettings() map[string]any {
 	return map[string]any{
-		"authz_mode":           config.AuthzModeRBAC,
+		"authz_mode":           config.AuthzModeNone,
 		"deletion_grace":       config.DefaultDeletionGrace,
 		"permission_separator": config.DefaultPermissionSeparator,
 		"reserved_slugs":       []any{},

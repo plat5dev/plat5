@@ -323,6 +323,7 @@ var unionHints = map[string]string{
 	"services.json#/$defs/builtin_service":                               "must be a boolean or a built-in service object",
 	"services.json#/$defs/route/properties/methods":                      "must be a non-empty list of HTTP methods or a map of method -> config",
 	"services.json#/$defs/permissions":                                   "must be a permission string, a non-empty list of permissions, or \"any_member\"",
+	"services.json#/$defs/credential_permissions":                        "must be a permission string or a non-empty list of permissions",
 	"services.json#/$defs/rate_limit":                                    "must be a policy name, a non-empty list of policy names, or false",
 	"settings.json#/$defs/defaults/properties/rate_limit":                "must be a policy name or a non-empty list of policy names",
 	"roles.json#/$defs/role/properties/permissions":                      "must be [\"*\"] or a list of up to 64 unique permissions",

@@ -107,9 +107,12 @@ impl ApiError {
     /// missing permission all answer this, with the route's `permissions` list.
     /// An `any_member` route has none: its 403 only means the caller isn't in
     /// the tree.
-    pub fn forbidden(required: &Required) -> Self {
+    pub fn forbidden(required: &Required, credential_permissions: &[String]) -> Self {
         let details = match required {
             Required::AnyOf(list) => Some(serde_json::json!({ "permissions": list })),
+            Required::Nothing if !credential_permissions.is_empty() => {
+                Some(serde_json::json!({ "permissions": credential_permissions }))
+            }
             Required::AnyMember | Required::Nothing => None,
         };
         Self {
@@ -207,7 +210,7 @@ mod tests {
 
     #[test]
     fn envelope_shape_and_forbidden_details() {
-        let err = ApiError::forbidden(&Required::AnyOf(vec!["project:read".to_string()]));
+        let err = ApiError::forbidden(&Required::AnyOf(vec!["project:read".to_string()]), &[]);
         let parsed: serde_json::Value =
             serde_json::from_slice(&err.to_json_bytes(Some("req-1"))).unwrap();
         assert_eq!(parsed["error"]["type"], "invalid_request_error");
@@ -218,7 +221,7 @@ mod tests {
             serde_json::json!({ "permissions": ["project:read"] })
         );
 
-        let any = ApiError::forbidden(&Required::AnyMember);
+        let any = ApiError::forbidden(&Required::AnyMember, &[]);
         let parsed: serde_json::Value = serde_json::from_slice(&any.to_json_bytes(None)).unwrap();
         assert!(parsed["error"]["details"].is_null());
 

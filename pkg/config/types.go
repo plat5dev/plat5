@@ -31,6 +31,7 @@ const (
 	IdentityService = "identity"
 	AuditService    = "audit"
 
+	AuthzModeNone              = "none"
 	AuthzModeRBAC              = "rbac"
 	AuthzModeExternalWithRoles = "external_with_roles"
 	AuthzModeExternal          = "external"
@@ -73,18 +74,23 @@ func (e FieldError) Error() string {
 	return e.Path + ": " + e.Message
 }
 
-// Config is the flat deployment configuration accepted by control-plane
+// Tenancy holds optional multi-tenant tree configuration (`tenancy:` in plat5.yml).
+type Tenancy struct {
+	DeletionGrace string          `json:"deletion_grace,omitempty"`
+	ReservedSlugs []string        `json:"reserved_slugs,omitempty"`
+	PolicyClaims  []string        `json:"policy_claims,omitempty"`
+	Kinds         map[string]Kind `json:"kinds"`
+	Roles         map[string]Role `json:"roles,omitempty"`
+	CreatorRole   string          `json:"creator_role,omitempty"`
+	CustomRoles   CustomRoles     `json:"custom_roles,omitempty"`
+}
+
+// Config is the deployment configuration accepted by control-plane
 // (`POST /apply`) and produced by loading `plat5.yml` + `services/*.yml`.
 type Config struct {
-	DeletionGrace       string             `json:"deletion_grace,omitempty"`
 	PermissionSeparator string             `json:"permission_separator,omitempty"`
-	ReservedSlugs       []string           `json:"reserved_slugs,omitempty"`
-	PolicyClaims        []string           `json:"policy_claims,omitempty"`
 	Defaults            Defaults           `json:"defaults,omitempty"`
-	Kinds               map[string]Kind    `json:"kinds"`
-	Roles               map[string]Role    `json:"roles,omitempty"`
-	CreatorRole         string             `json:"creator_role,omitempty"`
-	CustomRoles         CustomRoles        `json:"custom_roles,omitempty"`
+	Tenancy             *Tenancy           `json:"tenancy,omitempty"`
 	Authorizer          *Authorizer        `json:"authorizer,omitempty"`
 	RateLimits          map[string]Policy  `json:"rate_limits,omitempty"`
 	Identity            *BuiltinService    `json:"identity,omitempty"`
@@ -92,17 +98,70 @@ type Config struct {
 	Services            map[string]Service `json:"services,omitempty"`
 }
 
-// EffectiveDeletionGrace returns DeletionGrace or the default ("30d").
+// HasTenancy reports whether multi-tenant trees (`tenancy.kinds`) are configured.
+func (c *Config) HasTenancy() bool {
+	return c != nil && c.Tenancy != nil && len(c.Tenancy.Kinds) > 0
+}
+
+// Kinds returns the configured tenancy kinds map, or nil when tenancy is omitted.
+func (c *Config) Kinds() map[string]Kind {
+	if c == nil || c.Tenancy == nil {
+		return nil
+	}
+	return c.Tenancy.Kinds
+}
+
+// Roles returns the configured tenancy roles map, or nil when omitted.
+func (c *Config) Roles() map[string]Role {
+	if c == nil || c.Tenancy == nil {
+		return nil
+	}
+	return c.Tenancy.Roles
+}
+
+// CreatorRole returns the top-level tenancy creator_role, or "".
+func (c *Config) CreatorRole() string {
+	if c == nil || c.Tenancy == nil {
+		return ""
+	}
+	return c.Tenancy.CreatorRole
+}
+
+// CustomRoles returns the tenancy custom_roles config.
+func (c *Config) CustomRoles() CustomRoles {
+	if c == nil || c.Tenancy == nil {
+		return CustomRoles{}
+	}
+	return c.Tenancy.CustomRoles
+}
+
+// ReservedSlugs returns the tenancy reserved_slugs slice, or nil.
+func (c *Config) ReservedSlugs() []string {
+	if c == nil || c.Tenancy == nil {
+		return nil
+	}
+	return c.Tenancy.ReservedSlugs
+}
+
+// PolicyClaims returns the tenancy policy_claims slice, or nil.
+func (c *Config) PolicyClaims() []string {
+	if c == nil || c.Tenancy == nil {
+		return nil
+	}
+	return c.Tenancy.PolicyClaims
+}
+
+// EffectiveDeletionGrace returns tenancy.deletion_grace or the default ("30d").
 func (c *Config) EffectiveDeletionGrace() string {
-	if c.DeletionGrace == "" {
+	if c == nil || c.Tenancy == nil || c.Tenancy.DeletionGrace == "" {
 		return DefaultDeletionGrace
 	}
-	return c.DeletionGrace
+	return c.Tenancy.DeletionGrace
 }
 
 // EffectivePermissionSeparator returns PermissionSeparator or the default (":").
 func (c *Config) EffectivePermissionSeparator() string {
-	if c.PermissionSeparator == "" {
+	if c == nil || c.PermissionSeparator == "" {
 		return DefaultPermissionSeparator
 	}
 	return c.PermissionSeparator
@@ -110,28 +169,32 @@ func (c *Config) EffectivePermissionSeparator() string {
 
 // ManagesRoles reports whether Plat5 stores roles, bindings, groups, and creator_role.
 func (c *Config) ManagesRoles() bool {
-	return len(c.Roles) > 0
+	return len(c.Roles()) > 0
 }
 
-// AuthzMode returns the explicit authorization mode of the deployment config:
-// AuthzModeRBAC ("rbac"), AuthzModeExternalWithRoles ("external_with_roles"),
+// AuthzMode derives the deployment's authorization mode from tenancy roles and authorizer:
+// AuthzModeNone ("none"), AuthzModeRBAC ("rbac"), AuthzModeExternalWithRoles ("external_with_roles"),
 // or AuthzModeExternal ("external").
 func (c *Config) AuthzMode() string {
-	if c == nil || c.Authorizer == nil {
-		return AuthzModeRBAC
+	if c == nil {
+		return AuthzModeNone
+	}
+	if c.Authorizer != nil {
+		if c.ManagesRoles() {
+			return AuthzModeExternalWithRoles
+		}
+		return AuthzModeExternal
 	}
 	if c.ManagesRoles() {
-		return AuthzModeExternalWithRoles
+		return AuthzModeRBAC
 	}
-	return AuthzModeExternal
+	return AuthzModeNone
 }
 
 // RootKindOf returns the root kind name of kind's tree, or "" if kind is unknown.
 func (c *Config) RootKindOf(kind string) string {
-	if c == nil {
-		return ""
-	}
-	if _, ok := c.Kinds[kind]; !ok {
+	kinds := c.Kinds()
+	if _, ok := kinds[kind]; !ok {
 		return ""
 	}
 	chain := c.Chain(kind)
@@ -144,7 +207,7 @@ func (c *Config) RootKindOf(kind string) string {
 // RootKinds returns all root kind names in sorted order.
 func (c *Config) RootKinds() []string {
 	var out []string
-	for name, k := range c.Kinds {
+	for name, k := range c.Kinds() {
 		if k.Root() {
 			out = append(out, name)
 		}
@@ -156,7 +219,7 @@ func (c *Config) RootKinds() []string {
 // SubtreeKinds returns all kind names belonging to rootKind's tree in sorted order.
 func (c *Config) SubtreeKinds(rootKind string) []string {
 	var out []string
-	for name := range c.Kinds {
+	for name := range c.Kinds() {
 		if c.RootKindOf(name) == rootKind {
 			out = append(out, name)
 		}
@@ -166,20 +229,21 @@ func (c *Config) SubtreeKinds(rootKind string) []string {
 }
 
 // CreatorRoleFor returns the effective creator_role for kind: its root kind's
-// creator_role if set, otherwise top-level creator_role.
+// creator_role if set, otherwise tenancy.creator_role.
 func (c *Config) CreatorRoleFor(kind string) string {
-	if rk, ok := c.Kinds[c.RootKindOf(kind)]; ok && rk.CreatorRole != "" {
+	if rk, ok := c.Kinds()[c.RootKindOf(kind)]; ok && rk.CreatorRole != "" {
 		return rk.CreatorRole
 	}
-	return c.CreatorRole
+	return c.CreatorRole()
 }
 
 // Chain returns the chain of kinds from root down to kind, root first.
 func (c *Config) Chain(kind string) []string {
+	kinds := c.Kinds()
 	chain := []string{kind}
 	at := kind
 	for {
-		k, ok := c.Kinds[at]
+		k, ok := kinds[at]
 		if !ok || k.Parent == "" {
 			break
 		}
@@ -204,9 +268,10 @@ func (c *Config) Chain(kind string) []string {
 
 // NodePath returns the full public path of a node of kind, root first.
 func (c *Config) NodePath(kind string) string {
+	kinds := c.Kinds()
 	var b strings.Builder
 	for _, k := range c.Chain(kind) {
-		b.WriteString(c.Kinds[k].Path)
+		b.WriteString(kinds[k].Path)
 	}
 	return b.String()
 }
@@ -214,7 +279,7 @@ func (c *Config) NodePath(kind string) string {
 // Children returns the child kinds whose parent is kind (in sorted name order).
 func (c *Config) Children(kind string) []string {
 	var out []string
-	for name, k := range c.Kinds {
+	for name, k := range c.Kinds() {
 		if k.Parent == kind {
 			out = append(out, name)
 		}
@@ -583,16 +648,17 @@ type Scope struct {
 
 // Route is one unexpanded route declaration in a service scope.
 type Route struct {
-	PathPrefix   *string    `json:"path_prefix,omitempty"`
-	Path         string     `json:"path"`
-	Upstream     string     `json:"upstream,omitempty"`
-	Methods      Methods    `json:"methods"`
-	Permissions  *Required  `json:"permissions,omitempty"`
-	RateLimit    *RateLimit `json:"rate_limit,omitempty"`
-	Audit        *bool      `json:"audit,omitempty"`
-	AllowDeleted *bool      `json:"allow_deleted,omitempty"`
-	RequireJWT   *bool      `json:"require_jwt,omitempty"`
-	Resource     *Resource  `json:"resource,omitempty"`
+	PathPrefix            *string     `json:"path_prefix,omitempty"`
+	Path                  string      `json:"path"`
+	Upstream              string      `json:"upstream,omitempty"`
+	Methods               Methods     `json:"methods"`
+	Permissions           *Required   `json:"permissions,omitempty"`
+	CredentialPermissions *StringList `json:"credential_permissions,omitempty"`
+	RateLimit             *RateLimit  `json:"rate_limit,omitempty"`
+	Audit                 *bool       `json:"audit,omitempty"`
+	AllowDeleted          *bool       `json:"allow_deleted,omitempty"`
+	RequireJWT            *bool       `json:"require_jwt,omitempty"`
+	Resource              *Resource   `json:"resource,omitempty"`
 }
 
 // Methods is either a list of verbs or a map of verb -> optional MethodConfig.
@@ -651,11 +717,12 @@ func (m Methods) MarshalJSON() ([]byte, error) {
 
 // MethodConfig holds per-verb overrides on a route (or built-in override).
 type MethodConfig struct {
-	Permissions *Required  `json:"permissions,omitempty"`
-	RateLimit   *RateLimit `json:"rate_limit,omitempty"`
-	Audit       *bool      `json:"audit,omitempty"`
-	RequireJWT  *bool      `json:"require_jwt,omitempty"`
-	Resource    *Resource  `json:"resource,omitempty"`
+	Permissions           *Required   `json:"permissions,omitempty"`
+	CredentialPermissions *StringList `json:"credential_permissions,omitempty"`
+	RateLimit             *RateLimit  `json:"rate_limit,omitempty"`
+	Audit                 *bool       `json:"audit,omitempty"`
+	RequireJWT            *bool       `json:"require_jwt,omitempty"`
+	Resource              *Resource   `json:"resource,omitempty"`
 }
 
 // Required is either `any_member` or a non-empty list of permission strings.
@@ -753,16 +820,17 @@ func (rl RateLimit) MarshalJSON() ([]byte, error) {
 
 // ExpandedRoute is one concrete method+path route served to the gateway.
 type ExpandedRoute struct {
-	Path         string    `json:"path"`
-	Method       string    `json:"method"`
-	Scope        string    `json:"scope"`
-	Upstream     string    `json:"upstream"`
-	Permissions  *Required `json:"permissions"`
-	RateLimit    []string  `json:"rate_limit"`
-	Audit        bool      `json:"audit"`
-	AllowDeleted bool      `json:"allow_deleted"`
-	RequireJWT   bool      `json:"require_jwt,omitempty"`
-	Resource     *Resource `json:"resource,omitempty"`
+	Path                  string    `json:"path"`
+	Method                string    `json:"method"`
+	Scope                 string    `json:"scope"`
+	Upstream              string    `json:"upstream"`
+	Permissions           *Required `json:"permissions"`
+	CredentialPermissions []string  `json:"credential_permissions,omitempty"`
+	RateLimit             []string  `json:"rate_limit"`
+	Audit                 bool      `json:"audit"`
+	AllowDeleted          bool      `json:"allow_deleted"`
+	RequireJWT            bool      `json:"require_jwt,omitempty"`
+	Resource              *Resource `json:"resource,omitempty"`
 	// At is the field path where this route was declared (for error reporting).
 	At string `json:"-"`
 }

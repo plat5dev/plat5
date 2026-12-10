@@ -224,6 +224,16 @@ func (p *HTTPPDP) evalChunk(ctx context.Context, authz feed.Authorizer, reqs []A
 	return decisions, nil
 }
 
+// BuildUserAuthzenRequest builds the OpenID AuthZEN 1.0 request for a user
+// acting on a resource (no tree properties).
+func BuildUserAuthzenRequest(userID, action, resourceType, resourceID string) AuthzenRequest {
+	return AuthzenRequest{
+		Subject:  AuthzenSubject{Type: "user", ID: userID},
+		Action:   AuthzenAction{Name: action},
+		Resource: AuthzenResource{Type: resourceType, ID: resourceID},
+	}
+}
+
 // BuildNodeAuthzenRequest builds the OpenID AuthZEN 1.0 request for a member
 // acting on a node, populating subject.properties (root_id) and
 // resource.properties (root_id, <kind>_id entries, and nodes) to match

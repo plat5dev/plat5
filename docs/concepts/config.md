@@ -1,6 +1,6 @@
 # Config
 
-The deployment's desired state—settings, kinds, authorization (`roles` + `creator_role`, an external `authorizer`, or `authorizer` + `roles`), rate limits, and services—submitted as one config. Each apply sends the whole config to the control plane: a dry run returns the plan, and an apply carries a precondition that rejects stale plans. The control plane validates everything together, writes a revision in Postgres alongside the expanded feed bodies, and serves them to the gateway and identity. It is Plat5's only supported write path for deployment config.
+The deployment's desired state—settings, optional multi-tenant `tenancy` (`kinds`, `roles`, `creator_role`, `custom_roles`, `deletion_grace`, `reserved_slugs`, `policy_claims`), optional external `authorizer`, rate limits, and services—submitted as one config. Each apply sends the whole config to the control plane: a dry run returns the plan, and an apply carries a precondition that rejects stale plans. The control plane validates everything together, writes a revision in Postgres alongside the expanded feed bodies, and serves them to the gateway and identity. It is Plat5's only supported write path for deployment config.
 
 The runtime reads no config files from disk — it accepts JSON or YAML over the control plane's [admin API](../reference/api/control-plane.md). Teams managing config in Git typically use the [`plat5` CLI](https://github.com/plat5dev/cli) (`plat5.yml` plus one file per service); an API client or control UI can call `POST /apply` directly.
 
@@ -10,7 +10,7 @@ Plat5 splits configuration into four buckets so portable application design stay
 
 | Bucket | Lives in | Holds | Mutated by |
 |---|---|---|---|
-| **Customer platform model** | `plat5.yml` + `services/*.yml` (submitted to control plane `POST /apply`) | `kinds`, `roles` / `authorizer`, `custom_roles`, `permission_separator`, `policy_claims`, `deletion_grace`, `reserved_slugs`, `rate_limits`, `defaults`, declarative `identity:` / `audit:`, and custom `services:` | `plat5 plan` / `plat5 apply` (revisioned in Postgres, hot-reloaded by `gateway` & `identity`) |
+| **Customer platform model** | `plat5.yml` + `services/*.yml` (submitted to control plane `POST /apply`) | `permission_separator`, `defaults`, `rate_limits`, optional `authorizer`, optional `tenancy:` (`kinds`, `roles`, `creator_role`, `custom_roles`, `deletion_grace`, `reserved_slugs`, `policy_claims`), declarative `identity:` / `audit:`, and custom `services:` | `plat5 plan` / `plat5 apply` (revisioned in Postgres, hot-reloaded by `gateway` & `identity`) |
 | **Operator platform model** | `operator.yml` (if running [Plat5 Operator](https://github.com/plat5dev/operator)) | Staff gateway services, route overrides, and `allow_unlisted_routes` (portable across environments — no secrets or URLs) | Deployed alongside operator |
 | **Trust files & process env** | `IDP_CONFIG_FILE`, `AUTH_CONFIG_FILE`, `.env` / `.env.local` | IdP issuers & claim maps, control-plane OIDC trust, DB/Valkey/PDP URLs, `ADMIN_TOKEN`, `UPSTREAM_SIGNING_KEY`, `AUTHORIZER_*`, `AUDIT_MODE`, `RATE_LIMIT_ENABLED`, `CORS_*`, `SECRET_BRAND`, `TRUSTED_PROXIES`, cache TTLs | Deployment runtime / secrets manager (requires restart; outside the config API) |
 | **Local dev orchestration** | `plat5.local.yml` (used by `plat5` CLI only) | Laptop-only compose services, ports, plugins, `idp_config` / `operator_idp_config` paths, and custom containers | Local developer workstation |
@@ -21,15 +21,14 @@ The control plane holds the deployment's typed, deployment-wide state that chang
 
 | Document | Read by | Contract |
 |----------|---------|----------|
-| Settings: `deletion_grace`, `reserved_slugs`, `policy_claims`, `permission_separator`, `defaults` | identity, gateway | [settings](../reference/config/plat5-yml.md#settings) |
-| `kinds` | gateway, identity | [kinds](../reference/config/plat5-yml.md#kinds) |
-| `roles`, `creator_role`, `custom_roles` | identity | [roles](../reference/config/plat5-yml.md#roles) |
+| Settings: `permission_separator`, `defaults` | gateway | [settings](../reference/config/plat5-yml.md#settings) |
+| `tenancy` (`kinds`, `roles`, `creator_role`, `custom_roles`, `deletion_grace`, `reserved_slugs`, `policy_claims`) | gateway, identity | [tenancy](../reference/config/plat5-yml.md#tenancy) |
 | `authorizer` | gateway, identity | [authorizer](../reference/config/plat5-yml.md#authorizer) |
 | `rate_limits` | gateway | [rate limits](../reference/config/plat5-yml.md#rate-limits) |
 | Built-in `identity` and `audit` | gateway | [built-in services](../reference/config/plat5-yml.md#built-in-services) |
 | `services` | gateway, operator (`GET /internal/services`) | [services](../reference/config/services.md) |
 
-Each document has a published schema ([below](#schema)), and the [rules at apply](#validation-at-apply) check them together. There is no free-form key. `kinds` is required, and the config must specify at least one of `roles` + `creator_role` or `authorizer` (`roles` only for built-in RBAC, `authorizer` + `roles` for an external AuthZEN PDP with Plat5-stored role bindings, or `authorizer` without `roles` for a standalone external AuthZEN PDP). Everything else is optional.
+Each document has a published schema ([below](#schema)), and the [rules at apply](#validation-at-apply) check them together. There is no free-form key. Both `tenancy` and `authorizer` are optional: omit `tenancy` for a user-first deployment (with or without an external `authorizer`); when `tenancy` is present, `tenancy.kinds` is required and the deployment must specify at least one of `tenancy.roles` + `tenancy.creator_role` or top-level `authorizer`. Everything else is optional.
 
 The boundary between **process env / trust files** and **control-plane config** is the security boundary: process env holds per-instance infrastructure wiring, secrets, boot-time plumbing, and IdP trust anchors; control-plane config holds the declarative platform model shared across replicas.
 
@@ -43,14 +42,15 @@ The boundary between **process env / trust files** and **control-plane config** 
 
 ## The config shape
 
-The control plane validates and stores one flat object (`schema/config.json`): top-level settings (`deletion_grace`, `reserved_slugs`, `policy_claims`, `permission_separator`, `defaults`), `kinds`, `roles` + `creator_role` (+ optional `custom_roles` when `authorizer` is omitted) and/or `authorizer`, optional `rate_limits`, declarative `identity` and `audit` blocks, and `services` as a map of service name to service.
+The control plane validates and stores one object (`schema/config.json`): top-level settings (`permission_separator`, `defaults`), optional `authorizer`, optional `tenancy` (`kinds`, `roles`, `creator_role`, `custom_roles`, `deletion_grace`, `reserved_slugs`, `policy_claims`), optional `rate_limits`, declarative `identity` and `audit` blocks, and `services` as a map of service name to service.
 
 ```yaml
-deletion_grace: 30d
-reserved_slugs: [new, settings, api, admin]
-kinds: { … }
-roles: { … }       # optional when top-level authorizer: { mode: authzen } is set (combine with authorizer to store role bindings in Plat5)
-creator_role: admin
+tenancy:
+  deletion_grace: 30d
+  reserved_slugs: [new, settings, api, admin]
+  kinds: { … }
+  roles: { … }       # optional when top-level authorizer: { mode: authzen } is set
+  creator_role: admin
 rate_limits: { … }
 identity: true     # expanded natively by the control plane (or object with url/exclude/overrides)
 audit: true        # expanded natively by the control plane
@@ -71,16 +71,18 @@ Identity's and audit's public routes are declared via top-level `identity:` and 
 
 ## Validation at apply
 
-The control plane is the one validator: it checks the schema, then these rules, on every apply. The gateway and identity trust what it serves and don't check it again. Each error names the field path, such as `services.api.scopes.project.routes[2].path` or `kinds.project.parent`.
+The control plane is the one validator: it checks the schema, then these rules, on every apply. The gateway and identity trust what it serves and don't check it again. Each error names the field path, such as `services.api.scopes.project.routes[2].path` or `tenancy.kinds.project.parent`.
 
-1. Every `parent` is a kind, and there are no cycles. Kind names are lowercase identifiers and not `public`, `member` or `user`.
-2. At least one of `roles` or `authorizer` is declared:
-   - **`roles` only** (built-in RBAC): `creator_role` is required and `custom_roles` is allowed.
-   - **`authorizer` + `roles`**: `creator_role` is required, `roles.*.permissions` and `custom_roles` are forbidden, `authorizer.roles_property` (default `roles`) cannot collide with `root_id` or `member_type`, and `authorizer.require_roles` (default `false`) is allowed.
-   - **`authorizer` only** (full external): `creator_role`, `custom_roles`, `authorizer.roles_property`, `authorizer.require_roles`, and `kinds.*.bind_creator` are forbidden.
-   Whenever `roles` is declared, every `bindable_at` kind (on roles and, in built-in RBAC mode, `custom_roles.permissions` metadata) exists, every role in `includes` exists without cycles, and `creator_role` is bindable at every kind.
-3. Every route's scope is a kind, `user` or `public`, and its path, methods, `permissions`, `require_jwt`, `resource`, and upstream follow the [route rules](../reference/config/services.md#validation).
-4. Route `resource: { type, id }` templates require top-level `authorizer` (and `permissions != "any_member"`), and every `{placeholder}` in `resource.id` must exist in the route's scope/path.
+1. When `tenancy` is present, `tenancy.kinds` is non-empty, every `parent` is a kind, and there are no cycles. Kind names are lowercase identifiers and not `public`, `member` or `user`.
+2. Authorization rules:
+   - **When `tenancy` is omitted:** `authorizer` is optional. If `authorizer` is set, `authorizer.roles_property` and `authorizer.require_roles` are forbidden (they require `tenancy.roles`).
+   - **When `tenancy` is present:** at least one of `tenancy.roles` or `authorizer` is declared:
+     - **`tenancy.roles` only** (built-in RBAC): `tenancy.creator_role` is required and `tenancy.custom_roles` is allowed.
+     - **`authorizer` + `tenancy.roles`**: `tenancy.creator_role` is required, `tenancy.roles.*.permissions` and `tenancy.custom_roles` are forbidden, `authorizer.roles_property` (default `roles`) cannot collide with `root_id` or `member_type`, and `authorizer.require_roles` (default `false`) is allowed.
+     - **`authorizer` only** (full external): `tenancy.creator_role`, `tenancy.custom_roles`, `authorizer.roles_property`, `authorizer.require_roles`, and `tenancy.kinds.*.bind_creator` are forbidden.
+   Whenever `tenancy.roles` is declared, every `bindable_at` kind (on roles and, in built-in RBAC mode, `tenancy.custom_roles.permissions` metadata) exists, every role in `includes` exists without cycles, and `creator_role` is bindable at every kind.
+3. Every route's scope is a declared kind, `user` or `public`, and its path, methods, `permissions`, `credential_permissions`, `require_jwt`, `resource`, and upstream follow the [route rules](../reference/config/services.md#validation).
+4. Route `resource: { type, id }` templates require top-level `authorizer` and policy `permissions` (never `any_member`), and every `{placeholder}` in `resource.id` must exist in the route's scope/path (`{user.id}` and route `{param}`s on `scope: user`; `{<kind>.id}` and route `{param}`s on `scope: <kind>`).
 5. No two routes, in one service or across services, have the same method and shape ([route matching](../reference/config/services.md#matching)), and `services` cannot declare entries named `identity` or `audit` (use top-level `identity:` / `audit:` instead). No route matches `/access/routes`, where the gateway answers [route checks](../reference/gateway.md#route-checks), in any method.
 6. Every policy `defaults.rate_limit` names is in `rate_limits` and has no `count_at`. Every route's `rate_limit` names a policy in `rate_limits`, and a policy's `count_at` is the route's kind or an ancestor.
 
@@ -98,11 +100,11 @@ Two calls on one endpoint (`POST /apply`). A dry run computes the plan and write
 
 ```
 POST /apply?dry_run=true
-{ "kinds": {…}, "roles": {…}, "creator_role": "admin", …, "services": {…} }
+{ "tenancy": { "kinds": {…}, "roles": {…}, "creator_role": "admin" }, …, "services": {…} }
 → 200 the plan
 
 POST /apply
-{ "kinds": {…}, "roles": {…}, "creator_role": "admin", …, "services": {…},
+{ "tenancy": { "kinds": {…}, "roles": {…}, "creator_role": "admin" }, …, "services": {…},
   "expect": { "revision": 41 } }
 → 200 { "revision": 42, "summary": {…} }
 ```
