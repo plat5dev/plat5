@@ -29,7 +29,7 @@ CMD ["cargo", "watch", "-x", "run"]
 
 # ======================================================================
 # Pinned cargo-chef planner & builder (rustls-tls, zero OpenSSL runtime dep)
-FROM lukemathwalker/cargo-chef:0.1.72-rust-1.88-bookworm@sha256:d184d41fd934afd282bf8f04b602aaa952af88341c48b8738b0c0a85ac7a6cec AS chef
+FROM lukemathwalker/cargo-chef:0.1.79-rust-1.100.1-bookworm@sha256:6d9504e5ce87e572bfd4f624899d3179c00206b2e7b02d9e03c332c6a17d384b AS chef
 WORKDIR /app
 
 FROM chef AS planner
